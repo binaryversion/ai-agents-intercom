@@ -1,0 +1,12 @@
+# Overlay for e2e/run.sh: a fake GitHub API for the app to verify logins against.
+services:
+  fake-github:
+    image: node:24-alpine
+    command: ["node", "/fake-github.mjs"]
+    volumes:
+      - ../e2e/fake-github.mjs:/fake-github.mjs:ro
+    networks: [egress]
+  app:
+    depends_on:
+      fake-github:
+        condition: service_started
