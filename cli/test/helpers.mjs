@@ -46,6 +46,7 @@ export function fakeHc(dir, terminals = []) {
   fs.writeFileSync(path.join(bin, 'hc'), `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`, { mode: 0o755 });
   const state = () => JSON.parse(fs.readFileSync(stateFile, 'utf8'));
   return {
+    bin,
     env: { PATH: `${bin}:${process.env.PATH}`, FAKE_HC_STATE: stateFile },
     state,
     update(fn) { const s = state(); fn(s); fs.writeFileSync(stateFile, JSON.stringify(s)); },

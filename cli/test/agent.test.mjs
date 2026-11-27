@@ -102,3 +102,47 @@ test('unregister removes file and label and marks the agent gone; --quiet never 
   assert.equal(q.code, 0);
   assert.equal(q.stdout + q.stderr, '');
 });
+
+test('INTERCOM_HC names the hc binary when hc is not on PATH (systemd user units)', async () => {
+  // PATH has no hc at all; only INTERCOM_HC finds the fake one
+  const r = await cli(['register', '--task', '#142', '--json'],
+    { env: { HC_TERMINAL_ID: 't7', PATH: '/nonexistent', INTERCOM_HC: path.join(hc.bin, 'hc') } });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(hc.terminal('t7').labels['intercom.agent'], r.json().agentId);
+});
+
+test('register records the harness in the agent file', async () => {
+  assert.equal((await inT7(['register', '--task', '#142'])).code, 0);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(h.dir, 'agents', 't7.json'), 'utf8')).harness, 'claude-code');
+});
+
+test('register fails clearly when the wake lock stays held, and never runs unlocked; --quiet still exits 0', async () => {
+  fs.writeFileSync(path.join(h.dir, 'wake.lock'), '12345 someone\n');
+  const env = { HC_TERMINAL_ID: 't7', INTERCOM_LOCK_WAIT_MS: '300' };
+  const r = await cli(['register', '--task', '#142'], { env });
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /another intercom wake or register is running/);
+  assert.equal(Number((await app.db.query('SELECT count(*) FROM agents')).rows[0].count), 0);
+  assert.equal(fs.existsSync(path.join(h.dir, 'agents', 't7.json')), false);
+  const q = await cli(['register', '--task', '#142', '--quiet'], { env });
+  assert.equal(q.code, 0);
+  assert.equal(q.stdout + q.stderr, '');
+});
+
+test('a leftover agent file whose label is no longer on the terminal does not make inbox/reply act as that agent', async () => {
+  assert.equal((await inT7(['register', '--task', '#142'])).code, 0);
+  const q = (await inT7(['ask', 'for ana', '--json'])).json();
+  hc.update((s) => { s.terminals[0].labels = {}; });
+  const inbox = await inT7(['inbox', '--json']);
+  assert.equal(inbox.code, 0, inbox.stderr);
+  // ana's own inbox (the agent's question to her), not the agent's
+  assert.deepEqual(inbox.json().items.map((i) => i.msg.id), [q.id]);
+  const rep = await inT7(['reply', q.short, 'answered as ana', '--json']);
+  assert.equal(rep.json().from.kind, 'person');
+});
+
+test('read of a short id that is not in the inbox says so', async () => {
+  const r = await cli(['read', 'deadbeef']);
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /deadbeef is not in your inbox/);
+});

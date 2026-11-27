@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { startTestApp, resetDb, tempHome, run, fakeHc, startFaultProxy } from './helpers.mjs';
+import { sweepOnce } from '../../server/src/sweep.ts';
 import { formatDelivery, tryLock, unlock, refreshLock } from '../intercom.mjs';
 
 let app, h, hc, agentId;
@@ -96,7 +97,7 @@ test('wake combines two pending messages into one send, oldest first', async () 
   assert.equal(sends().length, 1);
   const text = sends()[0].text;
   assert.ok(text.indexOf('first answer') < text.indexOf('second note'), text);
-  assert.match(text, /\[intercom\] Request from ana on #142 \[msg [0-9a-f]{8}\]:\nsecond note/);
+  assert.match(text, /\[intercom\] Request \(verify\) from ana on #142 \[msg [0-9a-f]{8}\]:\nsecond note/);
   assert.equal(text.match(/\(answer with:/g).length, 1);
   assert.deepEqual((await deliveryStates()).map((d) => d.state), ['delivered', 'delivered']);
 });
@@ -224,4 +225,46 @@ test('formatDelivery: non-reply on all, reply without parent', () => {
     '[intercom] Question from bob on all [msg abcd1234]:\nb\n(answer with: intercom reply abcd1234 "…"; more: intercom inbox)');
   assert.equal(formatDelivery([{ msg: msg({ kind: 'reply', task: '#9', to: 'task:#9' }), inReplyTo: null }]).split('\n')[0],
     '[intercom] Reply from bob on #9 [msg abcd1234]:');
+});
+
+const agentFileOf = (t) => path.join(h.dir, 'agents', `${t}.json`);
+const sleepGone = async () => {
+  // the machine slept past the gone threshold: the server sweep marked the agent gone
+  await app.db.query("UPDATE agents SET last_seen_at = now() - interval '11 minutes'");
+  await sweepOnce(app.db, app.config);
+  assert.equal((await app.db.query('SELECT state FROM agents WHERE id = $1', [agentId])).rows[0].state, 'gone');
+};
+
+test('wake reports an agent gone once its program has exited and the terminal runs a shell', async () => {
+  await askAndAnswer('q?', 'a');
+  hc.update((s) => { const t = s.terminals.find((x) => x.address === 't7'); t.agent = 'bash'; t.status = null; });
+  const w = await wake();
+  assert.match(w.stderr, /t7 .*gone \(agent exited/);
+  assert.equal(sends().length, 0);
+  assert.equal((await app.db.query('SELECT state FROM agents WHERE id = $1', [agentId])).rows[0].state, 'gone');
+});
+
+test('wake revives an agent the server marked gone while its terminal stayed, and types the task reply into it', async () => {
+  const q = (await agent(['ask', 'cache port?', '--json'])).json();
+  await cli(['reply', q.short, 'use 6380']);
+  await sleepGone();
+  const w = await wake();
+  assert.match(w.stderr, /t7 .*revived as/);
+  const reg = JSON.parse(fs.readFileSync(agentFileOf('t7'), 'utf8'));
+  assert.notEqual(reg.agentId, agentId);
+  assert.equal(reg.task, '#142');
+  assert.equal(hc.terminal('t7').labels['intercom.agent'], reg.agentId);
+  assert.equal((await app.db.query('SELECT state FROM agents WHERE id = $1', [reg.agentId])).rows[0].state, 'active');
+  assert.equal(sends().length, 1);
+  assert.match(sends()[0].text, /use 6380/);
+  assert.equal((await agent(['inbox', '--json'])).json().items.length, 1);
+});
+
+test('wake drops a stale agent file when its terminal no longer runs that agent', async () => {
+  await sleepGone();
+  hc.update((s) => { const t = s.terminals.find((x) => x.address === 't7'); t.agent = 'bash'; t.status = null; });
+  const w = await wake();
+  assert.match(w.stderr, /t7: dropped stale agent file/);
+  assert.equal(fs.existsSync(agentFileOf('t7')), false);
+  assert.equal(Number((await app.db.query("SELECT count(*) FROM agents WHERE state = 'active'")).rows[0].count), 0);
 });
