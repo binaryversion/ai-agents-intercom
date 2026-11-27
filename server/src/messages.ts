@@ -1,0 +1,255 @@
+import { randomUUID } from 'node:crypto';
+import type { Db } from './db.ts';
+import { HttpError, type Auth } from './http.ts';
+import { displayTask, ensureTask, normalizeTask, type Queryable } from './tasks.ts';
+import { watchers } from './agents.ts';
+
+export type Msg = {
+  id: string; short: string; clientId: string | null;
+  from: { kind: 'person' | 'agent'; login: string; agentId: string | null; harness: string | null; machine: string | null; terminal: string | null; label: string };
+  to: string; kind: string; subkind: string | null; body: string; task: string | null; replyTo: string | null;
+  createdAt: string; closedAt: string | null; closedBy: string | null;
+};
+
+export type SendInput = { clientId?: unknown; to?: unknown; kind?: unknown; subkind?: unknown; body?: unknown; task?: unknown; replyTo?: unknown };
+
+export const MAX_BODY = 20000;
+const KINDS = ['question', 'request', 'status', 'reply'];
+const SUBKINDS: Record<string, string[]> = { request: ['review', 'verify'], status: ['done'], question: [], reply: [] };
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const MSG_SELECT = `
+  SELECT m.*, a.harness AS a_harness, a.terminal AS a_terminal, a.task AS a_task, a.owner AS a_owner, mc.name AS a_machine
+  FROM messages m
+  LEFT JOIN agents a ON a.id = m.sender_agent_id
+  LEFT JOIN machines mc ON mc.id = a.machine_id`;
+
+function displayAddr(addr: string, defaultRepo: string | null): string {
+  return addr.startsWith('task:') ? `task:${displayTask(addr.slice(5), defaultRepo)}` : addr;
+}
+
+export function toMsg(r: any, defaultRepo: string | null): Msg {
+  const isAgent = !!r.sender_agent_id;
+  const label = isAgent
+    ? `${r.a_owner ?? r.sender_login}'s agent on ${displayTask(r.a_task, defaultRepo)} (${r.a_harness}, ${r.a_machine}/${r.a_terminal})`
+    : r.sender_login;
+  return {
+    id: r.id,
+    short: String(r.id).replace(/-/g, '').slice(0, 8),
+    clientId: r.client_id ?? null,
+    from: {
+      kind: isAgent ? 'agent' : 'person',
+      login: r.sender_login,
+      agentId: r.sender_agent_id ?? null,
+      harness: isAgent ? r.a_harness : null,
+      machine: isAgent ? r.a_machine : null,
+      terminal: isAgent ? r.a_terminal : null,
+      label,
+    },
+    to: displayAddr(r.to_addr, defaultRepo),
+    kind: r.kind,
+    subkind: r.subkind ?? null,
+    body: r.body,
+    task: r.task ? displayTask(r.task, defaultRepo) : null,
+    replyTo: r.reply_to ?? null,
+    createdAt: new Date(r.created_at).toISOString(),
+    closedAt: r.closed_at ? new Date(r.closed_at).toISOString() : null,
+    closedBy: r.closed_by ?? null,
+  };
+}
+
+async function loadMsg(c: Queryable, id: string, defaultRepo: string | null): Promise<Msg> {
+  const r = await c.query(`${MSG_SELECT} WHERE m.id = $1`, [id]);
+  return toMsg(r.rows[0], defaultRepo);
+}
+
+type Delivery = { login?: string; agentId?: string | null; task?: string | null };
+
+export async function sendMessage(
+  db: Db,
+  auth: Auth,
+  input: SendInput,
+  defaultRepo: string | null = null,
+): Promise<{ msg: Msg; created: boolean }> {
+  if (auth.kind === 'machine') throw new HttpError(403, 'forbidden', 'machine tokens cannot send messages');
+  const bad = (m: string) => new HttpError(400, 'bad_request', m);
+
+  const clientId = input.clientId;
+  if (typeof clientId !== 'string' || !clientId.trim()) throw bad('clientId is required');
+  const kind = input.kind;
+  if (typeof kind !== 'string' || !KINDS.includes(kind)) throw bad(`kind must be one of ${KINDS.join(', ')}`);
+  const subkind = input.subkind ?? null;
+  if (subkind !== null) {
+    if (typeof subkind !== 'string' || !SUBKINDS[kind].includes(subkind)) {
+      throw bad(SUBKINDS[kind].length ? `subkind for ${kind} must be one of ${SUBKINDS[kind].join(', ')}` : `${kind} takes no subkind`);
+    }
+  }
+  const body = input.body;
+  if (typeof body !== 'string' || !body.trim()) throw bad('body is required');
+  if (body.length > MAX_BODY) throw bad(`body is too long (max ${MAX_BODY} characters)`);
+  if (input.to != null && typeof input.to !== 'string') throw bad('to must be a string');
+  if (input.task != null && typeof input.task !== 'string') throw bad('task must be a string');
+  let replyTo: string | null = null;
+  if (input.replyTo != null) {
+    if (typeof input.replyTo !== 'string' || !UUID.test(input.replyTo)) throw bad('replyTo must be a message id');
+    replyTo = input.replyTo.toLowerCase();
+  }
+  if (kind === 'reply' && !replyTo) throw bad('a reply requires replyTo');
+  let explicitTask: string | null = null;
+  if (typeof input.task === 'string' && input.task.trim()) explicitTask = normalizeTask(input.task, defaultRepo);
+  let toAddr: string | null = null;
+  if (typeof input.to === 'string' && input.to.trim()) {
+    const to = input.to.trim();
+    if (to === 'all' || /^person:.+$/.test(to)) toAddr = to;
+    else if (to.startsWith('task:')) toAddr = `task:${normalizeTask(to.slice(5), defaultRepo)}`;
+    else throw bad('to must be task:<id>, person:<login> or all');
+  }
+
+  const out = await db.tx(async (c) => {
+    // sender context
+    let agent: any = null;
+    if (auth.kind === 'agent') {
+      const r = await c.query('SELECT id, owner, task FROM agents WHERE id = $1', [auth.agentId]);
+      if (r.rowCount === 0) throw new HttpError(403, 'forbidden', 'unknown agent');
+      agent = r.rows[0];
+    }
+    const senderAgentId: string | null = agent ? agent.id : null;
+
+    // replied-to message
+    let orig: any = null;
+    if (replyTo) {
+      const r = await c.query('SELECT * FROM messages WHERE id = $1', [replyTo]);
+      if (r.rowCount === 0) throw new HttpError(404, 'not_found', 'replyTo message not found');
+      orig = r.rows[0];
+    }
+
+    // destination + (for replies without `to`) a direct target
+    let direct: Delivery[] | null = null; // set when routing is not derived from toAddr
+    let to = toAddr;
+    if (!to) {
+      if (kind === 'reply') {
+        if (orig.sender_agent_id) {
+          const ar = await c.query('SELECT id, task, state FROM agents WHERE id = $1', [orig.sender_agent_id]);
+          const oa = ar.rows[0];
+          const task = orig.task ?? oa?.task ?? null;
+          to = `task:${oa?.task ?? task}`;
+          if (oa && oa.state === 'active') direct = [{ agentId: oa.id, task: oa.task }];
+          else direct = [{ agentId: null, task }];
+        } else {
+          to = `person:${orig.sender_login}`;
+        }
+      } else if (agent) {
+        to = `person:${agent.owner}`;
+      } else {
+        throw bad('to is required');
+      }
+    }
+
+    let task = explicitTask;
+    if (!task && to.startsWith('task:')) task = to.slice(5);
+    if (!task && agent) task = agent.task;
+    if (!task && orig?.task) task = orig.task;
+    if (task) await ensureTask(c, task);
+
+    if (to.startsWith('person:')) {
+      const p = await c.query('SELECT 1 FROM persons WHERE login = $1', [to.slice(7)]);
+      if (p.rowCount === 0) throw new HttpError(404, 'not_found', `unknown person ${to.slice(7)}`);
+    }
+
+    const id = randomUUID();
+    const ins = await c.query(
+      `INSERT INTO messages(id, client_id, sender_login, sender_agent_id, to_addr, kind, subkind, body, task, reply_to)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+       ON CONFLICT ON CONSTRAINT messages_sender_client_uniq DO NOTHING RETURNING id`,
+      [id, clientId, auth.login, senderAgentId, to, kind, subkind, body, task, replyTo],
+    );
+    if (ins.rowCount === 0) {
+      const ex = await c.query(
+        'SELECT id FROM messages WHERE sender_login = $1 AND sender_agent_id IS NOT DISTINCT FROM $2 AND client_id = $3',
+        [auth.login, senderAgentId, clientId],
+      );
+      return { id: ex.rows[0].id as string, created: false };
+    }
+
+    // routing
+    const dels: Delivery[] = [];
+    const activeAgents = async (taskId?: string) => (await c.query(
+      `SELECT id, task FROM agents WHERE state = 'active' ${taskId ? 'AND task = $1' : ''} ORDER BY registered_at, id`,
+      taskId ? [taskId] : [],
+    )).rows as { id: string; task: string }[];
+    const personTargets = (logins: string[]) => {
+      for (const l of new Set(logins)) if (!(auth.kind === 'person' && l === auth.login)) dels.push({ login: l });
+    };
+
+    if (direct) {
+      for (const d of direct) if (!d.agentId || d.agentId !== senderAgentId) dels.push(d);
+    } else if (to.startsWith('task:')) {
+      const t = to.slice(5);
+      const active = await activeAgents(t);
+      if (active.length === 0) dels.push({ agentId: null, task: t });
+      else for (const a of active) if (a.id !== senderAgentId) dels.push({ agentId: a.id, task: a.task });
+      personTargets(await watchers(c, t));
+    } else if (to.startsWith('person:')) {
+      personTargets([to.slice(7)]);
+    } else {
+      personTargets((await c.query('SELECT login FROM persons')).rows.map((r) => r.login));
+      if (kind === 'question' || kind === 'request') {
+        for (const a of await activeAgents()) if (a.id !== senderAgentId) dels.push({ agentId: a.id, task: a.task });
+      }
+    }
+    for (const d of dels) {
+      await c.query(
+        'INSERT INTO deliveries(id, message_id, recipient_login, recipient_agent_id, recipient_task) VALUES ($1,$2,$3,$4,$5)',
+        [randomUUID(), id, d.login ?? null, d.agentId ?? null, d.task ?? null],
+      );
+    }
+
+    if (orig && (orig.kind === 'question' || orig.kind === 'request') && kind === 'reply') {
+      await c.query('UPDATE messages SET closed_at = now(), closed_by = $2 WHERE id = $1 AND closed_at IS NULL', [orig.id, auth.login]);
+    }
+    return { id, created: true };
+  });
+
+  return { msg: await loadMsg(db, out.id, defaultRepo), created: out.created };
+}
+
+export async function getMessage(db: Queryable, idOrShort: string, defaultRepo: string | null = null): Promise<Msg> {
+  const key = String(idOrShort).toLowerCase();
+  let rows: any[];
+  if (UUID.test(key)) {
+    rows = (await db.query(`${MSG_SELECT} WHERE m.id = $1`, [key])).rows;
+  } else if (/^[0-9a-f]{4,32}$/.test(key)) {
+    rows = (await db.query(`${MSG_SELECT} WHERE replace(m.id::text, '-', '') LIKE $1 LIMIT 2`, [`${key}%`])).rows;
+  } else {
+    throw new HttpError(404, 'not_found', 'message not found');
+  }
+  if (rows.length === 0) throw new HttpError(404, 'not_found', 'message not found');
+  if (rows.length > 1) throw new HttpError(409, 'ambiguous', `"${idOrShort}" matches several messages; use more characters`);
+  return toMsg(rows[0], defaultRepo);
+}
+
+export async function listMessages(
+  db: Queryable,
+  opts: { task?: string | null; since?: string | null; limit?: number | null },
+  defaultRepo: string | null = null,
+): Promise<Msg[]> {
+  const where: string[] = [];
+  const params: unknown[] = [];
+  if (opts.task) { params.push(normalizeTask(opts.task, defaultRepo)); where.push(`m.task = $${params.length}`); }
+  if (opts.since) {
+    const d = new Date(opts.since);
+    if (Number.isNaN(d.getTime())) throw new HttpError(400, 'bad_request', 'since must be an ISO timestamp');
+    params.push(d.toISOString()); where.push(`m.created_at > $${params.length}`);
+  }
+  let limit = 50;
+  if (opts.limit != null) {
+    if (!Number.isInteger(opts.limit) || opts.limit < 1) throw new HttpError(400, 'bad_request', 'limit must be a positive integer');
+    limit = Math.min(opts.limit, 200);
+  }
+  params.push(limit);
+  const r = await db.query(
+    `${MSG_SELECT} ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY m.created_at DESC, m.id LIMIT $${params.length}`,
+    params,
+  );
+  return r.rows.map((x) => toMsg(x, defaultRepo));
+}

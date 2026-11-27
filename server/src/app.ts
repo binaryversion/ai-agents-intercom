@@ -4,6 +4,7 @@ import { createDb, type Db } from './db.ts';
 import { Router, HttpError, requireAuth } from './http.ts';
 import { createAdhoc, normalizeTask, displayTask } from './tasks.ts';
 import { registerAgent, markGone } from './agents.ts';
+import { sendMessage, getMessage, listMessages } from './messages.ts';
 import { githubLogin, headerAuthenticator, issueToken, registerMachine } from './auth.ts';
 
 export type Deps = { db?: Db; fetch?: typeof fetch };
@@ -62,6 +63,28 @@ export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
     await db.tx((c) => markGone(c, [a.agentId!]));
     return { status: 204 };
   }, ['agent']);
+
+  router.route('POST', '/api/v1/messages', async (req) => {
+    const a = requireAuth(req, 'person', 'agent');
+    const r = await sendMessage(db, a, req.body ?? {}, config.defaultRepo);
+    return { status: r.created ? 201 : 200, body: r.msg };
+  }, ['person', 'agent']);
+
+  router.route('GET', '/api/v1/messages', async (req) => {
+    requireAuth(req, 'person');
+    const lim = req.query.get('limit');
+    const messages = await listMessages(db, {
+      task: req.query.get('task'),
+      since: req.query.get('since'),
+      limit: lim == null ? null : Number(lim),
+    }, config.defaultRepo);
+    return { status: 200, body: { messages } };
+  }, ['person']);
+
+  router.route('GET', '/api/v1/messages/:idOrShort', async (req) => {
+    requireAuth(req, 'person', 'agent');
+    return { status: 200, body: await getMessage(db, req.params.idOrShort, config.defaultRepo) };
+  }, ['person', 'agent']);
 
   const server = http.createServer((req, res) => { void router.handle(req, res); });
 

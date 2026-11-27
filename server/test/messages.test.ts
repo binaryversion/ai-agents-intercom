@@ -1,0 +1,227 @@
+import { test, before, after, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { startTestApp } from './helpers.ts';
+
+let t: Awaited<ReturnType<typeof startTestApp>>;
+let ana: string, bob: string, carl: string, machineId: string, machineTok: string;
+const api = (path: string, init: RequestInit = {}, token?: string) =>
+  fetch(`${t.url}/api/v1${path}`, {
+    ...init,
+    headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+  });
+const post = (path: string, body: unknown, token?: string) => api(path, { method: 'POST', body: JSON.stringify(body) }, token);
+const login = async (u: string) => {
+  t.github.addUser(`gh-${u}`, u, { member: true });
+  return ((await (await post('/login', { githubToken: `gh-${u}` })).json()) as any).token as string;
+};
+let n = 0;
+const send = (token: string, body: Record<string, unknown>) => post('/messages', { clientId: `c${++n}`, ...body }, token);
+const regAgent = async (owner: string, task: string, terminal: string, harness = 'codex') => {
+  const j = (await (await post('/agents', { task, machineId, terminal, harness }, owner)).json()) as any;
+  return { id: j.id as string, token: j.token as string };
+};
+const dels = async (messageId: string) =>
+  (await t.db.query('SELECT * FROM deliveries WHERE message_id = $1', [messageId])).rows;
+
+before(async () => {
+  t = await startTestApp({ defaultRepo: 'acme/api' });
+  ana = await login('ana'); bob = await login('bob'); carl = await login('carl');
+  const m = (await (await post('/machines', { name: 'jm-laptop' }, ana)).json()) as any;
+  machineId = m.id; machineTok = m.token;
+});
+after(async () => { await t.close(); });
+beforeEach(async () => {
+  await t.db.query('DELETE FROM deliveries');
+  await t.db.query('DELETE FROM messages');
+  await t.db.query('DELETE FROM agents'); // cascades to agent tokens
+  await t.db.query('DELETE FROM tasks');
+});
+
+test('agent question without to goes to its owner with task set', async () => {
+  const ag = await regAgent(ana, '#142', 't7');
+  const r = await send(ag.token, { kind: 'question', body: 'which db?' });
+  assert.equal(r.status, 201);
+  const m = (await r.json()) as any;
+  assert.equal(m.to, 'person:ana');
+  assert.equal(m.task, '#142');
+  assert.equal(m.from.kind, 'agent');
+  assert.equal(m.from.label, "ana's agent on #142 (codex, jm-laptop/t7)");
+  assert.equal(m.short, m.id.replace(/-/g, '').slice(0, 8));
+  const d = await dels(m.id);
+  assert.equal(d.length, 1);
+  assert.equal(d[0].recipient_login, 'ana');
+});
+
+test('task message reaches both active agents and both watchers', async () => {
+  const a1 = await regAgent(ana, '#142', 't1');
+  const a2 = await regAgent(bob, '#142', 't2', 'claude-code');
+  const m = (await (await send(carl, { to: 'task:#142', kind: 'request', subkind: 'review', body: 'pls' })).json()) as any;
+  assert.equal(m.to, 'task:#142');
+  assert.equal(m.task, '#142');
+  const d = await dels(m.id);
+  assert.deepEqual(d.filter((x) => x.recipient_agent_id).map((x) => x.recipient_agent_id).sort(), [a1.id, a2.id].sort());
+  assert.deepEqual(d.filter((x) => x.recipient_login).map((x) => x.recipient_login).sort(), ['ana', 'bob']);
+  assert.ok(d.every((x) => x.state === 'pending'));
+});
+
+test('person sender is not a watcher recipient of their own message', async () => {
+  await regAgent(ana, '#142', 't1');
+  const m = (await (await send(ana, { to: 'task:#142', kind: 'status', body: 'x' })).json()) as any;
+  const d = await dels(m.id);
+  assert.equal(d.filter((x) => x.recipient_login).length, 0);
+  assert.equal(d.filter((x) => x.recipient_agent_id).length, 1);
+});
+
+test('agent sender is excluded from its own task broadcast', async () => {
+  const a1 = await regAgent(ana, '#142', 't1');
+  const a2 = await regAgent(bob, '#142', 't2');
+  const m = (await (await send(a1.token, { to: 'task:#142', kind: 'status', body: 'x' })).json()) as any;
+  const d = await dels(m.id);
+  assert.deepEqual(d.filter((x) => x.recipient_agent_id).map((x) => x.recipient_agent_id), [a2.id]);
+});
+
+test('task message with no active agent is unbound; register binds unbound task deliveries', async () => {
+  const old = await regAgent(ana, '#142', 't1');
+  await api(`/agents/${old.id}`, { method: 'DELETE' }, old.token);
+  const m = (await (await send(carl, { to: 'task:#142', kind: 'question', body: 'anyone?' })).json()) as any;
+  let d = (await dels(m.id)).filter((x) => x.recipient_task);
+  assert.equal(d.length, 1);
+  assert.equal(d[0].recipient_agent_id, null);
+  assert.equal(d[0].recipient_task, 'acme/api#142');
+  const fresh = await regAgent(bob, '#142', 't9');
+  d = (await dels(m.id)).filter((x) => x.recipient_task);
+  assert.equal(d[0].recipient_agent_id, fresh.id);
+});
+
+test('all status reaches persons only; all question also reaches active agents', async () => {
+  const ag = await regAgent(ana, '#142', 't1');
+  const s = (await (await send(bob, { to: 'all', kind: 'status', body: 'hi' })).json()) as any;
+  let d = await dels(s.id);
+  assert.deepEqual(d.map((x) => x.recipient_login).sort(), ['ana', 'carl']);
+  assert.ok(d.every((x) => !x.recipient_agent_id));
+  const q = (await (await send(bob, { to: 'all', kind: 'question', body: 'who?' })).json()) as any;
+  d = await dels(q.id);
+  assert.deepEqual(d.filter((x) => x.recipient_login).map((x) => x.recipient_login).sort(), ['ana', 'carl']);
+  assert.deepEqual(d.filter((x) => x.recipient_agent_id).map((x) => x.recipient_agent_id), [ag.id]);
+});
+
+test('to person:unknown is 404; person:bob delivers to bob', async () => {
+  assert.equal((await send(ana, { to: 'person:nobody', kind: 'status', body: 'x' })).status, 404);
+  const m = (await (await send(ana, { to: 'person:bob', kind: 'question', body: 'x' })).json()) as any;
+  assert.deepEqual((await dels(m.id)).map((x) => x.recipient_login), ['bob']);
+});
+
+test('reply closes open question; second reply does not change closedBy', async () => {
+  const ag = await regAgent(ana, '#142', 't1');
+  const q = (await (await send(ag.token, { kind: 'question', body: 'q?' })).json()) as any;
+  const r1 = await send(ana, { kind: 'reply', replyTo: q.id, body: 'a' });
+  assert.equal(r1.status, 201);
+  const m1 = (await r1.json()) as any;
+  assert.equal(m1.to, 'task:#142');
+  assert.equal(m1.task, '#142');
+  assert.equal(m1.replyTo, q.id);
+  const d = await dels(m1.id);
+  assert.deepEqual(d.map((x) => x.recipient_agent_id), [ag.id]);
+  await send(bob, { kind: 'reply', replyTo: q.id, body: 'b' });
+  const got = (await (await api(`/messages/${q.short}`, {}, ana)).json()) as any;
+  assert.equal(got.closedBy, 'ana');
+  assert.ok(got.closedAt);
+});
+
+test('reply to a person goes to that person; reply requires replyTo', async () => {
+  const q = (await (await send(ana, { to: 'person:bob', kind: 'question', body: 'q' })).json()) as any;
+  const r = (await (await send(bob, { kind: 'reply', replyTo: q.id, body: 'a' })).json()) as any;
+  assert.equal(r.to, 'person:ana');
+  assert.deepEqual((await dels(r.id)).map((x) => x.recipient_login), ['ana']);
+  assert.equal((await send(bob, { kind: 'reply', body: 'a' })).status, 400);
+});
+
+test('reply to agent that is gone becomes unbound on the question\'s task', async () => {
+  const ag = await regAgent(ana, '#142', 't1');
+  const q = (await (await send(ag.token, { kind: 'question', body: 'q?' })).json()) as any;
+  await api(`/agents/${ag.id}`, { method: 'DELETE' }, ag.token);
+  const r = (await (await send(ana, { kind: 'reply', replyTo: q.id, body: 'a' })).json()) as any;
+  const d = await dels(r.id);
+  assert.equal(d.length, 1);
+  assert.equal(d[0].recipient_agent_id, null);
+  assert.equal(d[0].recipient_task, 'acme/api#142');
+  const fresh = await regAgent(bob, '#142', 't2');
+  assert.equal((await dels(r.id))[0].recipient_agent_id, fresh.id);
+});
+
+test('same clientId returns existing message', async () => {
+  await regAgent(ana, '#142', 't1');
+  const body = { clientId: 'dup-1', to: 'task:#142', kind: 'status', body: 'x' };
+  const r1 = await post('/messages', body, bob);
+  const r2 = await post('/messages', body, bob);
+  assert.equal(r1.status, 201);
+  assert.equal(r2.status, 200);
+  const [m1, m2] = [(await r1.json()) as any, (await r2.json()) as any];
+  assert.equal(m1.id, m2.id);
+  assert.equal((await t.db.query('SELECT count(*)::int AS n FROM messages')).rows[0].n, 1);
+  assert.equal((await dels(m1.id)).length, 2);
+  // another sender may reuse the clientId
+  assert.equal((await post('/messages', body, carl)).status, 201);
+});
+
+test('concurrent sends with same clientId create one message', async () => {
+  await regAgent(ana, '#142', 't1');
+  const body = { clientId: 'race', to: 'task:#142', kind: 'status', body: 'x' };
+  const rs = await Promise.all(Array.from({ length: 8 }, () => post('/messages', body, bob)));
+  assert.equal(rs.filter((r) => r.status === 201).length, 1);
+  assert.equal(rs.filter((r) => r.status === 200).length, 7);
+  assert.equal((await t.db.query('SELECT count(*)::int AS n FROM messages')).rows[0].n, 1);
+  assert.equal((await t.db.query('SELECT count(*)::int AS n FROM deliveries')).rows[0].n, 2);
+});
+
+test('GET /messages/<short> resolves; 4-char prefix shared by two messages -> 409 ambiguous', async () => {
+  const m = (await (await send(ana, { to: 'person:bob', kind: 'status', body: 'x' })).json()) as any;
+  const got = await api(`/messages/${m.short}`, {}, bob);
+  assert.equal(got.status, 200);
+  assert.equal(((await got.json()) as any).id, m.id);
+  assert.equal((await api(`/messages/${m.id}`, {}, ana)).status, 200);
+  assert.equal((await api('/messages/deadbeef', {}, ana)).status, 404);
+  await t.db.query(
+    `INSERT INTO messages(id, client_id, sender_login, to_addr, kind, body) VALUES
+     ('aaaa0000-0000-4000-8000-000000000001','x1','ana','person:bob','status','a'),
+     ('aaaa0000-0000-4000-8000-000000000002','x2','ana','person:bob','status','b')`);
+  const amb = await api('/messages/aaaa', {}, ana);
+  assert.equal(amb.status, 409);
+  assert.equal(((await amb.json()) as any).error.code, 'ambiguous');
+  assert.equal((await api('/messages/aaaa0000', {}, ana)).status, 409);
+  assert.equal((await api('/messages/aaaa0000-0000-4000-8000-000000000002', {}, ana)).status, 200);
+});
+
+test('validation: body, kind/subkind, clientId', async () => {
+  assert.equal((await send(ana, { to: 'all', kind: 'status', body: 'x'.repeat(20001) })).status, 400);
+  assert.equal((await send(ana, { to: 'all', kind: 'status', body: 'x'.repeat(20000) })).status, 201);
+  assert.equal((await send(ana, { to: 'all', kind: 'status', body: '  ' })).status, 400);
+  assert.equal((await send(ana, { to: 'all', kind: 'request', subkind: 'deploy', body: 'x' })).status, 400);
+  assert.equal((await send(ana, { to: 'all', kind: 'question', subkind: 'review', body: 'x' })).status, 400);
+  assert.equal((await send(ana, { to: 'all', kind: 'status', subkind: 'done', body: 'x' })).status, 201);
+  assert.equal((await send(ana, { to: 'all', kind: 'shout', body: 'x' })).status, 400);
+  assert.equal((await post('/messages', { to: 'all', kind: 'status', body: 'x' }, ana)).status, 400);
+  assert.equal((await send(ana, { kind: 'status', body: 'x' })).status, 400); // person needs `to`
+  assert.equal((await send(ana, { to: 'nowhere', kind: 'status', body: 'x' })).status, 400);
+  assert.equal((await send(ana, { to: 'task:hello', kind: 'status', body: 'x' })).status, 400);
+});
+
+test('machine token cannot POST /messages (403 forbidden)', async () => {
+  const r = await send(machineTok, { to: 'all', kind: 'status', body: 'x' });
+  assert.equal(r.status, 403);
+  assert.equal(((await r.json()) as any).error.code, 'forbidden');
+  assert.equal((await send('', { to: 'all', kind: 'status', body: 'x' })).status, 401);
+});
+
+test('GET /messages lists newest first, person-only, filters by task', async () => {
+  const ag = await regAgent(ana, '#142', 't1');
+  await send(ana, { to: 'task:#142', kind: 'status', body: 'one' });
+  await send(ana, { to: 'person:bob', kind: 'status', body: 'two' });
+  const l = (await (await api('/messages?task=%23142', {}, bob)).json()) as any;
+  assert.deepEqual(l.messages.map((m: any) => m.body), ['one']);
+  const all = (await (await api('/messages?limit=1', {}, bob)).json()) as any;
+  assert.deepEqual(all.messages.map((m: any) => m.body), ['two']);
+  assert.equal((await api('/messages', {}, ag.token)).status, 403);
+  assert.equal((await api('/messages', {}, machineTok)).status, 403);
+  assert.equal((await api('/messages/aaaa', {}, machineTok)).status, 403);
+});
