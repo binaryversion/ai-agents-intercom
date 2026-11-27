@@ -128,6 +128,15 @@ on_a wake
 screen_has "[intercom] Question from bob on all" || fail "hc read $TERM_ADDR has no '[intercom] Question from bob on all'"
 screen_has "[msg $BSHORT]" || fail "hc read $TERM_ADDR does not show bob's message id $BSHORT"
 
+step "ana asks the task a question; the agent's reply reaches ana's inbox"
+aq=$(on_a send "$TASK" "Did the tests pass?" --kind question --json)
+AQSHORT=$(jq -r .short <<<"$aq")
+ar=$(agent reply "$AQSHORT" "Yes, all green." --json)
+ARID=$(jq -r .id <<<"$ar")
+[ "$(jq -r .from.kind <<<"$ar")" = agent ] || fail "the reply to $AQSHORT was not sent as the agent: $ar"
+on_a inbox --json | jq -e --arg id "$ARID" 'any(.items[]; .msg.id == $id and .msg.kind == "reply")' >/dev/null \
+  || fail "the agent's reply to $AQSHORT is not in ana's inbox"
+
 step "the agent reports done; it shows in recent"
 d=$(agent done --json "Cache listens on 6380.")
 DID=$(jq -r .id <<<"$d")

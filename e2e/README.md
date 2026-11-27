@@ -13,7 +13,8 @@
 - Two "machines" are two temporary `INTERCOM_HOME` dirs: `machine-a` (ana) and `machine-b` (bob). Each runs
   `setup`, `login --token`, `machine add`.
 - The agent is a real hc terminal (`hc run --bg bash`) running `fake-agent.mjs`, a stand-in harness that reports
-  its status to hc (OSC 7501) as a coding agent does: `idle` at start, `working` while text is typed, then `done`.
+  its status to hc (OSC 7501) as a coding agent does, naming itself `claude-code` (the harness it registers with):
+  `idle` at start, `working` while text is typed, then `done`.
   A plain bash shell reports no status, so the waker would never type into it. Agent commands run with
   `HC_TERMINAL_ID` set to that terminal, as if run inside it.
 
@@ -25,7 +26,9 @@ The flow:
    machine-a types it: `hc read` shows `[intercom] Reply from ana` and the reply text.
 4. bob sends a question to `all`. After the agent's turn ends, the next wake types
    `[intercom] Question from bob on all` into the terminal.
-5. The agent runs `done`. The message is in `recent` for both ana and bob.
+5. ana sends a question to the agent's task and the agent answers with `intercom reply`: the reply is in ana's
+   `inbox --json` (the panel's "For you" list reads the same inbox).
+6. The agent runs `done`. The message is in `recent` for both ana and bob.
 
 ## Prerequisites
 
