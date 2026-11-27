@@ -88,7 +88,7 @@ export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
   }, ['person', 'agent']);
 
   const machineOnly = (req: Parameters<typeof requireAuth>[0]) => requireAuth(req, 'machine');
-  const ownMachine = (req: { auth: any; params: Record<string, string> }) => {
+  const ownMachine = (req: Parameters<typeof requireAuth>[0] & { params: Record<string, string> }) => {
     const a = machineOnly(req);
     if (a.machineId !== req.params.id) throw new HttpError(403, 'forbidden', 'token belongs to a different machine');
     return a.machineId!;

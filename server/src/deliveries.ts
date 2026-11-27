@@ -1,6 +1,6 @@
 import type { Db } from './db.ts';
 import { HttpError, type Auth } from './http.ts';
-import { markGone } from './agents.ts';
+import { markGone, unbindGoneDeliveries } from './agents.ts';
 import { MSG_SELECT, toMsg, type Msg } from './messages.ts';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -131,13 +131,18 @@ export async function ack(db: Db, machineId: string, ids: unknown): Promise<void
 export async function release(db: Db, machineId: string, ids: unknown): Promise<void> {
   const list = idList(ids);
   if (list.length === 0) return;
-  await db.query(
-    `UPDATE deliveries d SET claimed_until = NULL
-     FROM agents a
-     WHERE d.id = ANY($1::uuid[]) AND d.state = 'pending'
-       AND a.id = d.recipient_agent_id AND a.machine_id = $2`,
-    [list, machineId],
-  );
+  await db.tx(async (c) => {
+    const r = await c.query(
+      `UPDATE deliveries d SET claimed_until = NULL
+       FROM agents a
+       WHERE d.id = ANY($1::uuid[]) AND d.state = 'pending'
+         AND a.id = d.recipient_agent_id AND a.machine_id = $2
+       RETURNING a.id AS agent_id`,
+      [list, machineId],
+    );
+    // a row still bound to an agent that went gone meanwhile goes back to the task
+    await unbindGoneDeliveries(c, [...new Set(r.rows.map((x) => x.agent_id as string))]);
+  });
 }
 
 export async function markRead(db: Db, auth: Auth, ids: unknown): Promise<void> {

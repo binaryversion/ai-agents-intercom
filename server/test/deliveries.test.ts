@@ -233,3 +233,54 @@ test('agent inbox shows pending and delivered, read removes', async () => {
   await post('/deliveries/read', { ids: j.items.map((i: any) => i.deliveryId) }, ag.token);
   assert.equal(((await (await api('/inbox', {}, ag.token)).json()) as any).items.length, 0);
 });
+
+const claimedRow = async (terminal = 't1') => {
+  const ag = await regAgent(ana, '#1', terminal);
+  await send(bob, { to: 'task:#1', kind: 'status', body: 'hi' });
+  const [item] = await reportItems(ag.id);
+  assert.deepEqual(await claim([item.deliveryId]), [item.deliveryId]);
+  return { ag, id: item.deliveryId as string };
+};
+const rowOf = async (id: string) => (await t.db.query('SELECT state, recipient_agent_id, claimed_until FROM deliveries WHERE id = $1', [id])).rows[0];
+
+test('claim, agent gone, ack: delivered and never re-offered to a new agent', async () => {
+  const { ag, id } = await claimedRow();
+  await report([], [ag.id]);
+  assert.equal((await rowOf(id)).recipient_agent_id, ag.id); // live lease keeps it bound
+  const next = await regAgent(ana, '#1', 't1'); // same terminal re-registers
+  assert.equal((await reportItems(next.id)).length, 0);
+  await post('/deliveries/ack', { ids: [id] }, machineTok);
+  assert.equal((await rowOf(id)).state, 'delivered');
+  assert.equal((await reportItems(next.id)).length, 0);
+  assert.equal((await t.db.query("SELECT 1 FROM deliveries WHERE state = 'pending' AND recipient_task IS NOT NULL")).rowCount, 0);
+});
+
+test('claim, agent gone, release: row unbound and next agent gets exactly one copy', async () => {
+  const { ag, id } = await claimedRow();
+  await report([], [ag.id]);
+  await post('/deliveries/release', { ids: [id] }, machineTok);
+  const row = await rowOf(id);
+  assert.equal(row.recipient_agent_id, null);
+  assert.equal(row.claimed_until, null);
+  const next = await regAgent(ana, '#1', 't2');
+  assert.equal((await reportItems(next.id)).length, 1);
+});
+
+test('claim, agent gone, lease expires, sweepOnce: row unbound', async () => {
+  const { ag, id } = await claimedRow();
+  await report([], [ag.id]);
+  await sweepOnce(t.db, t.config);
+  assert.equal((await rowOf(id)).recipient_agent_id, ag.id); // lease still live
+  await t.db.query("UPDATE deliveries SET claimed_until = now() - interval '1 second'");
+  await sweepOnce(t.db, t.config);
+  assert.equal((await rowOf(id)).recipient_agent_id, null);
+  const next = await regAgent(ana, '#1', 't2');
+  assert.equal((await reportItems(next.id)).length, 1);
+});
+
+test('ack after the lease expired still marks delivered', async () => {
+  const { id } = await claimedRow();
+  await t.db.query("UPDATE deliveries SET claimed_until = now() - interval '1 minute'");
+  await post('/deliveries/ack', { ids: [id] }, machineTok);
+  assert.equal((await rowOf(id)).state, 'delivered');
+});

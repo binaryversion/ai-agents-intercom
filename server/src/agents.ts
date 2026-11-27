@@ -7,12 +7,16 @@ import { ensureTask, type Queryable } from './tasks.ts';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const HARNESSES = ['claude-code', 'codex'];
 
-// Marks agents gone and releases their pending deliveries so the next agent on the task can pick them up.
-export async function markGone(c: Queryable, agentIds: string[]): Promise<void> {
-  if (agentIds.length === 0) return;
-  await c.query("UPDATE agents SET state = 'gone' WHERE id = ANY($1::uuid[])", [agentIds]);
+// Unbinds pending deliveries held by gone agents (all gone agents when agentIds is null) so the next agent on the
+// task can pick them up. Rows with a live claim lease stay bound: a waker is typing them right now and its ack must
+// still land; release or the lease expiring (sweep) unbinds them later.
+export async function unbindGoneDeliveries(c: Queryable, agentIds: string[] | null): Promise<void> {
   await c.query(
-    "UPDATE deliveries SET recipient_agent_id = NULL, claimed_until = NULL WHERE recipient_agent_id = ANY($1::uuid[]) AND state = 'pending'",
+    `UPDATE deliveries d SET recipient_agent_id = NULL, claimed_until = NULL
+     FROM agents a
+     WHERE a.id = d.recipient_agent_id AND a.state = 'gone' AND d.state = 'pending'
+       AND (d.claimed_until IS NULL OR d.claimed_until < now())
+       AND ($1::uuid[] IS NULL OR a.id = ANY($1::uuid[]))`,
     [agentIds],
   );
   // several agents on one task each held a copy of the same message; keep one unbound copy per (message, task)
@@ -22,6 +26,13 @@ export async function markGone(c: Queryable, agentIds: string[]): Promise<void> 
        AND k.state = 'pending' AND k.recipient_agent_id IS NULL AND k.recipient_login IS NULL
        AND k.message_id = d.message_id AND k.recipient_task = d.recipient_task AND k.id < d.id`,
   );
+}
+
+// Marks agents gone and releases their unclaimed pending deliveries.
+export async function markGone(c: Queryable, agentIds: string[]): Promise<void> {
+  if (agentIds.length === 0) return;
+  await c.query("UPDATE agents SET state = 'gone' WHERE id = ANY($1::uuid[])", [agentIds]);
+  await unbindGoneDeliveries(c, agentIds);
 }
 
 export async function registerAgent(

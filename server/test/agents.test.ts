@@ -99,7 +99,7 @@ test('markGone unbinds pending deliveries; register binds unbound task deliverie
      VALUES (gen_random_uuid(), 'c1', 'bob', 'task:acme/api#400', 'question', 'hi', 'acme/api#400') RETURNING id`);
   await t.db.query(
     `INSERT INTO deliveries(id, message_id, recipient_agent_id, recipient_task, claimed_until)
-     VALUES (gen_random_uuid(), $1, $2, 'acme/api#400', now() + interval '1 minute')`, [m.rows[0].id, a.id]);
+     VALUES (gen_random_uuid(), $1, $2, 'acme/api#400', now() - interval '1 minute')`, [m.rows[0].id, a.id]);
   await api(`/agents/${a.id}`, { method: 'DELETE' }, a.token);
   let d = (await t.db.query('SELECT recipient_agent_id, claimed_until FROM deliveries')).rows[0];
   assert.equal(d.recipient_agent_id, null);

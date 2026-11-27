@@ -1,8 +1,8 @@
 import type { Db } from './db.ts';
 import type { Config } from './config.ts';
-import { markGone } from './agents.ts';
+import { markGone, unbindGoneDeliveries } from './agents.ts';
 
-// Marks active agents that no machine has reported recently as gone; their pending deliveries become unbound.
+// Marks agents that no machine has reported recently as gone and unbinds their pending deliveries (once any lease lapses).
 export async function sweepOnce(db: Db, config: Pick<Config, 'agentGoneMinutes'>): Promise<number> {
   return db.tx(async (c) => {
     const r = await c.query(
@@ -10,6 +10,8 @@ export async function sweepOnce(db: Db, config: Pick<Config, 'agentGoneMinutes'>
       [config.agentGoneMinutes * 60],
     );
     await markGone(c, r.rows.map((x) => x.id));
+    // rows held by already-gone agents whose claim lease has since expired
+    await unbindGoneDeliveries(c, null);
     return r.rowCount ?? 0;
   });
 }
