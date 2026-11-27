@@ -14,6 +14,7 @@ jq -n --arg c "$CL_HERDR" '{hooks:{SessionStart:[{matcher:"^(startup|resume|clea
 jq -n --arg c "$CX_HERDR" '{hooks:{SessionStart:[{hooks:[{command:$c,timeout:10,type:"command"}]}]}}' > "$HOME/.codex/hooks.json"
 printf '# my codex rules\n\nkeep me\n' > "$HOME/.codex/AGENTS.md"
 
+mkdir -p "$HOME/.config/herdr-app"
 export INTERCOM_SKIP_TIMER=1 INTERCOM_SKIP_LOGIN=1
 bash "$install" >/dev/null
 bash "$install" >/dev/null
@@ -33,6 +34,21 @@ grep -q 'keep me' "$HOME/.codex/AGENTS.md" || fail "AGENTS.md existing content l
 [ -f "$HOME/.claude/skills/intercom/SKILL.md" ] || fail "skill missing"
 [ -x "$HOME/.local/bin/intercom" ] || fail "wrapper not executable"
 "$HOME/.local/bin/intercom" --help >/dev/null || fail "intercom does not run"
+
+# wrapper pins an absolute node path
+grep -Eq '^exec "/[^"]+/node" ' "$HOME/.local/bin/intercom" || fail "wrapper has no absolute node path"
+# Herdr mod copied into the (fake) Herdr home, and skippable
+cmp -s "$here/../../mod/intercom/main.js" "$HOME/.config/herdr-app/mods/intercom/main.js" || fail "mod main.js not installed"
+[ -f "$HOME/.config/herdr-app/mods/intercom/mod.json" ] || fail "mod.json not installed"
+rm -rf "$HOME/.config/herdr-app/mods"
+INTERCOM_SKIP_MOD=1 bash "$install" >/dev/null
+[ ! -e "$HOME/.config/herdr-app/mods/intercom" ] || fail "INTERCOM_SKIP_MOD ignored"
+# a lone marker leaves AGENTS.md untouched
+printf '# mine\n<!-- intercom:start -->\nhalf\n' > "$HOME/.codex/AGENTS.md"
+cp "$HOME/.codex/AGENTS.md" "$T/agents.before"
+bash "$install" >/dev/null 2>"$T/warn" || fail "install failed with a lone marker"
+cmp -s "$T/agents.before" "$HOME/.codex/AGENTS.md" || fail "lone marker: AGENTS.md changed"
+grep -q 'only one of the intercom markers' "$T/warn" || fail "lone marker: no warning"
 
 # hook command never fails, and does nothing without INTERCOM_TASK
 cmd="$(jq -r '.hooks.SessionStart[].hooks[].command | select(contains("intercom"))' "$C")"

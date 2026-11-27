@@ -1,7 +1,7 @@
 #!/bin/bash
 # Installs the intercom CLI, harness wiring (Claude Code skill+hooks, Codex AGENTS+hooks) and the waker timer.
 # Usage: install.sh [--server URL] [--machine NAME]
-# Test switches: INTERCOM_SKIP_TIMER=1, INTERCOM_SKIP_LOGIN=1.
+# Test switches: INTERCOM_SKIP_TIMER=1, INTERCOM_SKIP_LOGIN=1, INTERCOM_SKIP_MOD=1 (no Herdr panel).
 # Re-running is safe: hooks are merged (deduped by command), the AGENTS.md section is replaced.
 set -euo pipefail
 
@@ -27,7 +27,9 @@ SHARE="$HOME/.local/share/intercom"
 # --- CLI: script in share/, sh wrapper on PATH ---
 mkdir -p "$HOME/.local/bin" "$SHARE"
 cp "$SRC" "$SHARE/intercom.mjs"
-printf '#!/bin/sh\nexec node "$HOME/.local/share/intercom/intercom.mjs" "$@"\n' > "$BIN"
+# absolute node path: systemd user units and Herdr mods run with a minimal PATH
+NODE="$(command -v node)"
+printf '#!/bin/sh\nexec "%s" "$HOME/.local/share/intercom/intercom.mjs" "$@"\n' "$NODE" > "$BIN"
 chmod +x "$BIN"
 
 # --- Claude Code skill ---
@@ -37,10 +39,17 @@ cp "$HERE/claude/skill/SKILL.md" "$HOME/.claude/skills/intercom/SKILL.md"
 # --- Codex AGENTS.md section between markers (replaced on rerun) ---
 AGENTS="$HOME/.codex/AGENTS.md"
 mkdir -p "$HOME/.codex"; touch "$AGENTS"
-tmp="$(mktemp)"
-awk '/<!-- intercom:start -->/{skip=1} !skip{print} /<!-- intercom:end -->/{skip=0}' "$AGENTS" > "$tmp"
-{ cat "$tmp"; echo '<!-- intercom:start -->'; cat "$HERE/codex/AGENTS.intercom.md"; echo '<!-- intercom:end -->'; } > "$AGENTS"
-rm -f "$tmp"
+has_start=0; has_end=0
+grep -q '<!-- intercom:start -->' "$AGENTS" && has_start=1
+grep -q '<!-- intercom:end -->' "$AGENTS" && has_end=1
+if [ "$has_start" != "$has_end" ]; then
+  echo "intercom install: $AGENTS has only one of the intercom markers; leaving it unchanged (fix or remove the marker, then re-run)" >&2
+else
+  tmp="$(mktemp)"
+  awk '/<!-- intercom:start -->/{skip=1} !skip{print} /<!-- intercom:end -->/{skip=0}' "$AGENTS" > "$tmp"
+  { cat "$tmp"; echo '<!-- intercom:start -->'; cat "$HERE/codex/AGENTS.intercom.md"; echo '<!-- intercom:end -->'; } > "$AGENTS"
+  rm -f "$tmp"
+fi
 
 # --- Hooks: merge an entry into .hooks.<event>, never replace; skip when the exact command is present ---
 # merge_hook <file> <event> <command>
@@ -83,8 +92,11 @@ if [ -z "${INTERCOM_SKIP_TIMER:-}" ]; then
   esac
 fi
 
-# --- Herdr mod: Task 11 installs it here ---
-# (intentionally empty until Task 11)
+# --- Herdr mod: copied when Herdr is present ---
+if [ -z "${INTERCOM_SKIP_MOD:-}" ] && [ -d "$HOME/.config/herdr-app" ]; then
+  mkdir -p "$HOME/.config/herdr-app/mods/intercom"
+  cp "$HERE/../mod/intercom/mod.json" "$HERE/../mod/intercom/main.js" "$HOME/.config/herdr-app/mods/intercom/"
+fi
 
 # --- Server, login, machine registration ---
 if [ -z "${INTERCOM_SKIP_LOGIN:-}" ]; then
