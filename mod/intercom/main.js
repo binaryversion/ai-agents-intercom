@@ -2,6 +2,7 @@
 // Data comes only from the intercom CLI (`ls --json` every 5 s); replies and new messages go through it too.
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { decideToasts } from "./seen.js";
 import { exec, run, theme, notify, checking } from "herdr";
 
 const POLL_MS = 5000;
@@ -126,15 +127,10 @@ export default class Intercom extends View {
       ...this.data.needsYou.map((m) => ({ id: `n:${m.short}`, m, title: `${who(m)} needs you`, level: "warning" })),
       ...this.data.waiting.map((w) => ({ id: `w:${w.msg.short}`, m: w.msg, title: `Waiting too long: ${w.msg.short}`, level: "error" })),
     ];
-    const stored = loadSeen();
-    const seen = new Set(stored ?? []);
-    const fresh = items.filter((i) => !seen.has(i.id));
-    if (!fresh.length) return;
-    fresh.forEach((i) => seen.add(i.id));
-    saveSeen([...seen]);
-    if (stored === null) return;   // first run: what is already there is not news
-    fresh.slice(0, MAX_TOASTS).forEach((i) => notify({ title: i.title, body: oneLine(firstLine(i.m.body), 160), level: i.level }));
-    if (fresh.length > MAX_TOASTS) notify({ title: `${fresh.length - MAX_TOASTS} more messages`, level: "info" });
+    const { seen, toasts, extra } = decideToasts(loadSeen(), items, MAX_TOASTS);
+    saveSeen(seen);
+    toasts.forEach((i) => notify({ title: i.title, body: oneLine(firstLine(i.m.body), 160), level: i.level }));
+    if (extra) notify({ title: `${extra} more messages`, level: "info" });
   }
 
   sendReply(cx) {
@@ -144,7 +140,7 @@ export default class Intercom extends View {
     this.reply.set_value("");
     this.replyTo = null;
     cx.spawn(async (cx) => {
-      const r = await this.cli(["reply", short, text, ...this.asArgs()]);
+      const r = await this.cli(["reply", ...this.asArgs(), "--", short, text]);
       this.error = r.ok ? null : `reply failed: ${r.err}`;
       cx.notify();
       this.poll(cx);
@@ -160,7 +156,7 @@ export default class Intercom extends View {
     this.text.set_value("");
     this.composing = false;
     cx.spawn(async (cx) => {
-      const r = await this.cli(["send", to, text, "--kind", this.kind, ...this.asArgs()]);
+      const r = await this.cli(["send", "--kind", this.kind, ...this.asArgs(), "--", to, text]);
       this.error = r.ok ? null : `send failed: ${r.err}`;
       cx.notify();
       this.poll(cx);
@@ -177,9 +173,9 @@ export default class Intercom extends View {
     try { run("agent.focus", { terminal: m.from.terminal }); } catch (e) { this.error = `open agent: ${oneLine(e?.message ?? e)}`; }
   }
 
-  row(m, { note = null, actions = false } = {}) {
+  row(m, section, { note = null, actions = false } = {}) {
     const t = theme();
-    const p = `${actions ? "n" : "r"}-${m.short}`;
+    const p = `${section}-${m.short}`;
     const open = this.replyTo === m.short;
     return v_flex().id(`row-${p}`).gap(3).py(6).px(10)
       .child(h_flex().gap(6).items_center()
@@ -220,10 +216,10 @@ export default class Intercom extends View {
         .child(div().text_size(11.5).text_color(n ? t.blocked : t.dim).child(`● ${n} need you`)))
       .when(Boolean(this.error), (el) => el.child(div().px(10).py(5).text_size(11.5).text_color(t.blocked).bg(t.raised).child(`intercom: ${this.error}`)))
       .child(v_flex().id("intercom-scroll").flex_1().min_h(0).overflow_y_scrollbar().pb(8)
-        .child(this.section("NEEDS YOU", n, d.needsYou.map((m) => this.row(m, { actions: true }))))
+        .child(this.section("NEEDS YOU", n, d.needsYou.map((m) => this.row(m, "n", { actions: true }))))
         .child(this.section("WAITING TOO LONG", d.waiting.length, d.waiting.map((w) =>
-          this.row(w.msg, { note: `${w.msg.to ? `to ${w.msg.to} ` : ""}${w.reason}` }))))
-        .child(this.section("RECENT", 0, d.recent.map((m) => this.row(m)))))
+          this.row(w.msg, "w", { note: `${w.msg.to ? `to ${w.msg.to} ` : ""}${w.reason}` }))))
+        .child(this.section("RECENT", 0, d.recent.map((m) => this.row(m, "r")))))
       .child(this.composer(cx));
   }
 

@@ -39,6 +39,7 @@ grep -q 'keep me' "$HOME/.codex/AGENTS.md" || fail "AGENTS.md existing content l
 grep -Eq '^exec "/[^"]+/node" ' "$HOME/.local/bin/intercom" || fail "wrapper has no absolute node path"
 # Herdr mod copied into the (fake) Herdr home, and skippable
 cmp -s "$here/../../mod/intercom/main.js" "$HOME/.config/herdr-app/mods/intercom/main.js" || fail "mod main.js not installed"
+[ -f "$HOME/.config/herdr-app/mods/intercom/seen.js" ] || fail "seen.js not installed"
 [ -f "$HOME/.config/herdr-app/mods/intercom/mod.json" ] || fail "mod.json not installed"
 rm -rf "$HOME/.config/herdr-app/mods"
 INTERCOM_SKIP_MOD=1 bash "$install" >/dev/null

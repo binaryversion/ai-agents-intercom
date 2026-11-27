@@ -95,7 +95,7 @@ fi
 # --- Herdr mod: copied when Herdr is present ---
 if [ -z "${INTERCOM_SKIP_MOD:-}" ] && [ -d "$HOME/.config/herdr-app" ]; then
   mkdir -p "$HOME/.config/herdr-app/mods/intercom"
-  cp "$HERE/../mod/intercom/mod.json" "$HERE/../mod/intercom/main.js" "$HOME/.config/herdr-app/mods/intercom/"
+  cp "$HERE/../mod/intercom/mod.json" "$HERE/../mod/intercom/main.js" "$HERE/../mod/intercom/seen.js" "$HOME/.config/herdr-app/mods/intercom/"
 fi
 
 # --- Server, login, machine registration ---
