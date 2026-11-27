@@ -18,7 +18,7 @@ const KINDS = ['question', 'request', 'status', 'reply'];
 const SUBKINDS: Record<string, string[]> = { request: ['review', 'verify'], status: ['done'], question: [], reply: [] };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const MSG_SELECT = `
+export const MSG_SELECT = `
   SELECT m.*, a.harness AS a_harness, a.terminal AS a_terminal, a.task AS a_task, a.owner AS a_owner, mc.name AS a_machine
   FROM messages m
   LEFT JOIN agents a ON a.id = m.sender_agent_id

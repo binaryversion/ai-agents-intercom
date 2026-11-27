@@ -5,6 +5,7 @@ import { Router, HttpError, requireAuth } from './http.ts';
 import { createAdhoc, normalizeTask, displayTask } from './tasks.ts';
 import { registerAgent, markGone } from './agents.ts';
 import { sendMessage, getMessage, listMessages } from './messages.ts';
+import { inbox, machineAgents, machineReport, claim, ack, release, markRead } from './deliveries.ts';
 import { githubLogin, headerAuthenticator, issueToken, registerMachine } from './auth.ts';
 
 export type Deps = { db?: Db; fetch?: typeof fetch };
@@ -84,6 +85,50 @@ export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
   router.route('GET', '/api/v1/messages/:idOrShort', async (req) => {
     requireAuth(req, 'person', 'agent');
     return { status: 200, body: await getMessage(db, req.params.idOrShort, config.defaultRepo) };
+  }, ['person', 'agent']);
+
+  const machineOnly = (req: Parameters<typeof requireAuth>[0]) => requireAuth(req, 'machine');
+  const ownMachine = (req: { auth: any; params: Record<string, string> }) => {
+    const a = machineOnly(req);
+    if (a.machineId !== req.params.id) throw new HttpError(403, 'forbidden', 'token belongs to a different machine');
+    return a.machineId!;
+  };
+
+  router.route('GET', '/api/v1/machines/:id/agents', async (req) => {
+    return { status: 200, body: { agents: await machineAgents(db, ownMachine(req)) } };
+  }, ['machine']);
+
+  router.route('POST', '/api/v1/machines/:id/report', async (req) => {
+    const id = ownMachine(req);
+    return { status: 200, body: await machineReport(db, id, req.body ?? {}, config.defaultRepo) };
+  }, ['machine']);
+
+  router.route('GET', '/api/v1/inbox', async (req) => {
+    const a = requireAuth(req, 'person', 'agent');
+    return { status: 200, body: { items: await inbox(db, a, config.defaultRepo) } };
+  }, ['person', 'agent']);
+
+  router.route('POST', '/api/v1/deliveries/claim', async (req) => {
+    const a = machineOnly(req);
+    return { status: 200, body: { claimed: await claim(db, a.machineId!, req.body?.ids) } };
+  }, ['machine']);
+
+  router.route('POST', '/api/v1/deliveries/ack', async (req) => {
+    const a = machineOnly(req);
+    await ack(db, a.machineId!, req.body?.ids);
+    return { status: 204 };
+  }, ['machine']);
+
+  router.route('POST', '/api/v1/deliveries/release', async (req) => {
+    const a = machineOnly(req);
+    await release(db, a.machineId!, req.body?.ids);
+    return { status: 204 };
+  }, ['machine']);
+
+  router.route('POST', '/api/v1/deliveries/read', async (req) => {
+    const a = requireAuth(req, 'person', 'agent');
+    await markRead(db, a, req.body?.ids);
+    return { status: 204 };
   }, ['person', 'agent']);
 
   const server = http.createServer((req, res) => { void router.handle(req, res); });

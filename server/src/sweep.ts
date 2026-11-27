@@ -1,0 +1,26 @@
+import type { Db } from './db.ts';
+import type { Config } from './config.ts';
+import { markGone } from './agents.ts';
+
+// Marks active agents that no machine has reported recently as gone; their pending deliveries become unbound.
+export async function sweepOnce(db: Db, config: Pick<Config, 'agentGoneMinutes'>): Promise<number> {
+  return db.tx(async (c) => {
+    const r = await c.query(
+      "SELECT id FROM agents WHERE state = 'active' AND last_seen_at < now() - make_interval(secs => $1) ORDER BY id FOR UPDATE",
+      [config.agentGoneMinutes * 60],
+    );
+    await markGone(c, r.rows.map((x) => x.id));
+    return r.rowCount ?? 0;
+  });
+}
+
+export function startSweep(db: Db, config: Pick<Config, 'agentGoneMinutes'>, everyMs = 60_000): { stop(): void } {
+  let running = false;
+  const timer = setInterval(() => {
+    if (running) return;
+    running = true;
+    sweepOnce(db, config).catch((e) => console.error('sweep failed', e)).finally(() => { running = false; });
+  }, everyMs);
+  timer.unref();
+  return { stop: () => clearInterval(timer) };
+}
