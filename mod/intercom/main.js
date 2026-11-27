@@ -1,12 +1,14 @@
-// Intercom panel: what needs you, what has waited too long, what happened lately.
-// Data comes only from the intercom CLI (`ls --json` every 5 s); replies and new messages go through it too.
+// Intercom panel: what needs you, what was sent to you, what has waited too long, what happened lately.
+// Data comes only from the intercom CLI (`ls --json` and `inbox --json` every 5 s); replies, new messages and
+// marking read go through it too.
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { decideToasts } from "./seen.js";
+import { decideToasts, forYouItems } from "./seen.js";
 import { exec, run, theme, notify, checking } from "herdr";
 
 const POLL_MS = 5000;
-const SEEN_KEY = "seen";
+const SEEN_KEY = "seen";            // ids toasted from needsYou / waiting
+const SEEN_INBOX_KEY = "seenInbox"; // inbox delivery ids toasted (own key: the first run seeds it quietly)
 const SEEN_MAX = 500;
 const MAX_TOASTS = 3;      // per poll; the rest are folded into one toast
 const KIND_MARK = { question: "?", request: "⚑", reply: "↩", status: "·", note: "·" };
@@ -24,11 +26,11 @@ const oneLine = (t, n = 200) => String(t ?? "").replace(/\s+/g, " ").trim().slic
 const mark = (m) => (m.subkind === "done" ? "✓" : KIND_MARK[m.kind] ?? "·");
 const who = (m) => `${m.from?.label ?? "?"}${m.from?.machine ? ` (${m.from.machine})` : ""}`;
 
-function loadSeen() {
-  try { const v = JSON.parse(localStorage.getItem(SEEN_KEY) ?? "null"); return Array.isArray(v) ? v : null; } catch { return null; }
+function loadSeen(key) {
+  try { const v = JSON.parse(localStorage.getItem(key) ?? "null"); return Array.isArray(v) ? v : null; } catch { return null; }
 }
-function saveSeen(list) {
-  try { localStorage.setItem(SEEN_KEY, JSON.stringify(list.slice(-SEEN_MAX))); } catch { /* per-viewer nicety only */ }
+function saveSeen(key, list) {
+  try { localStorage.setItem(key, JSON.stringify(list.slice(-SEEN_MAX))); } catch { /* per-viewer nicety only */ }
 }
 
 const PRESSED = {};
@@ -48,12 +50,14 @@ function button(id, text, action, { primary = false, tip = null } = {}) {
 export default class Intercom extends View {
   init(_props, cx) {
     this.data = { needsYou: [], waiting: [], recent: [] };
+    this.forYou = [];          // inbox items ({deliveryId, msg}) not already under Needs you
+    this.dismissed = new Set(); // delivery ids marked read here (hidden at once)
     this.error = null;
     this.bin = null;
     this.me = null;
     this.login = null;
     this.busy = false;
-    this.replyTo = null;      // short id of the message being answered
+    this.replyTo = null;      // { key: row key, short: message short id } of the reply box that is open
     this.composing = false;
     this.kind = "status";
     // text inputs are made when first needed (they load fonts, which a font-less `herdr-app check` host lacks)
@@ -103,6 +107,12 @@ export default class Intercom extends View {
     try { data = JSON.parse(r.out); } catch { this.error = "intercom ls: unreadable output"; return; }
     this.error = null;
     this.data = { needsYou: data.needsYou ?? [], waiting: data.waiting ?? [], recent: data.recent ?? [] };
+    // replies and other messages addressed to this person live only in their inbox
+    const ib = await this.cli(["inbox", "--json", ...this.asArgs()]);
+    let items = null;
+    if (ib.ok) { try { items = JSON.parse(ib.out).items ?? []; } catch { /* below */ } }
+    if (items) this.forYou = forYouItems(this.data.needsYou, items);
+    else this.error = `inbox: ${ib.ok ? "unreadable output" : ib.err}`; // keep the last good list
     this.toastNew();
   }
 
@@ -127,15 +137,37 @@ export default class Intercom extends View {
       ...this.data.needsYou.map((m) => ({ id: `n:${m.short}`, m, title: `${who(m)} needs you`, level: "warning" })),
       ...this.data.waiting.map((w) => ({ id: `w:${w.msg.short}`, m: w.msg, title: `Waiting too long: ${w.msg.short}`, level: "error" })),
     ];
-    const { seen, toasts, extra } = decideToasts(loadSeen(), items, MAX_TOASTS);
-    saveSeen(seen);
-    toasts.forEach((i) => notify({ title: i.title, body: oneLine(firstLine(i.m.body), 160), level: i.level }));
+    const inbox = this.forYou.map((i) => ({
+      id: `f:${i.deliveryId}`, m: i.msg, level: "info",
+      title: `${i.msg.kind === "reply" ? "Reply" : "Message"} from ${who(i.msg)}`,
+    }));
+    let extra = 0;
+    for (const [key, list] of [[SEEN_KEY, items], [SEEN_INBOX_KEY, inbox]]) {
+      const r = decideToasts(loadSeen(key), list, MAX_TOASTS);
+      saveSeen(key, r.seen);
+      r.toasts.forEach((i) => notify({ title: i.title, body: oneLine(firstLine(i.m.body), 160), level: i.level }));
+      extra += r.extra;
+    }
     if (extra) notify({ title: `${extra} more messages`, level: "info" });
+  }
+
+  // ✓ on a For you row: `intercom read <deliveryId>`.
+  dismiss(item, cx) {
+    const id = item.deliveryId;
+    this.dismissed.add(id);
+    cx.spawn(async (cx) => {
+      const r = await this.cli(["read", ...this.asArgs(), "--", id]);
+      // on success the id stays in `dismissed`, so a poll that was already running cannot bring the row back
+      if (!r.ok) { this.error = `mark read failed: ${r.err}`; this.dismissed.delete(id); }
+      cx.notify();
+      this.poll(cx);
+    });
+    cx.notify();
   }
 
   sendReply(cx) {
     const text = this.reply?.value().trim();
-    const short = this.replyTo;
+    const short = this.replyTo?.short;
     if (!text || !short) return;
     this.reply.set_value("");
     this.replyTo = null;
@@ -166,17 +198,17 @@ export default class Intercom extends View {
 
   // Only when the agent runs on this machine; the terminal id is local to it.
   canOpen(m) {
-    return Boolean(m.from?.terminal && m.from?.machine && this.me?.machine?.name && m.from.machine === this.me.machine.name);
+    return Boolean(m.from?.terminal && m.from?.machineId && this.me?.machine?.id && m.from.machineId === this.me.machine.id);
   }
 
   openAgent(m) {
     try { run("agent.focus", { terminal: m.from.terminal }); } catch (e) { this.error = `open agent: ${oneLine(e?.message ?? e)}`; }
   }
 
-  row(m, section, { note = null, actions = false } = {}) {
+  row(m, section, { note = null, actions = false, onDismiss = null } = {}) {
     const t = theme();
     const p = `${section}-${m.short}`;
-    const open = this.replyTo === m.short;
+    const open = this.replyTo?.key === p;
     return v_flex().id(`row-${p}`).gap(3).py(6).px(10)
       .child(h_flex().gap(6).items_center()
         .child(div().text_color(t.accent).child(mark(m)))
@@ -185,11 +217,12 @@ export default class Intercom extends View {
         .child(div().text_size(11).text_color(t.dim).flex_shrink_0().child(ago(m.createdAt))))
       .child(div().text_size(12).text_color(t.muted).child(oneLine(firstLine(m.body))))
       .when(actions, (el) => el.child(h_flex().gap(6).pt(2)
-        .child(button(`reply-${m.short}`, "Reply…", (cx) => { this.replyTo = open ? null : m.short; this.replyInput().set_value(""); cx.notify(); }))
-        .when(this.canOpen(m), (h) => h.child(button(`agent-${m.short}`, "Open agent", () => this.openAgent(m))))))
+        .child(button(`reply-${p}`, "Reply…", (cx) => { this.replyTo = open ? null : { key: p, short: m.short }; this.replyInput().set_value(""); cx.notify(); }))
+        .when(this.canOpen(m), (h) => h.child(button(`agent-${p}`, "Open agent", () => this.openAgent(m))))
+        .when(Boolean(onDismiss), (h) => h.child(button(`read-${p}`, "✓", (cx) => onDismiss(cx), { tip: "Mark read" })))))
       .when(open, (el) => el.child(h_flex().gap(6).pt(4).items_center()
         .child(div().flex_1().child(Input.new(this.replyInput()).h(28).px(8).rounded(6).border_1().border_color(t.accent).bg(t.background).text_size(12).text_color(t.foreground)))
-        .child(button(`send-${m.short}`, "Send", (cx) => this.sendReply(cx), { primary: true }))));
+        .child(button(`send-${p}`, "Send", (cx) => this.sendReply(cx), { primary: true }))));
   }
 
   section(title, count, rows) {
@@ -203,6 +236,7 @@ export default class Intercom extends View {
     const t = theme();
     const d = this.data;
     const n = d.needsYou.length;
+    const forYou = this.forYou.filter((i) => !this.dismissed.has(i.deliveryId));
     const people = this.me?.people ?? [];
     return v_flex().id("intercom").size_full().bg(t.surface).text_color(t.foreground).text_size(12)
       .child(h_flex().h(34).px(10).gap(8).items_center().flex_shrink_0().border_b_1().border_color(t.border)
@@ -217,6 +251,8 @@ export default class Intercom extends View {
       .when(Boolean(this.error), (el) => el.child(div().px(10).py(5).text_size(11.5).text_color(t.blocked).bg(t.raised).child(`intercom: ${this.error}`)))
       .child(v_flex().id("intercom-scroll").flex_1().min_h(0).overflow_y_scrollbar().pb(8)
         .child(this.section("NEEDS YOU", n, d.needsYou.map((m) => this.row(m, "n", { actions: true }))))
+        .child(this.section("FOR YOU", forYou.length, forYou.map((i) =>
+          this.row(i.msg, "f", { actions: true, onDismiss: (cx) => this.dismiss(i, cx) }))))
         .child(this.section("WAITING TOO LONG", d.waiting.length, d.waiting.map((w) =>
           this.row(w.msg, "w", { note: `${w.msg.to ? `to ${w.msg.to} ` : ""}${w.reason}` }))))
         .child(this.section("RECENT", 0, d.recent.map((m) => this.row(m, "r")))))

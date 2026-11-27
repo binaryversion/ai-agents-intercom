@@ -8,3 +8,10 @@ export function decideToasts(stored, items, max = 3) {
   if (stored === null) return { seen: [...seen], toasts: [], extra: 0 };
   return { seen: [...seen], toasts: fresh.slice(0, max), extra: Math.max(0, fresh.length - max) };
 }
+
+// The "For you" list: inbox items ({deliveryId, msg}) not already shown under Needs you, leaving out questions and
+// requests that have been answered (their delivery stays unread in the inbox, but there is nothing left to do).
+export function forYouItems(needsYou, inboxItems) {
+  const listed = new Set(needsYou.map((m) => m.id));
+  return inboxItems.filter((i) => !listed.has(i.msg.id) && !((i.msg.kind === "question" || i.msg.kind === "request") && i.msg.closedAt));
+}
