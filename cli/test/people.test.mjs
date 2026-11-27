@@ -1,0 +1,118 @@
+import { test, before, after, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { startTestApp, resetDb, tempHome, run, startDroppingProxy, closedPort } from './helpers.mjs';
+
+let app, h;
+before(async () => {
+  app = await startTestApp({ defaultRepo: 'acme/api' });
+  app.github.addUser('gh-ana', 'ana', { member: true });
+  app.github.addUser('gh-bob', 'bob', { member: true });
+});
+after(() => app.close());
+beforeEach(async () => { await resetDb(app.db); h = tempHome(); });
+afterEach(() => h.cleanup());
+
+const cli = (args, opts = {}) => run(args, { home: h.dir, ...opts });
+const setupAndLogin = async (...who) => {
+  assert.equal((await cli(['setup', app.url])).code, 0);
+  for (const w of who) assert.equal((await cli(['login', '--token', `gh-${w}`])).code, 0);
+};
+const count = async () => Number((await app.db.query('SELECT count(*) FROM messages')).rows[0].count);
+
+test('login writes credentials file mode 600', async () => {
+  await setupAndLogin('ana');
+  const f = path.join(h.dir, 'credentials', 'ana.json');
+  assert.equal(fs.statSync(f).mode & 0o777, 0o600);
+  const c = JSON.parse(fs.readFileSync(f, 'utf8'));
+  assert.equal(c.login, 'ana');
+  assert.match(c.token, /^icp_/);
+});
+
+test('two logins then send without --as fails with several people message; with --as works', async () => {
+  await setupAndLogin('ana', 'bob');
+  const bad = await cli(['send', '@bob', 'hi']);
+  assert.equal(bad.code, 1);
+  assert.match(bad.stderr, /several people are logged in here: use --as <login>/);
+  const ok = await cli(['send', '@bob', 'hi', '--as', 'ana']);
+  assert.equal(ok.code, 0, ok.stderr);
+});
+
+test("send '#142' creates a task message; send @ana goes to person:ana", async () => {
+  await setupAndLogin('ana');
+  const a = await cli(['send', '#142', 'hello task', '--json']);
+  assert.equal(a.code, 0, a.stderr);
+  assert.equal(a.json().to, 'task:#142');
+  assert.equal(a.json().kind, 'status');
+  const b = await cli(['send', '@ana', 'note to self', '--json']);
+  assert.equal(b.json().to, 'person:ana');
+  const plain = await cli(['send', '#142', 'line one\nline two']);
+  assert.match(plain.stdout, /^[0-9a-f]{8} #142 status ana \d+s — line one$/m);
+});
+
+test('reply by short id and inbox/read round trip', async () => {
+  await setupAndLogin('ana', 'bob');
+  const q = (await cli(['send', '@bob', 'ready?', '--kind', 'question', '--as', 'ana', '--json'])).json();
+  const inbox = (await cli(['inbox', '--as', 'bob', '--json'])).json();
+  assert.equal(inbox.items.length, 1);
+  const r = await cli(['reply', q.short, 'yes', '--as', 'bob', '--json']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.json().replyTo, q.id);
+  assert.equal((await cli(['read', q.short, '--as', 'bob'])).code, 0);
+  assert.equal((await cli(['inbox', '--as', 'bob', '--json'])).json().items.length, 0);
+  const hist = await cli(['history', '--as', 'ana']);
+  assert.equal(hist.stdout.trim().split('\n').length, 2);
+});
+
+test('send retried after first attempt times out creates one message', async () => {
+  await setupAndLogin('ana');
+  const proxy = await startDroppingProxy(app.url);
+  try {
+    assert.equal((await cli(['setup', proxy.url])).code, 0);
+    const r = await cli(['send', '@ana', 'once only']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(proxy.dropped, 1);
+    assert.equal(await count(), 1);
+  } finally { await proxy.close(); }
+});
+
+test('ls --json returns needsYou/waiting/recent', async () => {
+  await setupAndLogin('ana');
+  const r = await cli(['ls', '--json']);
+  assert.equal(r.code, 0, r.stderr);
+  const j = r.json();
+  for (const k of ['needsYou', 'waiting', 'recent']) assert.ok(Array.isArray(j[k]), k);
+});
+
+test('unreachable server exits 2', async () => {
+  await setupAndLogin('ana');
+  await cli(['setup', `http://127.0.0.1:${await closedPort()}`]);
+  const r = await cli(['send', '@ana', 'x']);
+  assert.equal(r.code, 2);
+  assert.match(r.stderr, /cannot reach/);
+});
+
+test('machine add refuses to overwrite without --force; me reports state', async () => {
+  await setupAndLogin('ana');
+  const a = await cli(['machine', 'add', 'laptop']);
+  assert.equal(a.code, 0, a.stderr);
+  assert.equal(fs.statSync(path.join(h.dir, 'machine.json')).mode & 0o777, 0o600);
+  assert.equal((await cli(['machine', 'add', 'other'])).code, 1);
+  assert.equal((await cli(['machine', 'add', 'other', '--force'])).code, 0);
+  fs.mkdirSync(path.join(h.dir, 'agents'));
+  fs.writeFileSync(path.join(h.dir, 'agents', 't7.json'), JSON.stringify({ id: 'ag1', task: '#142' }));
+  const me = (await cli(['me', '--json'], { env: { HC_TERMINAL_ID: 't7' } })).json();
+  assert.equal(me.server, app.url);
+  assert.deepEqual(me.people, ['ana']);
+  assert.equal(me.machine.name, 'other');
+  assert.equal(me.agent.id, 'ag1');
+  assert.equal((await cli(['me', '--json'])).json().agent, null);
+});
+
+test('API errors exit 1 with server message', async () => {
+  await setupAndLogin('ana');
+  const r = await cli(['send', '@ana', 'x', '--kind', 'bogus']);
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /kind must be one of/);
+});
