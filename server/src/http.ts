@@ -28,17 +28,27 @@ export class HttpError extends Error {
   }
 }
 
-type Route = { method: string; parts: string[]; handler: Handler };
+export type AuthKind = Auth['kind'];
+// 'none' = public route; otherwise the token kinds allowed (empty = any authenticated caller)
+export type RouteAuth = 'none' | AuthKind[];
+
+type Route = { method: string; parts: string[]; handler: Handler; auth: RouteAuth };
+
+export function requireAuth(req: Pick<Req, 'auth'>, ...kinds: AuthKind[]): Auth {
+  if (!req.auth) throw new HttpError(401, 'unauthorized', 'missing or invalid token');
+  if (kinds.length > 0 && !kinds.includes(req.auth.kind)) throw new HttpError(403, 'forbidden', `not allowed for ${req.auth.kind} tokens`);
+  return req.auth;
+}
 
 export class Router {
   routes: Route[] = [];
   authenticate: (headers: http.IncomingHttpHeaders) => Promise<Auth | null> = async () => null;
 
-  route(method: string, pattern: string, handler: Handler): void {
-    this.routes.push({ method: method.toUpperCase(), parts: pattern.split('/').filter(Boolean), handler });
+  route(method: string, pattern: string, handler: Handler, auth: RouteAuth = []): void {
+    this.routes.push({ method: method.toUpperCase(), parts: pattern.split('/').filter(Boolean), handler, auth });
   }
 
-  match(method: string, pathname: string): { handler: Handler; params: Record<string, string> } | null {
+  match(method: string, pathname: string): { handler: Handler; auth: RouteAuth; params: Record<string, string> } | null {
     const segs = pathname.split('/').filter(Boolean);
     for (const r of this.routes) {
       if (r.method !== method || r.parts.length !== segs.length) continue;
@@ -50,7 +60,7 @@ export class Router {
           try { params[p.slice(1)] = decodeURIComponent(segs[i]); } catch { ok = false; break; }
         } else if (p !== segs[i]) { ok = false; break; }
       }
-      if (ok) return { handler: r.handler, params };
+      if (ok) return { handler: r.handler, auth: r.auth, params };
     }
     return null;
   }
@@ -60,8 +70,10 @@ export class Router {
       const url = new URL(req.url ?? '/', 'http://x');
       const m = this.match((req.method ?? 'GET').toUpperCase(), url.pathname);
       if (!m) throw new HttpError(404, 'not_found', 'no such route');
+      // authenticate before touching the body: 401/403 win over body errors
+      const auth = m.auth === 'none' ? null : await this.authenticate(req.headers);
+      if (m.auth !== 'none') requireAuth({ auth }, ...m.auth);
       const body = await readJson(req);
-      const auth = await this.authenticate(req.headers);
       const out = await m.handler({ params: m.params, query: url.searchParams, body, auth, headers: req.headers });
       send(res, out.status, out.body);
     } catch (e) {
