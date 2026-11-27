@@ -83,7 +83,7 @@ Message JSON (`Msg`):
 ```json
 { "id": "uuid", "short": "8f3a1c2e", "clientId": "string|null",
   "from": { "kind": "person|agent", "login": "ana", "agentId": "uuid|null",
-            "harness": "claude-code|codex|null", "machine": "jm-laptop|null", "terminal": "t7|null",
+            "harness": "claude-code|codex|null", "machine": "jm-laptop|null", "machineId": "uuid|null", "terminal": "t7|null",
             "label": "ana's agent on #142 (codex, jm-laptop/t7)" },
   "to": "task:#142", "kind": "question", "subkind": null, "body": "…",
   "task": "#142|null", "replyTo": "uuid|null",
@@ -96,7 +96,7 @@ Message JSON (`Msg`):
 | `POST /login` | none | `{ githubToken }` | `{ login, token }` (person, 90-day expiry) |
 | `GET /me` | any | | `{ kind, login, agentId?, machineId? }` |
 | `POST /machines` | person | `{ name }` | `{ id, name, token }` (machine token, no expiry) |
-| `GET /machines/:id/agents` | machine | | `{ agents: [{ id, terminal }] }` active agents on it |
+| `GET /machines/:id/agents` | machine | | `{ agents: [{ id, terminal, harness }] }` active agents on it |
 | `POST /machines/:id/report` | machine | `{ seen: [{ agentId, status }], gone: [agentId] }` | `{ deliveries: [{ agentId, terminal, items: [{ deliveryId, msg: Msg, inReplyTo: Msg|null }] }] }` for seen agents with `status == "idle"`, items oldest first, excluding claimed |
 | `POST /tasks` | person/agent | `{}` | `{ id: "adhoc-N" }` |
 | `POST /agents` | person | `{ task, machineId, terminal, harness }` | `{ id, token, task }` (agent token, 24 h sliding expiry) |
