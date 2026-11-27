@@ -1,0 +1,86 @@
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      INTERCOM_DOMAIN: ${INTERCOM_DOMAIN:?set INTERCOM_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [public, internal]
+    depends_on: [app]
+
+  app:
+    build: ../server
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://intercom:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/intercom
+      PORT: "8080"
+      INTERCOM_GITHUB_ORG: ${INTERCOM_GITHUB_ORG:-}
+      INTERCOM_ALLOWED_USERS: ${INTERCOM_ALLOWED_USERS:-}
+      INTERCOM_DEFAULT_REPO: ${INTERCOM_DEFAULT_REPO:-}
+      INTERCOM_STALE_MINUTES: ${INTERCOM_STALE_MINUTES:-15}
+      INTERCOM_AGENT_GONE_MINUTES: ${INTERCOM_AGENT_GONE_MINUTES:-10}
+      INTERCOM_GITHUB_API_URL: ${INTERCOM_GITHUB_API_URL:-}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/v1/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # internal (no outbound access) plus egress, which the app needs to verify
+    # logins against the GitHub API. Neither network publishes ports.
+    networks: [internal, egress]
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: intercom
+      POSTGRES_DB: intercom
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U intercom -d intercom"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [internal]
+
+  backup:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      PGHOST: postgres
+      PGUSER: intercom
+      PGDATABASE: intercom
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - ./backup.sh:/backup.sh:ro
+      - backups:/backups
+    entrypoint: ["sh", "/backup.sh"]
+    command: ["loop"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [internal]
+
+networks:
+  public:
+  egress:
+  internal:
+    internal: true
+
+volumes:
+  pgdata:
+  backups:
+  caddy_data:
+  caddy_config:
