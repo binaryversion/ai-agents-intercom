@@ -22,14 +22,35 @@ export function tempHome() {
 /** Run the CLI; resolves { code, stdout, stderr, json() }. */
 export function run(args, { home, env = {} } = {}) {
   return new Promise((resolve) => {
-    const p = spawn(process.execPath, [CLI, ...args], {
-      env: { ...process.env, INTERCOM_HOME: home, INTERCOM_RETRY_BASE_MS: '10', INTERCOM_TIMEOUT_MS: '3000', ...env },
-    });
+    // env values of null remove the variable (e.g. HC_TERMINAL_ID inherited from an hc terminal)
+    const merged = { ...process.env, INTERCOM_HOME: home, INTERCOM_RETRY_BASE_MS: '10', INTERCOM_TIMEOUT_MS: '3000', ...env };
+    for (const k of Object.keys(merged)) if (merged[k] === null) delete merged[k];
+    const p = spawn(process.execPath, [CLI, ...args], { env: merged });
     let stdout = '', stderr = '';
     p.stdout.on('data', (d) => (stdout += d));
     p.stderr.on('data', (d) => (stderr += d));
     p.on('close', (code) => resolve({ code, stdout, stderr, json: () => JSON.parse(stdout) }));
   });
+}
+
+/**
+ * Fake hc (fake-hc.mjs) behind an `hc` shim in `<dir>/bin`. Returns { env, state(), update(fn) };
+ * pass `env` to run() so the CLI finds the shim first on PATH.
+ */
+export function fakeHc(dir, terminals = []) {
+  const bin = path.join(dir, 'bin');
+  fs.mkdirSync(bin, { recursive: true });
+  const stateFile = path.join(dir, 'fake-hc.json');
+  fs.writeFileSync(stateFile, JSON.stringify({ terminals, sends: [] }));
+  const fake = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake-hc.mjs');
+  fs.writeFileSync(path.join(bin, 'hc'), `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`, { mode: 0o755 });
+  const state = () => JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  return {
+    env: { PATH: `${bin}:${process.env.PATH}`, FAKE_HC_STATE: stateFile },
+    state,
+    update(fn) { const s = state(); fn(s); fs.writeFileSync(stateFile, JSON.stringify(s)); },
+    terminal: (address) => state().terminals.find((t) => t.address === address),
+  };
 }
 
 /** Proxy to `target` that destroys the socket of the first response after upstream replied to a POST /messages. */

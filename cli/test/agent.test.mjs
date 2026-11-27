@@ -1,0 +1,104 @@
+import { test, before, after, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { startTestApp, resetDb, tempHome, run, fakeHc } from './helpers.mjs';
+
+let app, h, hc;
+before(async () => {
+  app = await startTestApp({ defaultRepo: 'acme/api' });
+  app.github.addUser('gh-ana', 'ana', { member: true });
+});
+after(() => app.close());
+beforeEach(async () => {
+  await resetDb(app.db);
+  h = tempHome();
+  hc = fakeHc(h.dir, [{ address: 't7', agent: 'claude-code', status: 'idle', labels: {} }]);
+  assert.equal((await cli(['setup', app.url])).code, 0);
+  assert.equal((await cli(['login', '--token', 'gh-ana'])).code, 0);
+  assert.equal((await cli(['machine', 'add', 'laptop'])).code, 0);
+});
+afterEach(() => h.cleanup());
+
+const cli = (args, { env = {} } = {}) => run(args, { home: h.dir, env: { INTERCOM_TASK: null, ...hc?.env, ...env } });
+const inT7 = (args) => cli(args, { env: { HC_TERMINAL_ID: 't7' } });
+
+test("register outside hc terminal fails with 'not inside an hc terminal'", async () => {
+  const r = await cli(['register', '--task', '#142'], { env: { HC_TERMINAL_ID: null } });
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /not inside an hc terminal/);
+  const q = await cli(['register', '--quiet'], { env: { HC_TERMINAL_ID: null } });
+  assert.equal(q.code, 0);
+  assert.equal(q.stdout + q.stderr, '');
+});
+
+test('register without task creates adhoc and labels terminal', async () => {
+  const r = await inT7(['register']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stdout.trim(), "registered as ana's agent on adhoc-1 (claude-code, laptop/t7)");
+  const f = path.join(h.dir, 'agents', 't7.json');
+  assert.equal(fs.statSync(f).mode & 0o777, 0o600);
+  const reg = JSON.parse(fs.readFileSync(f, 'utf8'));
+  assert.equal(reg.task, 'adhoc-1');
+  assert.equal(reg.owner, 'ana');
+  assert.match(reg.token, /^ica_/);
+  assert.equal(hc.terminal('t7').labels['intercom.agent'], reg.agentId);
+  const row = (await app.db.query('SELECT task, terminal, harness FROM agents WHERE id = $1', [reg.agentId])).rows[0];
+  assert.deepEqual(row, { task: 'adhoc-1', terminal: 't7', harness: 'claude-code' });
+});
+
+test('register takes the task from INTERCOM_TASK and --harness overrides hc', async () => {
+  const r = await cli(['register', '--harness', 'codex', '--json'], { env: { HC_TERMINAL_ID: 't7', INTERCOM_TASK: '#142' } });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.json().task, '#142');
+  const reg = JSON.parse(fs.readFileSync(path.join(h.dir, 'agents', 't7.json'), 'utf8'));
+  assert.equal((await app.db.query('SELECT harness FROM agents WHERE id = $1', [reg.agentId])).rows[0].harness, 'codex');
+});
+
+test("ask from agent shows in owner's ls needsYou", async () => {
+  assert.equal((await inT7(['register', '--task', '#142'])).code, 0);
+  const a = await inT7(['ask', 'Redis or in-memory?']);
+  assert.equal(a.code, 0, a.stderr);
+  assert.match(a.stdout, /^Question sent \([0-9a-f]{8}\)\. End your turn now; the answer will be typed here\.$/m);
+  const ls = (await cli(['ls', '--json'], { env: { HC_TERMINAL_ID: null } })).json();
+  assert.equal(ls.needsYou.length, 1);
+  assert.equal(ls.needsYou[0].body, 'Redis or in-memory?');
+  assert.equal(ls.needsYou[0].from.kind, 'agent');
+  assert.equal(ls.needsYou[0].task, '#142');
+});
+
+test('agent request/status/done send the right kinds; inbox and read use the agent token', async () => {
+  assert.equal((await inT7(['register', '--task', '#142'])).code, 0);
+  const kinds = [];
+  for (const args of [['request', 'review', 'PR ready'], ['status', 'halfway'], ['done', 'all finished']]) {
+    const r = await inT7([...args, '--json']);
+    assert.equal(r.code, 0, r.stderr);
+    kinds.push([r.json().kind, r.json().subkind]);
+  }
+  assert.deepEqual(kinds, [['request', 'review'], ['status', null], ['status', 'done']]);
+  assert.equal((await inT7(['request', 'nonsense', 'x'])).code, 1);
+
+  await cli(['send', '#142', 'please also add tests', '--kind', 'request', '--sub', 'verify'], { env: { HC_TERMINAL_ID: null } });
+  const inbox = (await inT7(['inbox', '--json'])).json();
+  assert.equal(inbox.items.length, 1);
+  assert.equal(inbox.items[0].msg.body, 'please also add tests');
+  const rep = await inT7(['reply', inbox.items[0].msg.short, 'will do', '--json']);
+  assert.equal(rep.code, 0, rep.stderr);
+  assert.equal(rep.json().from.kind, 'agent');
+  assert.equal((await inT7(['read', inbox.items[0].msg.short])).code, 0);
+  assert.equal((await inT7(['inbox', '--json'])).json().items.length, 0);
+});
+
+test('unregister removes file and label and marks the agent gone; --quiet never fails', async () => {
+  assert.equal((await inT7(['register', '--task', '#142'])).code, 0);
+  const reg = JSON.parse(fs.readFileSync(path.join(h.dir, 'agents', 't7.json'), 'utf8'));
+  const r = await inT7(['unregister']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(fs.existsSync(path.join(h.dir, 'agents', 't7.json')), false);
+  assert.equal(hc.terminal('t7').labels['intercom.agent'], undefined);
+  assert.equal((await app.db.query('SELECT state FROM agents WHERE id = $1', [reg.agentId])).rows[0].state, 'gone');
+  assert.equal((await inT7(['unregister'])).code, 1);
+  const q = await inT7(['unregister', '--quiet']);
+  assert.equal(q.code, 0);
+  assert.equal(q.stdout + q.stderr, '');
+});

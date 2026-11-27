@@ -101,7 +101,7 @@ test('machine add refuses to overwrite without --force; me reports state', async
   assert.equal((await cli(['machine', 'add', 'other'])).code, 1);
   assert.equal((await cli(['machine', 'add', 'other', '--force'])).code, 0);
   fs.mkdirSync(path.join(h.dir, 'agents'));
-  fs.writeFileSync(path.join(h.dir, 'agents', 't7.json'), JSON.stringify({ id: 'ag1', task: '#142' }));
+  fs.writeFileSync(path.join(h.dir, 'agents', 't7.json'), JSON.stringify({ agentId: 'ag1', task: '#142' }));
   const me = (await cli(['me', '--json'], { env: { HC_TERMINAL_ID: 't7' } })).json();
   assert.equal(me.server, app.url);
   assert.deepEqual(me.people, ['ana']);

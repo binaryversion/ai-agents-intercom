@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 
 // ---------- errors & output ----------
 
@@ -17,7 +17,7 @@ const printJson = (v) => out(JSON.stringify(v, null, 2));
 
 // ---------- argument parsing ----------
 
-const BOOLEAN_FLAGS = new Set(['json', 'force']);
+const BOOLEAN_FLAGS = new Set(['json', 'force', 'quiet']);
 export function parseArgs(argv) {
   const pos = [];
   const flags = {};
@@ -83,6 +83,42 @@ export function personIdentity(flags) {
   return logins[0];
 }
 
+/** The hc terminal this command runs in (HC_TERMINAL_ID, e.g. `t7`). */
+function hcTerminal() {
+  const t = process.env.HC_TERMINAL_ID;
+  if (!t) throw new CliError('not inside an hc terminal');
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(t)) throw new CliError(`bad HC_TERMINAL_ID: ${t}`);
+  return t;
+}
+
+/** Agent identity of this terminal: agents/<terminal>.json → { agentId, token, task, owner, terminal }. */
+export function agentIdentity() {
+  const terminal = hcTerminal();
+  const reg = readJson(agentFile(terminal));
+  if (!reg) throw new CliError(`no agent is registered in terminal ${terminal}: run \`intercom register\``);
+  return { ...reg, terminal };
+}
+
+/** For commands people and agents share: this terminal's agent, unless --as names a person. */
+function callerIdentity(flags) {
+  if (!flags.as && process.env.HC_TERMINAL_ID) {
+    try { return agentIdentity(); } catch { /* not an agent terminal */ }
+  }
+  return personIdentity(flags);
+}
+
+// ---------- hc ----------
+
+/** Runs `hc <args>`; never throws. Returns { code, json, detail } (json: parsed stdout or null). */
+function hc(args, timeoutMs = 20000) {
+  const r = spawnSync('hc', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: timeoutMs });
+  let json = null;
+  try { json = JSON.parse(r.stdout); } catch { /* not JSON */ }
+  const detail = r.error ? r.error.message
+    : json?.error?.message || (r.stderr || r.stdout || '').trim() || `exit ${r.status}`;
+  return { code: r.error ? -1 : r.status, json, detail };
+}
+
 // ---------- HTTP ----------
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -95,7 +131,7 @@ export async function api(method, apiPath, body, token) {
   let last;
   for (let attempt = 0; attempt <= 3; attempt++) {
     if (attempt > 0) await sleep(baseMs * 2 ** (attempt - 1));
-    let res;
+    let res, text;
     try {
       res = await fetch(base + '/api/v1' + apiPath, {
         method,
@@ -106,11 +142,11 @@ export async function api(method, apiPath, body, token) {
         body: body !== undefined ? JSON.stringify(body) : undefined,
         signal: AbortSignal.timeout(timeoutMs),
       });
+      text = await res.text(); // a reset or timeout while reading the body is retried too
     } catch (e) {
       last = new CliError(`cannot reach ${base}: ${e.cause?.code || e.message}`, 2);
       continue;
     }
-    const text = await res.text();
     let data = null;
     if (text) { try { data = JSON.parse(text); } catch { data = null; } }
     if (res.status >= 500) {
@@ -198,13 +234,13 @@ cmd('send', async ({ pos, flags }) => {
 
 cmd('reply', async ({ pos, flags }) => {
   if (pos.length < 2) throw new CliError('usage: intercom reply <msg> <text>');
-  const who = personIdentity(flags);
+  const who = callerIdentity(flags);
   const orig = await api('GET', `/messages/${encodeURIComponent(pos[0])}`, undefined, who.token);
   await postMessage(flags, who, { kind: 'reply', replyTo: orig.id, body: pos.slice(1).join(' ') });
 });
 
 cmd('inbox', async ({ flags }) => {
-  const who = personIdentity(flags);
+  const who = callerIdentity(flags);
   const r = await api('GET', '/inbox', undefined, who.token);
   if (flags.json) return printJson(r);
   if (r.items.length === 0) return out('inbox is empty');
@@ -213,7 +249,7 @@ cmd('inbox', async ({ flags }) => {
 
 cmd('read', async ({ pos, flags }) => {
   if (pos.length === 0) throw new CliError('usage: intercom read <deliveryId…>');
-  const who = personIdentity(flags);
+  const who = callerIdentity(flags);
   // Accept a message short id as well as a delivery id.
   const inbox = await api('GET', '/inbox', undefined, who.token);
   const ids = pos.map((p) => inbox.items.find((i) => i.msg.short === p)?.deliveryId ?? p);
@@ -246,12 +282,260 @@ cmd('me', async ({ flags }) => {
   const machine = m ? { id: m.id, name: m.name } : null;
   const terminal = process.env.HC_TERMINAL_ID;
   const agentReg = terminal ? readJson(agentFile(terminal)) : null;
-  const agent = agentReg ? { id: agentReg.id, task: agentReg.task, terminal } : null;
+  const agent = agentReg ? { id: agentReg.agentId, task: agentReg.task, terminal } : null;
   if (flags.json) return printJson({ server, people, machine, agent });
   out(`server:  ${server ?? '(not set)'}`);
   out(`people:  ${people.join(', ') || '(none)'}`);
   out(`machine: ${machine ? `${machine.name} (${machine.id})` : '(not registered)'}`);
   out(`agent:   ${agent ? `${agent.id} on ${agent.task ?? '?'} (${terminal})` : '(none)'}`);
+});
+
+// ---------- agents ----------
+
+/** --quiet (used by harness hooks): no output and exit 0 whatever happens. */
+async function quietly(flags, fn) {
+  try { await fn(); } catch (e) { if (!flags.quiet) throw e; }
+}
+
+// One lock file in INTERCOM_HOME serialises wake passes, and keeps a wake from checking a terminal's label
+// while `register` is between creating the agent and labelling its terminal.
+const LOCK_STALE_MS = 5 * 60 * 1000;
+const lockFile = () => path.join(home(), 'wake.lock');
+
+function tryLock() {
+  fs.mkdirSync(home(), { recursive: true, mode: 0o700 });
+  for (let i = 0; i < 2; i++) {
+    try {
+      const fd = fs.openSync(lockFile(), 'wx', 0o600);
+      fs.writeSync(fd, `${process.pid}\n`);
+      fs.closeSync(fd);
+      return true;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw new CliError(`cannot create ${lockFile()}: ${e.message}`);
+      let st;
+      try { st = fs.statSync(lockFile()); } catch { continue; } // just released: try again
+      if (Date.now() - st.mtimeMs < LOCK_STALE_MS) return false;
+      try { fs.unlinkSync(lockFile()); } catch { /* someone else took it over */ }
+    }
+  }
+  return false;
+}
+const unlock = () => { try { fs.unlinkSync(lockFile()); } catch { /* gone already */ } };
+
+async function withLock(waitMs, fn) {
+  const until = Date.now() + waitMs;
+  let held = tryLock();
+  while (!held && Date.now() < until) { await sleep(200); held = tryLock(); }
+  if (!held && waitMs === 0) return false;
+  try { await fn(); } finally { if (held) unlock(); }
+  return true;
+}
+
+cmd('register', async ({ flags }) => quietly(flags, async () => {
+  const terminal = hcTerminal();
+  const machine = readJson(machineFile());
+  if (!machine) throw new CliError('this computer is not registered as a machine: run `intercom machine add <name>`');
+  const who = personIdentity(flags);
+  const task = flags.task || process.env.INTERCOM_TASK || (await api('POST', '/tasks', {}, who.token)).id;
+  let harness = flags.harness;
+  if (!harness) {
+    const ls = hc(['ls', '--json']);
+    harness = ls.json?.terminals?.find((t) => t.address === terminal)?.agent;
+    if (!harness) throw new CliError(`cannot tell which harness runs in ${terminal} (${ls.detail}): pass --harness claude-code|codex`);
+  }
+  let label;
+  // Hold the wake lock (waiting up to 15 s) so a wake pass never sees the new agent before its terminal label.
+  await withLock(15000, async () => {
+    const r = await api('POST', '/agents', { task, machineId: machine.id, terminal, harness }, who.token);
+    writeJson(agentFile(terminal), { agentId: r.id, token: r.token, task: r.task, owner: who.login });
+    const l = hc(['label', terminal, `intercom.agent=${r.id}`]);
+    if (l.code !== 0) {
+      await api('DELETE', `/agents/${r.id}`, undefined, r.token).catch(() => {});
+      fs.rmSync(agentFile(terminal), { force: true });
+      throw new CliError(`could not label terminal ${terminal}: ${l.detail}`);
+    }
+    label = { agentId: r.id, task: r.task, terminal, label: `${who.login}'s agent on ${r.task} (${harness}, ${machine.name}/${terminal})` };
+  });
+  if (flags.quiet) return;
+  flags.json ? printJson(label) : out(`registered as ${label.label}`);
+}));
+
+cmd('unregister', async ({ flags }) => quietly(flags, async () => {
+  const me = agentIdentity();
+  let failure = null;
+  try { await api('DELETE', `/agents/${me.agentId}`, undefined, me.token); } catch (e) { failure = e; }
+  // Clean up locally either way: without the label the waker reports this agent gone on its next pass.
+  if (hc(['get', me.terminal, '--json']).json?.labels?.['intercom.agent'] === me.agentId) {
+    hc(['label', me.terminal, 'intercom.agent=']);
+  }
+  fs.rmSync(agentFile(me.terminal), { force: true });
+  if (failure) throw failure;
+  if (!flags.quiet) flags.json ? printJson({ unregistered: me.agentId }) : out(`unregistered ${me.agentId}`);
+}));
+
+const textArg = (pos, usage) => {
+  if (pos.length === 0) throw new CliError(`usage: ${usage}`);
+  return pos.join(' ');
+};
+
+cmd('ask', async ({ pos, flags }) => {
+  const body = textArg(pos, 'intercom ask <question>');
+  const me = agentIdentity();
+  const msg = await api('POST', '/messages', { clientId: randomUUID(), kind: 'question', body }, me.token);
+  flags.json ? printJson(msg) : out(`Question sent (${msg.short}). End your turn now; the answer will be typed here.`);
+});
+
+cmd('request', async ({ pos, flags }) => {
+  const usage = 'intercom request review|verify <text>';
+  if (!['review', 'verify'].includes(pos[0])) throw new CliError(`usage: ${usage}`);
+  const body = textArg(pos.slice(1), usage);
+  await postMessage(flags, agentIdentity(), { kind: 'request', subkind: pos[0], body });
+});
+
+cmd('status', async ({ pos, flags }) => {
+  const body = textArg(pos, 'intercom status <text>');
+  await postMessage(flags, agentIdentity(), { kind: 'status', body });
+});
+
+cmd('done', async ({ pos, flags }) => {
+  const body = textArg(pos, 'intercom done <summary>');
+  await postMessage(flags, agentIdentity(), { kind: 'status', subkind: 'done', body });
+});
+
+// ---------- waker ----------
+
+const log = (s) => process.stderr.write(s + '\n');
+const KIND_TITLE = { question: 'Question', request: 'Request', status: 'Status', reply: 'Reply' };
+
+const firstLine = (text, max = 80) => {
+  const l = String(text).split('\n')[0];
+  return l.length > max ? l.slice(0, max - 1) + '…' : l;
+};
+
+/** The text typed into an agent's terminal: one block per item (oldest first), then one footer. */
+export function formatDelivery(items) {
+  const blocks = items.map(({ msg, inReplyTo }) => {
+    const where = msg.task || (msg.to === 'all' ? 'all' : msg.to);
+    const about = msg.kind === 'reply' && inReplyTo ? ` (to your ${inReplyTo.kind} "${firstLine(inReplyTo.body)}")` : '';
+    return `[intercom] ${KIND_TITLE[msg.kind] ?? msg.kind} from ${msg.from.label} on ${where}${about} [msg ${msg.short}]:\n${msg.body}`;
+  });
+  const last = items[items.length - 1].msg.short;
+  return `${blocks.join('\n\n')}\n(answer with: intercom reply ${last} "…"; more: intercom inbox)`;
+}
+
+// Deliveries typed whose ack did not reach the server: acked before anything else on the next pass, so the
+// report (which hands them out again once the claim lease runs out) cannot get them typed a second time.
+const unackedFile = () => path.join(home(), 'unacked.json');
+
+async function flushUnacked(token) {
+  const pending = readJson(unackedFile());
+  if (!pending?.ids?.length) return;
+  try {
+    await api('POST', '/deliveries/ack', { ids: pending.ids }, token);
+  } catch (e) {
+    if (e.exitCode === 2) throw e; // retry next pass; do not hand anything out meanwhile
+    log(`wake: dropping unacked ids the server refused: ${e.message}`);
+  }
+  fs.rmSync(unackedFile(), { force: true });
+}
+
+function rememberUnacked(ids) {
+  const prev = readJson(unackedFile())?.ids ?? [];
+  writeJson(unackedFile(), { ids: [...new Set([...prev, ...ids])] });
+}
+
+// hc statuses: idle (started, no turn yet), working, done (its last turn ended; waiting for input), blocked, error.
+// idle and done both mean the agent waits for input. `hc ls` gives the state as a string, `hc get` as { state }.
+const READY = new Set(['idle', 'done']);
+const stateOf = (status) => (typeof status === 'string' ? status : status?.state) || 'unknown';
+
+/** Fresh look at one terminal: { ok, agent (its intercom.agent label), state } or { ok: false, detail }. */
+const look = (terminal) => {
+  const g = hc(['get', terminal, '--json']);
+  return g.code === 0 && g.json
+    ? { ok: true, agent: g.json.labels?.['intercom.agent'], state: stateOf(g.json.status) }
+    : { ok: false, detail: g.detail };
+};
+
+/** Claim → type → ack (or release) one agent's group. Returns a log phrase. Only claimed items are typed. */
+async function deliver(machine, group, terminal) {
+  const tok = machine.token;
+  const { claimed } = await api('POST', '/deliveries/claim', { ids: group.items.map((i) => i.deliveryId) }, tok);
+  const mine = new Set(claimed);
+  const items = group.items.filter((i) => mine.has(i.deliveryId));
+  if (items.length === 0) return 'nothing claimed (another wake has it)';
+  const ids = items.map((i) => i.deliveryId);
+  // Look once more right before typing: the terminal must still belong to this agent and wait for input.
+  const now = look(terminal);
+  if (!now.ok || now.agent !== group.agentId || !READY.has(now.state)) {
+    await api('POST', '/deliveries/release', { ids }, tok);
+    const why = !now.ok ? `hc get: ${now.detail}` : now.agent !== group.agentId ? 'terminal label changed' : `now ${now.state}`;
+    return `not typed (${why}), released ${ids.length}`;
+  }
+  // `--if idle` makes hc itself refuse if the agent got busy meanwhile. hc has no `--if done`, so for a done
+  // agent the look just above is the check; plain `hc send` still refuses a blocked program, and both forms wait
+  // for a person's unfinished draft. Timeout well under the 2-minute claim lease.
+  const guard = now.state === 'idle' ? ['--if', 'idle'] : [];
+  const s = hc(['send', ...guard, '--json', terminal, formatDelivery(items)], 90000);
+  if (s.code !== 0 || s.json?.error) {
+    await api('POST', '/deliveries/release', { ids }, tok);
+    return `not typed (${s.detail}), released ${ids.length}`;
+  }
+  try {
+    await api('POST', '/deliveries/ack', { ids }, tok);
+  } catch (e) {
+    rememberUnacked(ids);
+    throw new CliError(`typed ${ids.length} but ack failed, will ack next pass: ${e.message}`, e.exitCode);
+  }
+  return `typed ${ids.length} message${ids.length === 1 ? '' : 's'}`;
+}
+
+async function wakePass(machine) {
+  const tok = machine.token;
+  await flushUnacked(tok);
+  const { agents } = await api('GET', `/machines/${machine.id}/agents`, undefined, tok);
+  if (agents.length === 0) return;
+  const ls = hc(['ls', '--json']);
+  if (ls.code !== 0 || !Array.isArray(ls.json?.terminals)) throw new CliError(`hc ls failed: ${ls.detail}`);
+  const live = new Map(ls.json.terminals.filter((t) => !t.state || t.state === 'live').map((t) => [t.address, t]));
+
+  const tag = (a) => `wake: ${a.terminal} ${a.id.slice(0, 8)}`;
+  const seen = [], gone = [], idle = [];
+  for (const a of agents) {
+    const t = live.get(a.terminal);
+    if (!t) { gone.push(a.id); log(`${tag(a)}: gone (terminal missing)`); continue; }
+    const lab = look(a.terminal);
+    if (!lab.ok) { log(`${tag(a)}: skipped (hc get: ${lab.detail})`); continue; }
+    if (lab.agent !== a.id) { gone.push(a.id); log(`${tag(a)}: gone (terminal no longer labelled for this agent)`); continue; }
+    const state = stateOf(t.status);
+    // the server hands out deliveries only for agents reported "idle", i.e. ready for input
+    seen.push({ agentId: a.id, status: READY.has(state) ? 'idle' : state });
+    if (READY.has(state)) idle.push(a);
+    else log(`${tag(a)}: ${state}, nothing typed`);
+  }
+
+  const report = await api('POST', `/machines/${machine.id}/report`, { seen, gone }, tok);
+  const groups = new Map(report.deliveries.map((g) => [g.agentId, g]));
+  let unreachable = null;
+  for (const a of idle) {
+    const g = groups.get(a.id);
+    if (!g || g.items.length === 0) { log(`${tag(a)}: idle, nothing to deliver`); continue; }
+    if (g.terminal !== a.terminal) { log(`${tag(a)}: skipped (server says terminal ${g.terminal})`); continue; }
+    try {
+      log(`${tag(a)}: ${await deliver(machine, g, a.terminal)}`);
+    } catch (e) {
+      log(`${tag(a)}: error: ${e.message}`);
+      if (e.exitCode === 2) unreachable = e;
+    }
+  }
+  if (unreachable) throw unreachable;
+}
+
+cmd('wake', async () => {
+  const machine = readJson(machineFile());
+  if (!machine) throw new CliError('this computer is not registered as a machine: run `intercom machine add <name>`');
+  const ran = await withLock(0, () => wakePass(machine));
+  if (!ran) log('wake: another wake is running; skipping');
 });
 
 // ---------- main ----------
