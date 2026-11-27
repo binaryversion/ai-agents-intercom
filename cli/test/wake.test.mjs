@@ -2,8 +2,8 @@ import { test, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { startTestApp, resetDb, tempHome, run, fakeHc } from './helpers.mjs';
-import { formatDelivery } from '../intercom.mjs';
+import { startTestApp, resetDb, tempHome, run, fakeHc, startFaultProxy } from './helpers.mjs';
+import { formatDelivery, tryLock, unlock, refreshLock } from '../intercom.mjs';
 
 let app, h, hc, agentId;
 before(async () => {
@@ -162,6 +162,52 @@ test('ids typed but not acked (server dropped) are acked first on the next wake,
   assert.equal(sends().length, 0);
   assert.deepEqual((await deliveryStates()).map((d) => d.state), ['delivered']);
   assert.equal(fs.existsSync(path.join(h.dir, 'unacked.json')), false);
+});
+
+test('ack failing with 5xx keeps the ids: acked on a later pass, never typed twice', async () => {
+  await askAndAnswer('q?', 'typed once');
+  let failAcks = 8; // pass 1: ack and its 3 retries; pass 2: the unacked flush and its 3 retries
+  const proxy = await startFaultProxy(app.url, (req) => (req.url.endsWith('/deliveries/ack') && failAcks-- > 0 ? 500 : null));
+  try {
+    await cli(['setup', proxy.url]);
+    const w1 = await cli(['wake']);
+    assert.match(w1.stderr, /typed 1 but ack failed/);
+    assert.equal(sends().length, 1);
+    assert.ok(fs.existsSync(path.join(h.dir, 'unacked.json')));
+    // the claim lease runs out before the server is healthy again
+    await app.db.query("UPDATE deliveries SET claimed_until = now() - interval '1 minute' WHERE claimed_until IS NOT NULL");
+    const w2 = await cli(['wake']);
+    assert.notEqual(w2.code, 0);
+    assert.equal(sends().length, 1);
+    assert.ok(fs.existsSync(path.join(h.dir, 'unacked.json')), 'kept after a 5xx');
+    assert.equal(failAcks, 0);
+    await wake();
+    assert.equal(sends().length, 1);
+    assert.deepEqual((await deliveryStates()).map((d) => d.state), ['delivered']);
+    assert.equal(fs.existsSync(path.join(h.dir, 'unacked.json')), false);
+    await wake();
+    assert.equal(sends().length, 1);
+  } finally { await proxy.close(); }
+});
+
+test('unlock and refreshLock leave a lock owned by someone else alone', () => {
+  const prev = process.env.INTERCOM_HOME;
+  process.env.INTERCOM_HOME = h.dir;
+  try {
+    const lock = path.join(h.dir, 'wake.lock');
+    assert.equal(tryLock(), true);
+    assert.equal(refreshLock(), true);
+    assert.equal(tryLock(), false, 'held');
+    // a stale takeover by another wake replaced the file
+    fs.writeFileSync(lock, '999 other-token\n');
+    assert.equal(refreshLock(), false);
+    unlock();
+    assert.equal(fs.readFileSync(lock, 'utf8'), '999 other-token\n');
+    fs.rmSync(lock);
+    assert.equal(tryLock(), true);
+    unlock();
+    assert.equal(fs.existsSync(lock), false);
+  } finally { process.env.INTERCOM_HOME = prev; }
 });
 
 test('wake with an unreachable server exits 2 and types nothing', async () => {

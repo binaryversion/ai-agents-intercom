@@ -10,7 +10,8 @@ import { execFileSync, spawnSync } from 'node:child_process';
 // ---------- errors & output ----------
 
 class CliError extends Error {
-  constructor(message, code = 1) { super(message); this.exitCode = code; }
+  // status: the HTTP status when the server answered with an error
+  constructor(message, code = 1, status = null) { super(message); this.exitCode = code; this.status = status; }
 }
 const out = (s) => process.stdout.write(s + '\n');
 const printJson = (v) => out(JSON.stringify(v, null, 2));
@@ -150,10 +151,10 @@ export async function api(method, apiPath, body, token) {
     let data = null;
     if (text) { try { data = JSON.parse(text); } catch { data = null; } }
     if (res.status >= 500) {
-      last = new CliError(data?.error?.message || `server error ${res.status}`, 1);
+      last = new CliError(data?.error?.message || `server error ${res.status}`, 1, res.status);
       continue;
     }
-    if (!res.ok) throw new CliError(data?.error?.message || `request failed (${res.status})`);
+    if (!res.ok) throw new CliError(data?.error?.message || `request failed (${res.status})`, 1, res.status);
     return data;
   }
   throw last;
@@ -302,12 +303,16 @@ async function quietly(flags, fn) {
 const LOCK_STALE_MS = 5 * 60 * 1000;
 const lockFile = () => path.join(home(), 'wake.lock');
 
-function tryLock() {
+// The lock holds `<pid> <token>`; only the holder of the token removes or refreshes it.
+const lockToken = `${process.pid} ${randomUUID()}`;
+const ownLock = () => { try { return fs.readFileSync(lockFile(), 'utf8').trim() === lockToken; } catch { return false; } };
+
+export function tryLock() {
   fs.mkdirSync(home(), { recursive: true, mode: 0o700 });
   for (let i = 0; i < 2; i++) {
     try {
       const fd = fs.openSync(lockFile(), 'wx', 0o600);
-      fs.writeSync(fd, `${process.pid}\n`);
+      fs.writeSync(fd, `${lockToken}\n`);
       fs.closeSync(fd);
       return true;
     } catch (e) {
@@ -320,7 +325,16 @@ function tryLock() {
   }
   return false;
 }
-const unlock = () => { try { fs.unlinkSync(lockFile()); } catch { /* gone already */ } };
+export function unlock() {
+  if (ownLock()) { try { fs.unlinkSync(lockFile()); } catch { /* gone already */ } }
+}
+
+/** Marks the lock fresh so a long pass is not taken for stale; false if it is no longer ours. */
+export function refreshLock() {
+  if (!ownLock()) return false;
+  const now = new Date();
+  try { fs.utimesSync(lockFile(), now, now); return true; } catch { return false; }
+}
 
 async function withLock(waitMs, fn) {
   const until = Date.now() + waitMs;
@@ -433,7 +447,9 @@ async function flushUnacked(token) {
   try {
     await api('POST', '/deliveries/ack', { ids: pending.ids }, token);
   } catch (e) {
-    if (e.exitCode === 2) throw e; // retry next pass; do not hand anything out meanwhile
+    // Only a 4xx is a real refusal. Network failure or 5xx: keep the file and stop this pass, since the
+    // report could hand these deliveries out again and they would be typed twice.
+    if (!(e.status >= 400 && e.status < 500)) throw e;
     log(`wake: dropping unacked ids the server refused: ${e.message}`);
   }
   fs.rmSync(unackedFile(), { force: true });
@@ -502,6 +518,7 @@ async function wakePass(machine) {
   const tag = (a) => `wake: ${a.terminal} ${a.id.slice(0, 8)}`;
   const seen = [], gone = [], idle = [];
   for (const a of agents) {
+    refreshLock();
     const t = live.get(a.terminal);
     if (!t) { gone.push(a.id); log(`${tag(a)}: gone (terminal missing)`); continue; }
     const lab = look(a.terminal);
@@ -518,6 +535,7 @@ async function wakePass(machine) {
   const groups = new Map(report.deliveries.map((g) => [g.agentId, g]));
   let unreachable = null;
   for (const a of idle) {
+    if (!refreshLock()) { log('wake: lost wake.lock to another wake; stopping'); break; }
     const g = groups.get(a.id);
     if (!g || g.items.length === 0) { log(`${tag(a)}: idle, nothing to deliver`); continue; }
     if (g.terminal !== a.terminal) { log(`${tag(a)}: skipped (server says terminal ${g.terminal})`); continue; }

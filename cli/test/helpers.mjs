@@ -78,6 +78,30 @@ export async function startDroppingProxy(target) {
   };
 }
 
+/** Proxy to `target`; `fault(req)` returning a status answers with that error instead of forwarding. */
+export async function startFaultProxy(target, fault) {
+  const t = new URL(target);
+  const server = http.createServer((req, res) => {
+    const status = fault(req);
+    if (status) {
+      req.resume();
+      res.writeHead(status, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ error: { code: 'internal', message: `injected ${status}` } }));
+      return;
+    }
+    const up = http.request({ host: t.hostname, port: t.port, method: req.method, path: req.url, headers: req.headers }, (ur) => {
+      res.writeHead(ur.statusCode, ur.headers);
+      ur.pipe(res);
+    });
+    req.pipe(up);
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  return {
+    url: `http://127.0.0.1:${server.address().port}`,
+    close: () => new Promise((r) => { server.close(() => r()); server.closeAllConnections(); }),
+  };
+}
+
 /** A port with nothing listening. */
 export async function closedPort() {
   const s = net.createServer();
