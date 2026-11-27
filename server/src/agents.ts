@@ -32,7 +32,7 @@ export async function bindUnbound(c: Queryable, task: string | null): Promise<vo
   );
   await c.query(
     `UPDATE deliveries d SET recipient_agent_id = t.agent_id, claimed_until = NULL
-     FROM (${UNBOUND_TARGETS}) t WHERE d.id = t.id`,
+     FROM (${UNBOUND_TARGETS}) t WHERE d.id = t.id AND d.recipient_agent_id IS NULL`, // re-checked if a concurrent bind won
     [task],
   );
 }
