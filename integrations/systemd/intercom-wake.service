@@ -1,0 +1,6 @@
+[Unit]
+Description=Intercom waker: type pending messages into idle agents
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/intercom wake

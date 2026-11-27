@@ -559,6 +559,10 @@ cmd('wake', async () => {
 // ---------- main ----------
 
 export async function main(argv) {
+  if (argv.length === 0 || ['--help', '-h', 'help'].includes(argv[0])) {
+    process.stdout.write(`usage: intercom <${[...commands.keys()].join('|')}> [--json]\n`);
+    return;
+  }
   const { pos, flags } = parseArgs(argv);
   const name = pos.shift();
   const fn = commands.get(name);

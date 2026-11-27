@@ -41,3 +41,25 @@ docker compose up -d --build
 ```
 
 Migrations run on app start; Postgres data and backups persist in named volumes. Never use `down -v` in production (it deletes the volumes).
+
+## Installing the CLI on a machine
+
+On each computer that runs agents (needs `node` and `jq`), from a checkout of this repo:
+
+```
+bash integrations/install.sh --server https://intercom.example.com --machine <name>
+```
+
+It installs `~/.local/bin/intercom` (a wrapper around `~/.local/share/intercom/intercom.mjs`), the Claude Code skill and
+hooks, the Codex `AGENTS.md` section and hooks (existing hooks are kept; a `.bak-intercom` copy is made), and the waker
+timer (systemd user timer or launchd), then runs `intercom setup`, `login` and `machine add` as needed. Safe to re-run.
+
+On a remote machine reached through `hc` (the installer needs the `integrations/` and `cli/` files, so ship them over stdin):
+
+```
+tar c integrations cli/intercom.mjs | hc exec --on <machine> -i -- bash -c \
+  'd=$(mktemp -d) && tar x -C "$d" && bash "$d/integrations/install.sh" --server https://intercom.example.com --machine <name>'
+```
+
+`login` there needs a GitHub token (`gh auth login` on that machine, or run `intercom login --token <t>` afterwards). Raise
+`--timeout` if the first run is slow. Put `~/.local/bin` on PATH; hooks and the timer use the full path anyway.
