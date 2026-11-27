@@ -27,9 +27,15 @@ SHARE="$HOME/.local/share/intercom"
 # --- CLI: script in share/, sh wrapper on PATH ---
 mkdir -p "$HOME/.local/bin" "$SHARE"
 cp "$SRC" "$SHARE/intercom.mjs"
-# absolute node path: systemd user units and Herdr mods run with a minimal PATH
+# absolute node and hc paths: systemd user units and Herdr mods run with a minimal PATH
 NODE="$(command -v node)"
-printf '#!/bin/sh\nexec "%s" "$HOME/.local/share/intercom/intercom.mjs" "$@"\n' "$NODE" > "$BIN"
+HC="$(command -v hc || true)"
+{
+  echo '#!/bin/sh'
+  if [ -n "$HC" ]; then printf 'export INTERCOM_HC="%s"\n' "$HC"
+  else echo "intercom install: hc not found on PATH; the waker will look for hc on its PATH at run time" >&2; fi
+  printf 'exec "%s" "$HOME/.local/share/intercom/intercom.mjs" "$@"\n' "$NODE"
+} > "$BIN"
 chmod +x "$BIN"
 
 # --- Claude Code skill ---
@@ -51,7 +57,9 @@ else
   rm -f "$tmp"
 fi
 
-# --- Hooks: merge an entry into .hooks.<event>, never replace; skip when the exact command is present ---
+# --- Hooks: merge an entry into .hooks.<event>, never replace; when the exact command is present only its timeout
+# is brought up to date. 30 s: `register` may wait up to 15 s for the wake lock.
+HOOK_TIMEOUT=30
 # merge_hook <file> <event> <command>
 merge_hook() {
   local file="$1" event="$2" command="$3" tmp
@@ -59,12 +67,19 @@ merge_hook() {
   [ -s "$file" ] || echo '{}' > "$file"
   jq -e . "$file" >/dev/null || { echo "intercom install: $file is not valid JSON; not touching it" >&2; exit 1; }
   if jq -e --arg e "$event" --arg c "$command" '[(.hooks[$e] // [])[] | (.hooks // [])[] | .command] | index($c)' "$file" >/dev/null; then
+    if jq -e --arg e "$event" --arg c "$command" --argjson t "$HOOK_TIMEOUT" \
+      '[.hooks[$e][] | (.hooks // [])[] | select(.command == $c) | .timeout] | all(. == $t)' "$file" >/dev/null; then
+      return 0
+    fi
+    tmp="$(mktemp)"
+    jq --arg e "$event" --arg c "$command" --argjson t "$HOOK_TIMEOUT" \
+      '(.hooks[$e][] | (.hooks // [])[] | select(.command == $c) | .timeout) = $t' "$file" > "$tmp" && mv "$tmp" "$file"
     return 0
   fi
   [ -e "$file.bak-intercom" ] || cp "$file" "$file.bak-intercom"
   tmp="$(mktemp)"
-  jq --arg e "$event" --arg c "$command" \
-    '.hooks = (.hooks // {}) | .hooks[$e] = ((.hooks[$e] // []) + [{hooks: [{type: "command", command: $c, timeout: 10}]}])' \
+  jq --arg e "$event" --arg c "$command" --argjson t "$HOOK_TIMEOUT" \
+    '.hooks = (.hooks // {}) | .hooks[$e] = ((.hooks[$e] // []) + [{hooks: [{type: "command", command: $c, timeout: $t}]}])' \
     "$file" > "$tmp" && mv "$tmp" "$file"
 }
 

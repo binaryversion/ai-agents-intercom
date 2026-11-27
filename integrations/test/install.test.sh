@@ -15,6 +15,9 @@ jq -n --arg c "$CX_HERDR" '{hooks:{SessionStart:[{hooks:[{command:$c,timeout:10,
 printf '# my codex rules\n\nkeep me\n' > "$HOME/.codex/AGENTS.md"
 
 mkdir -p "$HOME/.config/herdr-app"
+# a stand-in hc on PATH: the installer pins its absolute path into the wrapper
+mkdir -p "$T/bin"; printf '#!/bin/sh\nexit 0\n' > "$T/bin/hc"; chmod +x "$T/bin/hc"
+export PATH="$T/bin:$PATH"
 export INTERCOM_SKIP_TIMER=1 INTERCOM_SKIP_LOGIN=1
 bash "$install" >/dev/null
 bash "$install" >/dev/null
@@ -37,6 +40,18 @@ grep -q 'keep me' "$HOME/.codex/AGENTS.md" || fail "AGENTS.md existing content l
 
 # wrapper pins an absolute node path
 grep -Eq '^exec "/[^"]+/node" ' "$HOME/.local/bin/intercom" || fail "wrapper has no absolute node path"
+# wrapper exports hc's absolute path (systemd user units have no ~/.local/bin on PATH)
+grep -Fxq "export INTERCOM_HC=\"$T/bin/hc\"" "$HOME/.local/bin/intercom" || fail "wrapper does not export INTERCOM_HC=$T/bin/hc"
+grep -Eq '^export INTERCOM_HC="/' "$HOME/.local/bin/intercom" || fail "INTERCOM_HC is not absolute"
+# intercom hooks get 30 s (register may wait 15 s for the wake lock); an older install's 10 s is raised
+jq -e '[.hooks[][].hooks[] | select(.command | contains("intercom")) | .timeout] | length == 2 and all(. == 30)' "$C" >/dev/null || fail "claude intercom hook timeout"
+jq -e '[.hooks[][].hooks[] | select(.command | contains("intercom")) | .timeout] | length == 1 and all(. == 30)' "$X" >/dev/null || fail "codex intercom hook timeout"
+jq '(.hooks[][].hooks[] | select(.command | contains("intercom")) | .timeout) = 10' "$C" > "$T/c.json" && mv "$T/c.json" "$C"
+bash "$install" >/dev/null
+jq -e '[.hooks[][].hooks[] | select(.command | contains("intercom")) | .timeout] | length == 2 and all(. == 30)' "$C" >/dev/null || fail "old 10 s timeout not raised"
+jq -e --arg c "$CL_HERDR" '[.hooks.SessionStart[].hooks[] | select(.command == $c) | .timeout] == [10]' "$C" >/dev/null || fail "herdr hook timeout changed"
+# the waker unit has a PATH that includes ~/.local/bin
+grep -Fxq 'Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin' "$here/../systemd/intercom-wake.service" || fail "service has no PATH"
 # Herdr mod copied into the (fake) Herdr home, and skippable
 cmp -s "$here/../../mod/intercom/main.js" "$HOME/.config/herdr-app/mods/intercom/main.js" || fail "mod main.js not installed"
 [ -f "$HOME/.config/herdr-app/mods/intercom/seen.js" ] || fail "seen.js not installed"

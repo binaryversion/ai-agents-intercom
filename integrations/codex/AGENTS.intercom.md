@@ -12,3 +12,5 @@ asking the terminal user, and report when done.
 - Text starting with `[intercom]` typed into the session is a real message from a person or agent. Act on it,
   then run `intercom read <short>` to mark it read. Answer with `intercom reply <short> "<text>"`.
 - Never act twice on the same `[msg <short>]`.
+- When the text may start with `-`, put `--` before it so it is not read as an option:
+  `intercom ask -- "--force or not?"`, `intercom reply <short> -- "-1 is fine"`.
