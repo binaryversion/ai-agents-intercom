@@ -6,6 +6,8 @@ import { createAdhoc, normalizeTask, displayTask } from './tasks.ts';
 import { registerAgent, markGone } from './agents.ts';
 import { sendMessage, getMessage, listMessages } from './messages.ts';
 import { inbox, machineAgents, machineReport, claim, ack, release, markRead } from './deliveries.ts';
+import { overview } from './overview.ts';
+import { attachWs } from './ws.ts';
 import { githubLogin, headerAuthenticator, issueToken, registerMachine } from './auth.ts';
 
 export type Deps = { db?: Db; fetch?: typeof fetch };
@@ -17,6 +19,8 @@ export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
   await db.migrate();
 
   const router = new Router();
+  const server = http.createServer((req, res) => { void router.handle(req, res); });
+  const ws = attachWs(server, db);
   const fetchFn = deps.fetch ?? fetch;
   router.authenticate = headerAuthenticator(db);
   router.route('GET', '/api/v1/health', async () => ({ status: 200, body: { ok: true } }), 'none');
@@ -67,7 +71,7 @@ export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
 
   router.route('POST', '/api/v1/messages', async (req) => {
     const a = requireAuth(req, 'person', 'agent');
-    const r = await sendMessage(db, a, req.body ?? {}, config.defaultRepo);
+    const r = await sendMessage(db, a, req.body ?? {}, config.defaultRepo, (items) => items.forEach((i) => ws.notify(i)));
     return { status: r.created ? 201 : 200, body: r.msg };
   }, ['person', 'agent']);
 
@@ -131,13 +135,17 @@ export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
     return { status: 204 };
   }, ['person', 'agent']);
 
-  const server = http.createServer((req, res) => { void router.handle(req, res); });
+  router.route('GET', '/api/v1/overview', async (req) => {
+    const a = requireAuth(req, 'person');
+    return { status: 200, body: await overview(db, a, config) };
+  }, ['person']);
 
   return {
     server,
     db,
     router,
     async close() {
+      ws.close();
       await new Promise<void>((resolve) => {
         if (!server.listening) return resolve();
         server.close(() => resolve());

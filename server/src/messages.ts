@@ -70,6 +70,7 @@ export async function sendMessage(
   auth: Auth,
   input: SendInput,
   defaultRepo: string | null = null,
+  onDeliveries?: (items: { login: string | null; agentId: string | null; deliveryId: string; msg: Msg }[]) => void,
 ): Promise<{ msg: Msg; created: boolean }> {
   if (auth.kind === 'machine') throw new HttpError(403, 'forbidden', 'machine tokens cannot send messages');
   const bad = (m: string) => new HttpError(400, 'bad_request', m);
@@ -174,7 +175,7 @@ export async function sendMessage(
         'SELECT id FROM messages WHERE sender_login = $1 AND sender_agent_id IS NOT DISTINCT FROM $2 AND client_id = $3',
         [auth.login, senderAgentId, clientId],
       );
-      return { id: ex.rows[0].id as string, created: false };
+      return { id: ex.rows[0].id as string, created: false, deliveries: [] };
     }
 
     // routing
@@ -203,20 +204,27 @@ export async function sendMessage(
         for (const a of await activeAgents()) if (a.id !== senderAgentId) dels.push({ agentId: a.id, task: a.task });
       }
     }
+    const created: { login: string | null; agentId: string | null; deliveryId: string }[] = [];
     for (const d of dels) {
+      const deliveryId = randomUUID();
       await c.query(
         'INSERT INTO deliveries(id, message_id, recipient_login, recipient_agent_id, recipient_task) VALUES ($1,$2,$3,$4,$5)',
-        [randomUUID(), id, d.login ?? null, d.agentId ?? null, d.task ?? null],
+        [deliveryId, id, d.login ?? null, d.agentId ?? null, d.task ?? null],
       );
+      created.push({ login: d.login ?? null, agentId: d.agentId ?? null, deliveryId });
     }
 
     if (orig && (orig.kind === 'question' || orig.kind === 'request') && kind === 'reply') {
       await c.query('UPDATE messages SET closed_at = now(), closed_by = $2 WHERE id = $1 AND closed_at IS NULL', [orig.id, auth.login]);
     }
-    return { id, created: true };
+    return { id, created: true, deliveries: created };
   });
 
-  return { msg: await loadMsg(db, out.id, defaultRepo), created: out.created };
+  const msg = await loadMsg(db, out.id, defaultRepo);
+  if (out.created && onDeliveries && out.deliveries.length > 0) {
+    try { onDeliveries(out.deliveries.map((d) => ({ ...d, msg }))); } catch { /* push is best-effort */ }
+  }
+  return { msg, created: out.created };
 }
 
 export async function getMessage(db: Queryable, idOrShort: string, defaultRepo: string | null = null): Promise<Msg> {
