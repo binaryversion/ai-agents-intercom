@@ -30,9 +30,9 @@ export async function inbox(db: Db, auth: Auth, defaultRepo: string | null = nul
   return r.rows.map((x) => ({ deliveryId: x.delivery_id, msg: toMsg(x, defaultRepo) }));
 }
 
-export async function machineAgents(db: Db, machineId: string): Promise<{ id: string; terminal: string }[]> {
-  const r = await db.query("SELECT id, terminal FROM agents WHERE machine_id = $1 AND state = 'active' ORDER BY registered_at, id", [machineId]);
-  return r.rows.map((x) => ({ id: x.id, terminal: x.terminal }));
+export async function machineAgents(db: Db, machineId: string): Promise<{ id: string; terminal: string; harness: string }[]> {
+  const r = await db.query("SELECT id, terminal, harness FROM agents WHERE machine_id = $1 AND state = 'active' ORDER BY registered_at, id", [machineId]);
+  return r.rows.map((x) => ({ id: x.id, terminal: x.terminal, harness: x.harness }));
 }
 
 export async function machineReport(

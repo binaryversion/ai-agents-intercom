@@ -111,9 +111,10 @@ test('ws client authenticated as ana receives delivery frame for message to pers
   ws.close();
 });
 
-test('ws accepts ?token= and routes agent and watcher deliveries to their own sockets', async () => {
+test('ws routes agent and watcher deliveries to their own sockets', async () => {
   const reg = (await (await post('/agents', { task: '#7', machineId, terminal: 't1', harness: 'codex' }, ana)).json()) as any;
-  const ws = await open(`/api/v1/ws?token=${reg.token}`);
+  await assert.rejects(open(`/api/v1/ws?token=${reg.token}`), /status 401/); // header only
+  const ws = await open('/api/v1/ws', { authorization: `Bearer ${reg.token}` });
   const wa = await open('/api/v1/ws', { authorization: `Bearer ${ana}` });
   const anaFrame = nextFrame(wa); // ana owns the agent's task, so she watches it and gets her own delivery
   const frame = nextFrame(ws);

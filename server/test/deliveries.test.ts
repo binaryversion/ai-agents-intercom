@@ -180,7 +180,7 @@ test('machine agents lists active agents with terminal', async () => {
   await regAgent(ana, '#3', 't3', otherMachineId);
   await post('/machines/' + machineId + '/report', { seen: [], gone: [a2.id] }, machineTok);
   const j = (await (await api(`/machines/${machineId}/agents`, {}, machineTok)).json()) as any;
-  assert.deepEqual(j.agents, [{ id: a1.id, terminal: 't1' }]);
+  assert.deepEqual(j.agents, [{ id: a1.id, terminal: 't1', harness: 'codex' }]);
 });
 
 test('gone agent pending deliveries become unbound (report gone)', async () => {
@@ -283,4 +283,58 @@ test('ack after the lease expired still marks delivered', async () => {
   await t.db.query("UPDATE deliveries SET claimed_until = now() - interval '1 minute'");
   await post('/deliveries/ack', { ids: [id] }, machineTok);
   assert.equal((await rowOf(id)).state, 'delivered');
+});
+
+const pendingOf = async (messageId: string) => (await t.db.query(
+  "SELECT recipient_agent_id FROM deliveries WHERE message_id = $1 AND recipient_task IS NOT NULL AND state = 'pending'", [messageId])).rows;
+
+test('gone agent: its deliveries move to the oldest active agent on the task, never a second copy', async () => {
+  const a1 = await regAgent(ana, '#1', 't1');
+  const a2 = await regAgent(bob, '#1', 't2');
+  const a3 = await regAgent(bob, '#1', 't3');
+  const both = await send(bob, { to: 'task:#1', kind: 'status', body: 'to everyone' });
+  // a direct reply only a1 holds
+  const q = await send(a1.token, { kind: 'question', body: 'q?' });
+  const r = await send(ana, { kind: 'reply', replyTo: q.id, body: 'a' });
+  assert.deepEqual((await pendingOf(r.id)).map((x: any) => x.recipient_agent_id), [a1.id]);
+  await report([], [a1.id]);
+  assert.deepEqual((await pendingOf(r.id)).map((x: any) => x.recipient_agent_id), [a2.id]);
+  // a2 and a3 already held the broadcast: a1's copy is dropped, not moved
+  assert.deepEqual((await pendingOf(both.id)).map((x: any) => x.recipient_agent_id).sort(), [a2.id, a3.id].sort());
+});
+
+test('released row of a gone agent moves to an active agent on the task', async () => {
+  const { ag, id } = await claimedRow();
+  const other = await regAgent(bob, '#1', 't2');
+  await report([], [ag.id]);
+  assert.equal((await rowOf(id)).recipient_agent_id, ag.id); // live lease
+  await post('/deliveries/release', { ids: [id] }, machineTok);
+  // other already got its own copy of that broadcast, so the released one is dropped
+  const m = (await t.db.query('SELECT message_id FROM deliveries WHERE recipient_agent_id = $1', [other.id])).rows;
+  assert.equal(m.length, 1);
+  assert.deepEqual((await pendingOf(m[0].message_id)).map((x: any) => x.recipient_agent_id), [other.id]);
+});
+
+test('sweep: lapsed lease of a gone agent moves its direct reply to an active agent', async () => {
+  const a1 = await regAgent(ana, '#1', 't1');
+  const q = await send(a1.token, { kind: 'question', body: 'q?' });
+  const r = await send(ana, { kind: 'reply', replyTo: q.id, body: 'a' });
+  const [item] = await reportItems(a1.id);
+  await claim([item.deliveryId]);
+  await report([], [a1.id]);
+  const a2 = await regAgent(bob, '#1', 't2');
+  assert.equal((await rowOf(item.deliveryId)).recipient_agent_id, a1.id);
+  await t.db.query("UPDATE deliveries SET claimed_until = now() - interval '1 second'");
+  await sweepOnce(t.db, t.config);
+  assert.deepEqual((await pendingOf(r.id)).map((x: any) => x.recipient_agent_id), [a2.id]);
+});
+
+test('a moved delivery never goes to the agent that sent the message', async () => {
+  const a1 = await regAgent(ana, '#1', 't1');
+  const a2 = await regAgent(bob, '#1', 't2');
+  const m = await send(a2.token, { to: 'task:#1', kind: 'status', body: 'from a2' });
+  await report([], [a1.id]);
+  const rows = await pendingOf(m.id);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].recipient_agent_id, null);
 });

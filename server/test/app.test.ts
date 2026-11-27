@@ -34,3 +34,10 @@ test('migrations create schema', async () => {
   const r = await t.db.query(`select count(*)::int n from information_schema.tables where table_name in ('persons','tokens','machines','tasks','agents','messages','deliveries')`);
   assert.equal(r.rows[0].n, 7);
 });
+
+test('migration 002 indexes deliveries by message and by state+agent', async () => {
+  const r = await t.db.query("SELECT indexdef FROM pg_indexes WHERE tablename = 'deliveries'");
+  const defs = r.rows.map((x: any) => x.indexdef).join('\n');
+  assert.match(defs, /\(message_id\)/);
+  assert.match(defs, /\(state, recipient_agent_id\)/);
+});

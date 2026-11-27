@@ -237,3 +237,31 @@ test('two agents on a task both go gone: new agent gets exactly one delivery for
   assert.equal(d.length, 1);
   assert.equal(d[0].recipient_agent_id, fresh.id);
 });
+
+test('reply to a gone agent goes to the oldest active agent on the task, not unbound', async () => {
+  const ag = await regAgent(ana, '#142', 't1');
+  const q = (await (await send(ag.token, { kind: 'question', body: 'q?' })).json()) as any;
+  await api(`/agents/${ag.id}`, { method: 'DELETE' }, ag.token);
+  const older = await regAgent(bob, '#142', 't2');
+  await regAgent(carl, '#142', 't3');
+  const r = (await (await send(ana, { kind: 'reply', replyTo: q.id, body: 'a' })).json()) as any;
+  const d = (await dels(r.id)).filter((x) => x.recipient_task);
+  assert.equal(d.length, 1);
+  assert.equal(d[0].recipient_agent_id, older.id);
+});
+
+test('person:<login> is matched case-insensitively', async () => {
+  const r = await send(ana, { to: 'person:BOB', kind: 'status', body: 'hi' });
+  assert.equal(r.status, 201);
+  const m = (await r.json()) as any;
+  assert.equal(m.to, 'person:bob');
+  assert.deepEqual((await dels(m.id)).map((x) => x.recipient_login), ['bob']);
+});
+
+test('from.machineId names the sending agent machine; null for people', async () => {
+  const ag = await regAgent(ana, '#142', 't1');
+  const m = (await (await send(ag.token, { kind: 'status', body: 's' })).json()) as any;
+  assert.equal(m.from.machineId, machineId);
+  const p = (await (await send(ana, { to: 'person:bob', kind: 'status', body: 's' })).json()) as any;
+  assert.equal(p.from.machineId, null);
+});

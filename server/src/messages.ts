@@ -6,7 +6,7 @@ import { watchers } from './agents.ts';
 
 export type Msg = {
   id: string; short: string; clientId: string | null;
-  from: { kind: 'person' | 'agent'; login: string; agentId: string | null; harness: string | null; machine: string | null; terminal: string | null; label: string };
+  from: { kind: 'person' | 'agent'; login: string; agentId: string | null; harness: string | null; machine: string | null; machineId: string | null; terminal: string | null; label: string };
   to: string; kind: string; subkind: string | null; body: string; task: string | null; replyTo: string | null;
   createdAt: string; closedAt: string | null; closedBy: string | null;
 };
@@ -19,7 +19,7 @@ const SUBKINDS: Record<string, string[]> = { request: ['review', 'verify'], stat
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const MSG_SELECT = `
-  SELECT m.*, a.harness AS a_harness, a.terminal AS a_terminal, a.task AS a_task, a.owner AS a_owner, mc.name AS a_machine
+  SELECT m.*, a.harness AS a_harness, a.terminal AS a_terminal, a.task AS a_task, a.owner AS a_owner, a.machine_id AS a_machine_id, mc.name AS a_machine
   FROM messages m
   LEFT JOIN agents a ON a.id = m.sender_agent_id
   LEFT JOIN machines mc ON mc.id = a.machine_id`;
@@ -43,6 +43,7 @@ export function toMsg(r: any, defaultRepo: string | null): Msg {
       agentId: r.sender_agent_id ?? null,
       harness: isAgent ? r.a_harness : null,
       machine: isAgent ? r.a_machine : null,
+      machineId: isAgent ? r.a_machine_id : null,
       terminal: isAgent ? r.a_terminal : null,
       label,
     },
@@ -138,7 +139,13 @@ export async function sendMessage(
             direct = [{ agentId: oa.id, task: oa.task }];
           } else if (task) {
             to = `task:${oa?.task ?? task}`;
-            direct = [{ agentId: null, task }];
+            // the asking agent is gone: the oldest other active agent on the task takes the reply, else it waits
+            // unbound for the next agent that registers there
+            const next = await c.query(
+              "SELECT id FROM agents WHERE task = $1 AND state = 'active' AND id IS DISTINCT FROM $2 ORDER BY registered_at, id LIMIT 1",
+              [task, agent?.id ?? null],
+            );
+            direct = [{ agentId: next.rows[0]?.id ?? null, task }];
           } else {
             to = `person:${orig.sender_login}`;
           }
@@ -159,8 +166,10 @@ export async function sendMessage(
     if (task) await ensureTask(c, task);
 
     if (to.startsWith('person:')) {
-      const p = await c.query('SELECT 1 FROM persons WHERE login = $1', [to.slice(7)]);
+      // GitHub logins are case-insensitive: address the stored spelling
+      const p = await c.query('SELECT login FROM persons WHERE lower(login) = lower($1) ORDER BY login LIMIT 1', [to.slice(7)]);
       if (p.rowCount === 0) throw new HttpError(404, 'not_found', `unknown person ${to.slice(7)}`);
+      to = `person:${p.rows[0].login}`;
     }
 
     const id = randomUUID();

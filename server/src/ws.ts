@@ -21,11 +21,9 @@ export function attachWs(server: http.Server, db: Db, path = '/api/v1/ws'): Ws {
     void (async () => {
       const u = new URL(req.url ?? '/', 'http://x');
       if (u.pathname !== path) return reject(socket, 404, 'Not Found');
-      const headers = { ...req.headers };
-      const qt = u.searchParams.get('token');
-      if (!headers.authorization && qt) headers.authorization = `Bearer ${qt}`;
+      // the token comes only from the Authorization header (a ?token= query would end up in access logs)
       let auth = null;
-      try { auth = await authenticate(headers); } catch { /* treated as unauthenticated */ }
+      try { auth = await authenticate(req.headers); } catch { /* treated as unauthenticated */ }
       if (!auth || (auth.kind !== 'person' && auth.kind !== 'agent')) return reject(socket, 401, 'Unauthorized');
       const key = auth.kind === 'agent' ? `agent:${auth.agentId}` : `person:${auth.login}`;
       wss.handleUpgrade(req, socket, head, (ws) => {

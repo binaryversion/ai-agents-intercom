@@ -7,9 +7,40 @@ import { ensureTask, type Queryable } from './tasks.ts';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const HARNESSES = ['claude-code', 'codex'];
 
-// Unbinds pending deliveries held by gone agents (all gone agents when agentIds is null) so the next agent on the
-// task can pick them up. Rows with a live claim lease stay bound: a waker is typing them right now and its ack must
-// still land; release or the lease expiring (sweep) unbinds them later.
+// Unbound pending task deliveries (agent and person both NULL), each with the agent it should go to: the oldest
+// active agent on its task that did not send the message (NULL when there is none).
+const UNBOUND_TARGETS = `
+  SELECT d.id, d.message_id, pick.agent_id
+  FROM deliveries d
+  JOIN messages m ON m.id = d.message_id
+  CROSS JOIN LATERAL (
+    SELECT a.id AS agent_id FROM agents a
+    WHERE a.task = d.recipient_task AND a.state = 'active' AND a.id IS DISTINCT FROM m.sender_agent_id
+    ORDER BY a.registered_at, a.id LIMIT 1
+  ) pick
+  WHERE d.state = 'pending' AND d.recipient_agent_id IS NULL AND d.recipient_login IS NULL
+    AND d.recipient_task IS NOT NULL AND ($1::text IS NULL OR d.recipient_task = $1)`;
+
+// Binds unbound task deliveries to an active agent on their task (all tasks when task is null). An agent never
+// holds two copies of one message: when the chosen agent already has one, the unbound copy is dropped instead.
+export async function bindUnbound(c: Queryable, task: string | null): Promise<void> {
+  await c.query(
+    `DELETE FROM deliveries d USING (${UNBOUND_TARGETS}) t
+     WHERE d.id = t.id
+       AND EXISTS (SELECT 1 FROM deliveries k WHERE k.message_id = t.message_id AND k.recipient_agent_id = t.agent_id)`,
+    [task],
+  );
+  await c.query(
+    `UPDATE deliveries d SET recipient_agent_id = t.agent_id, claimed_until = NULL
+     FROM (${UNBOUND_TARGETS}) t WHERE d.id = t.id`,
+    [task],
+  );
+}
+
+// Unbinds pending deliveries held by gone agents (all gone agents when agentIds is null) and hands them to another
+// active agent on the task, or leaves them for the next agent that registers on it. Rows with a live claim lease
+// stay bound: a waker is typing them right now and its ack must still land; release or the lease expiring (sweep)
+// unbinds them later.
 export async function unbindGoneDeliveries(c: Queryable, agentIds: string[] | null): Promise<void> {
   await c.query(
     `UPDATE deliveries d SET recipient_agent_id = NULL, claimed_until = NULL
@@ -26,6 +57,7 @@ export async function unbindGoneDeliveries(c: Queryable, agentIds: string[] | nu
        AND k.state = 'pending' AND k.recipient_agent_id IS NULL AND k.recipient_login IS NULL
        AND k.message_id = d.message_id AND k.recipient_task = d.recipient_task AND k.id < d.id`,
   );
+  await bindUnbound(c, null);
 }
 
 // Marks agents gone and releases their unclaimed pending deliveries.
@@ -43,25 +75,30 @@ export async function registerAgent(
   if (!HARNESSES.includes(input.harness)) throw new HttpError(400, 'bad_request', `harness must be one of ${HARNESSES.join(', ')}`);
   if (typeof input.terminal !== 'string' || !input.terminal.trim()) throw new HttpError(400, 'bad_request', 'terminal is required');
   if (typeof input.machineId !== 'string' || !UUID.test(input.machineId)) throw new HttpError(404, 'not_found', 'unknown machine');
-  const id = randomUUID();
+  let id = randomUUID();
   await db.tx(async (c) => {
     const m = await c.query('SELECT 1 FROM machines WHERE id = $1', [input.machineId]);
     if (m.rowCount === 0) throw new HttpError(404, 'not_found', 'unknown machine');
     await ensureTask(c, input.task);
-    // terminal reuse: whatever agent was active at this address is gone now
     const prev = await c.query(
-      "SELECT id FROM agents WHERE machine_id = $1 AND terminal = $2 AND state = 'active' FOR UPDATE",
+      "SELECT id, owner, task FROM agents WHERE machine_id = $1 AND terminal = $2 AND state = 'active' ORDER BY registered_at, id FOR UPDATE",
       [input.machineId, input.terminal],
     );
-    await markGone(c, prev.rows.map((r) => r.id));
-    await c.query(
-      'INSERT INTO agents(id, owner, task, machine_id, terminal, harness) VALUES ($1, $2, $3, $4, $5, $6)',
-      [id, auth.login, input.task, input.machineId, input.terminal, input.harness],
-    );
-    await c.query(
-      "UPDATE deliveries SET recipient_agent_id = $1 WHERE recipient_task = $2 AND recipient_agent_id IS NULL AND state = 'pending'",
-      [id, input.task],
-    );
+    // the same session registering again (Claude's SessionStart fires on resume/clear/compact): keep its id, so
+    // replies to what it asked before still reach it
+    const same = prev.rows.find((r) => r.owner === auth.login && r.task === input.task);
+    // terminal reuse: whatever other agent was active at this address is gone now
+    await markGone(c, prev.rows.filter((r) => r !== same).map((r) => r.id));
+    if (same) {
+      id = same.id;
+      await c.query('UPDATE agents SET harness = $2, last_seen_at = now() WHERE id = $1', [id, input.harness]);
+    } else {
+      await c.query(
+        'INSERT INTO agents(id, owner, task, machine_id, terminal, harness) VALUES ($1, $2, $3, $4, $5, $6)',
+        [id, auth.login, input.task, input.machineId, input.terminal, input.harness],
+      );
+    }
+    await bindUnbound(c, input.task);
   });
   const token = await issueToken(db, 'agent', { login: auth.login, agentId: id, ttlHours: 24 });
   return { id, token, task: input.task };

@@ -114,3 +114,17 @@ test('watchers returns both owners when ana and bob registered agents on #142', 
   const w = await watchers(t.db, 'acme/api#142');
   assert.deepEqual([...w].sort(), ['ana', 'bob']);
 });
+
+test('re-registering the same machine+terminal+task+owner returns the same active agent with a fresh token', async () => {
+  const a = await (await reg(ana, { task: '#500', terminal: 't50' })).json() as any;
+  const b = await (await reg(ana, { task: '#500', terminal: 't50' })).json() as any;
+  assert.equal(b.id, a.id);
+  assert.notEqual(b.token, a.token);
+  assert.equal((await api('/me', {}, b.token)).status, 200);
+  assert.equal((await t.db.query('SELECT state FROM agents WHERE id = $1', [a.id])).rows[0].state, 'active');
+  assert.equal(Number((await t.db.query("SELECT count(*) FROM agents WHERE terminal = 't50'")).rows[0].count), 1);
+  // another owner on that terminal is a new agent
+  const c = await (await reg(bob, { task: '#500', terminal: 't50' })).json() as any;
+  assert.notEqual(c.id, a.id);
+  assert.equal((await t.db.query('SELECT state FROM agents WHERE id = $1', [a.id])).rows[0].state, 'gone');
+});
