@@ -2,6 +2,8 @@ import http from 'node:http';
 import type { Config } from './config.ts';
 import { createDb, type Db } from './db.ts';
 import { Router, HttpError, requireAuth } from './http.ts';
+import { createAdhoc, normalizeTask, displayTask } from './tasks.ts';
+import { registerAgent, markGone } from './agents.ts';
 import { githubLogin, headerAuthenticator, issueToken, registerMachine } from './auth.ts';
 
 export type Deps = { db?: Db; fetch?: typeof fetch };
@@ -40,6 +42,26 @@ export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
     if (typeof name !== 'string' || !name.trim()) throw new HttpError(400, 'bad_request', 'name is required');
     return { status: 200, body: await registerMachine(db, a.login, name.trim()) };
   }, ['person']);
+
+  router.route('POST', '/api/v1/tasks', async () => {
+    return { status: 200, body: { id: await createAdhoc(db) } };
+  }, ['person', 'agent']);
+
+  router.route('POST', '/api/v1/agents', async (req) => {
+    const a = requireAuth(req, 'person');
+    const b = req.body ?? {};
+    if (typeof b.task !== 'string') throw new HttpError(400, 'bad_request', 'task is required');
+    const task = normalizeTask(b.task, config.defaultRepo);
+    const r = await registerAgent(db, a, { task, machineId: b.machineId, terminal: b.terminal, harness: b.harness });
+    return { status: 200, body: { ...r, task: displayTask(r.task, config.defaultRepo) } };
+  }, ['person']);
+
+  router.route('DELETE', '/api/v1/agents/:id', async (req) => {
+    const a = requireAuth(req, 'agent');
+    if (a.agentId !== req.params.id) throw new HttpError(403, 'forbidden', 'an agent can only unregister itself');
+    await db.tx((c) => markGone(c, [a.agentId!]));
+    return { status: 204 };
+  }, ['agent']);
 
   const server = http.createServer((req, res) => { void router.handle(req, res); });
 

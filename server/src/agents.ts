@@ -1,0 +1,55 @@
+import { randomUUID } from 'node:crypto';
+import type { Db } from './db.ts';
+import { HttpError, type Auth } from './http.ts';
+import { issueToken } from './auth.ts';
+import { ensureTask, type Queryable } from './tasks.ts';
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const HARNESSES = ['claude-code', 'codex'];
+
+// Marks agents gone and releases their pending deliveries so the next agent on the task can pick them up.
+export async function markGone(c: Queryable, agentIds: string[]): Promise<void> {
+  if (agentIds.length === 0) return;
+  await c.query("UPDATE agents SET state = 'gone' WHERE id = ANY($1::uuid[])", [agentIds]);
+  await c.query(
+    "UPDATE deliveries SET recipient_agent_id = NULL, claimed_until = NULL WHERE recipient_agent_id = ANY($1::uuid[]) AND state = 'pending'",
+    [agentIds],
+  );
+}
+
+export async function registerAgent(
+  db: Db,
+  auth: Auth,
+  input: { task: string; machineId: string; terminal: string; harness: string },
+): Promise<{ id: string; token: string; task: string }> {
+  if (!HARNESSES.includes(input.harness)) throw new HttpError(400, 'bad_request', `harness must be one of ${HARNESSES.join(', ')}`);
+  if (typeof input.terminal !== 'string' || !input.terminal.trim()) throw new HttpError(400, 'bad_request', 'terminal is required');
+  if (typeof input.machineId !== 'string' || !UUID.test(input.machineId)) throw new HttpError(404, 'not_found', 'unknown machine');
+  const id = randomUUID();
+  await db.tx(async (c) => {
+    const m = await c.query('SELECT 1 FROM machines WHERE id = $1', [input.machineId]);
+    if (m.rowCount === 0) throw new HttpError(404, 'not_found', 'unknown machine');
+    await ensureTask(c, input.task);
+    // terminal reuse: whatever agent was active at this address is gone now
+    const prev = await c.query(
+      "SELECT id FROM agents WHERE machine_id = $1 AND terminal = $2 AND state = 'active' FOR UPDATE",
+      [input.machineId, input.terminal],
+    );
+    await markGone(c, prev.rows.map((r) => r.id));
+    await c.query(
+      'INSERT INTO agents(id, owner, task, machine_id, terminal, harness) VALUES ($1, $2, $3, $4, $5, $6)',
+      [id, auth.login, input.task, input.machineId, input.terminal, input.harness],
+    );
+    await c.query(
+      "UPDATE deliveries SET recipient_agent_id = $1 WHERE recipient_task = $2 AND recipient_agent_id IS NULL AND state = 'pending'",
+      [id, input.task],
+    );
+  });
+  const token = await issueToken(db, 'agent', { login: auth.login, agentId: id, ttlHours: 24 });
+  return { id, token, task: input.task };
+}
+
+export async function watchers(c: Queryable, task: string): Promise<string[]> {
+  const r = await c.query('SELECT DISTINCT owner FROM agents WHERE task = $1', [task]);
+  return r.rows.map((x) => x.owner);
+}
