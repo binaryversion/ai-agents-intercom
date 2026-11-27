@@ -362,6 +362,9 @@ async function withLock(waitMs, fn) {
 }
 
 const HARNESSES = ['claude-code', 'codex'];
+const SHELLS = new Set(['bash', 'zsh', 'sh', 'dash', 'fish', 'ksh', 'tcsh', 'pwsh']);
+/** True when hc reports a plain shell (`bash`, `/bin/zsh`, `-zsh`) as the terminal's program: the agent exited. */
+const isShell = (program) => typeof program === 'string' && SHELLS.has(program.split('/').pop().replace(/^-/, '').toLowerCase());
 
 cmd('register', async ({ flags }) => quietly(flags, async () => {
   const terminal = hcTerminal();
@@ -549,7 +552,9 @@ async function revive(machine, { terminal, reg }, live) {
     const lab = look(terminal);
     if (!lab.ok) { log(`${tag}: skipped (hc get: ${lab.detail})`); return false; }
     if (lab.agent !== reg.agentId) why = 'terminal no longer labelled for this agent';
-    else if (!HARNESSES.includes(harness) || t.agent !== harness) why = `terminal runs ${t.agent ?? 'nothing'}`;
+    else if (HARNESSES.includes(harness) && t.agent === harness) { /* still running: revive below */ }
+    else if (isShell(t.agent) || !HARNESSES.includes(harness)) why = `terminal runs ${t.agent ?? 'nothing'}`;
+    else { log(`${tag}: skipped (terminal runs ${t.agent})`); return false; } // unknown program: try again next pass
   }
   const cred = !why && reg.owner ? listLogins().find((l) => l.login === reg.owner) : null;
   if (!why && !cred) why = `${reg.owner ?? 'its owner'} is not logged in here`;
@@ -594,16 +599,22 @@ async function wakePass(machine) {
   if (revived > 0) agents = await listAgents();
 
   const tag = (a) => `wake: ${a.terminal} ${a.id.slice(0, 8)}`;
-  const seen = [], gone = [], idle = [];
+  const seen = [], gone = [], idle = [], goneAgents = [];
+  const markGone = (a, why) => { gone.push(a.id); goneAgents.push(a); log(`${tag(a)}: gone (${why})`); };
   for (const a of agents) {
     refreshLock();
     const t = live.get(a.terminal);
-    if (!t) { gone.push(a.id); log(`${tag(a)}: gone (terminal missing)`); continue; }
-    // the agent program exited (Codex has no SessionEnd hook; crashes): hc now reports the shell, e.g. `bash`
-    if (a.harness && t.agent !== a.harness) { gone.push(a.id); log(`${tag(a)}: gone (agent exited; terminal runs ${t.agent ?? 'nothing'})`); continue; }
+    if (!t) { markGone(a, 'terminal missing'); continue; }
+    // the agent program exited (Codex has no SessionEnd hook; crashes): hc now reports a shell, e.g. `bash`.
+    // hc's `agent` can briefly be null or `node` for a live session, so anything else is not proof: skip.
+    if (a.harness && t.agent !== a.harness) {
+      if (isShell(t.agent)) markGone(a, `agent exited; terminal runs ${t.agent}`);
+      else log(`${tag(a)}: skipped (terminal runs ${t.agent})`);
+      continue;
+    }
     const lab = look(a.terminal);
     if (!lab.ok) { log(`${tag(a)}: skipped (hc get: ${lab.detail})`); continue; }
-    if (lab.agent !== a.id) { gone.push(a.id); log(`${tag(a)}: gone (terminal no longer labelled for this agent)`); continue; }
+    if (lab.agent !== a.id) { markGone(a, 'terminal no longer labelled for this agent'); continue; }
     const state = stateOf(t.status);
     // the server hands out deliveries only for agents reported "idle", i.e. ready for input
     seen.push({ agentId: a.id, status: READY.has(state) ? 'idle' : state });
@@ -612,6 +623,18 @@ async function wakePass(machine) {
   }
 
   const report = await api('POST', `/machines/${machine.id}/report`, { seen, gone }, tok);
+  // Only after the report succeeded: forget the agents so a later pass cannot revive a different session in the terminal.
+  for (const a of goneAgents) {
+    const file = agentFile(a.terminal);
+    if (readJson(file)?.agentId === a.id) fs.rmSync(file, { force: true });
+    if (live.has(a.terminal)) {
+      const cur = look(a.terminal);
+      if (cur.ok && cur.agent === a.id) { // never clear a label that now belongs to another agent
+        const l = hc(['label', a.terminal, 'intercom.agent=']);
+        if (l.code !== 0) log(`${tag(a)}: could not clear label (${l.detail})`);
+      }
+    }
+  }
   const groups = new Map(report.deliveries.map((g) => [g.agentId, g]));
   let unreachable = null;
   for (const a of idle) {

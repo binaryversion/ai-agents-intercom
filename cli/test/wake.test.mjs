@@ -268,3 +268,69 @@ test('wake drops a stale agent file when its terminal no longer runs that agent'
   assert.equal(fs.existsSync(agentFileOf('t7')), false);
   assert.equal(Number((await app.db.query("SELECT count(*) FROM agents WHERE state = 'active'")).rows[0].count), 0);
 });
+
+const setAgent = (address, agent) => hc.update((s) => { const t = s.terminals.find((x) => x.address === address); t.agent = agent; if (agent === null || agent === 'node') t.status = 'idle'; });
+const agentState = async () => (await app.db.query('SELECT state FROM agents WHERE id = $1', [agentId])).rows[0].state;
+
+for (const value of [null, 'node']) {
+  test(`wake skips (not gone) an agent whose terminal runs ${value}, keeps its file and label`, async () => {
+    setAgent('t7', value);
+    const w = await wake();
+    assert.match(w.stderr, new RegExp(`t7 .*skipped \\(terminal runs ${value}\\)`));
+    assert.equal(await agentState(), 'active');
+    assert.ok(fs.existsSync(agentFileOf('t7')));
+    assert.equal(hc.terminal('t7').labels['intercom.agent'], agentId);
+  });
+}
+
+for (const value of ['zsh', '-bash', '/bin/zsh']) {
+  test(`wake reports gone when the terminal runs shell ${value}`, async () => {
+    setAgent('t7', value);
+    const w = await wake();
+    assert.match(w.stderr, /t7 .*gone \(agent exited/);
+    assert.equal(await agentState(), 'gone');
+  });
+}
+
+test('revive with an unknown terminal program registers nothing and keeps the file', async () => {
+  await sleepGone();
+  setAgent('t7', 'node');
+  const w = await wake();
+  assert.match(w.stderr, /t7.*skipped \(terminal runs node\)/);
+  assert.ok(fs.existsSync(agentFileOf('t7')));
+  assert.equal(Number((await app.db.query("SELECT count(*) FROM agents WHERE state = 'active'")).rows[0].count), 0);
+});
+
+test('agent exit: file deleted and label cleared; a new codex in the same terminal is not revived', async () => {
+  setAgent('t7', 'bash');
+  await wake();
+  assert.equal(await agentState(), 'gone');
+  assert.equal(fs.existsSync(agentFileOf('t7')), false);
+  assert.equal(hc.terminal('t7').labels['intercom.agent'], undefined);
+  hc.update((s) => { const t = s.terminals.find((x) => x.address === 't7'); t.agent = 'codex'; t.status = 'idle'; });
+  const posts = [];
+  const proxy = await startFaultProxy(app.url, (req) => { if (req.method === 'POST') posts.push(req.url); return null; });
+  try {
+    await cli(['setup', proxy.url]);
+    await wake();
+  } finally { await proxy.close(); }
+  assert.ok(!posts.includes('/agents'), posts.join(','));
+  assert.equal(fs.existsSync(agentFileOf('t7')), false);
+  assert.equal(Number((await app.db.query("SELECT count(*) FROM agents WHERE state = 'active'")).rows[0].count), 0);
+});
+
+test('failed /report keeps the agent file and label so the next wake retries', async () => {
+  setAgent('t7', 'bash');
+  let fail = 4;
+  const proxy = await startFaultProxy(app.url, (req) => (req.url.endsWith('/report') && fail-- > 0 ? 500 : null));
+  try {
+    await cli(['setup', proxy.url]);
+    const w = await cli(['wake']);
+    assert.notEqual(w.code, 0);
+    assert.ok(fs.existsSync(agentFileOf('t7')));
+    assert.equal(hc.terminal('t7').labels['intercom.agent'], agentId);
+    await wake();
+    assert.equal(await agentState(), 'gone');
+    assert.equal(fs.existsSync(agentFileOf('t7')), false);
+  } finally { await proxy.close(); }
+});
