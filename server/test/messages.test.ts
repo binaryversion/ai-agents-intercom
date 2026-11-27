@@ -225,3 +225,15 @@ test('GET /messages lists newest first, person-only, filters by task', async () 
   assert.equal((await api('/messages', {}, machineTok)).status, 403);
   assert.equal((await api('/messages/aaaa', {}, machineTok)).status, 403);
 });
+
+test('two agents on a task both go gone: new agent gets exactly one delivery for the message', async () => {
+  const a1 = await regAgent(ana, '#142', 't1');
+  const a2 = await regAgent(bob, '#142', 't2');
+  const m = (await (await send(carl, { to: 'task:#142', kind: 'question', body: 'q' })).json()) as any;
+  await api(`/agents/${a1.id}`, { method: 'DELETE' }, a1.token);
+  await api(`/agents/${a2.id}`, { method: 'DELETE' }, a2.token);
+  const fresh = await regAgent(ana, '#142', 't3');
+  const d = (await dels(m.id)).filter((x) => x.recipient_task);
+  assert.equal(d.length, 1);
+  assert.equal(d[0].recipient_agent_id, fresh.id);
+});

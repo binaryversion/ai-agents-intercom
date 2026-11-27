@@ -15,6 +15,13 @@ export async function markGone(c: Queryable, agentIds: string[]): Promise<void> 
     "UPDATE deliveries SET recipient_agent_id = NULL, claimed_until = NULL WHERE recipient_agent_id = ANY($1::uuid[]) AND state = 'pending'",
     [agentIds],
   );
+  // several agents on one task each held a copy of the same message; keep one unbound copy per (message, task)
+  await c.query(
+    `DELETE FROM deliveries d USING deliveries k
+     WHERE d.state = 'pending' AND d.recipient_agent_id IS NULL AND d.recipient_login IS NULL AND d.recipient_task IS NOT NULL
+       AND k.state = 'pending' AND k.recipient_agent_id IS NULL AND k.recipient_login IS NULL
+       AND k.message_id = d.message_id AND k.recipient_task = d.recipient_task AND k.id < d.id`,
+  );
 }
 
 export async function registerAgent(

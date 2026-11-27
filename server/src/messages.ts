@@ -132,9 +132,15 @@ export async function sendMessage(
           const ar = await c.query('SELECT id, task, state FROM agents WHERE id = $1', [orig.sender_agent_id]);
           const oa = ar.rows[0];
           const task = orig.task ?? oa?.task ?? null;
-          to = `task:${oa?.task ?? task}`;
-          if (oa && oa.state === 'active') direct = [{ agentId: oa.id, task: oa.task }];
-          else direct = [{ agentId: null, task }];
+          if (oa && oa.state === 'active') {
+            to = `task:${oa.task}`;
+            direct = [{ agentId: oa.id, task: oa.task }];
+          } else if (task) {
+            to = `task:${oa?.task ?? task}`;
+            direct = [{ agentId: null, task }];
+          } else {
+            to = `person:${orig.sender_login}`;
+          }
         } else {
           to = `person:${orig.sender_login}`;
         }
