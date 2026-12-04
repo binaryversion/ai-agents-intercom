@@ -1,6 +1,7 @@
 import type { Config } from './config.ts';
 import type { App } from './app.ts';
 import { createGithub } from './github.ts';
+import { createTokenSource } from './github-auth.ts';
 import { startSweep } from './sweep.ts';
 import { startSync } from './sync.ts';
 import { startOutbox } from './outbox.ts';
@@ -17,7 +18,8 @@ export type BackgroundDeps = {
 export function startBackground(app: App, config: Config, deps: BackgroundDeps = {}): Stoppable {
   const loops: Stoppable[] = [(deps.startSweep ?? startSweep)(app.db, config)];
   if (config.sync) {
-    const gh = createGithub(config, deps.fetch ?? fetch);
+    const f = deps.fetch ?? fetch;
+    const gh = createGithub(config, f, { tokens: createTokenSource(config, f) });
     loops.push((deps.startSync ?? startSync)(app.db, gh, config));
     loops.push((deps.startOutbox ?? startOutbox)(app.db, gh));
   }

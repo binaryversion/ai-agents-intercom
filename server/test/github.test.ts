@@ -2,14 +2,14 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { FakeGithub } from './helpers.ts';
+import { FakeGithub, testKeyPair } from './helpers.ts';
 import { loadConfig } from '../src/config.ts';
 import { createGithub, type GhError } from '../src/github.ts';
 
 let gh: FakeGithub;
 before(async () => { gh = new FakeGithub(); await gh.start(); });
 after(async () => { await gh.close(); });
-beforeEach(() => { gh.issues = []; gh.extraItems = []; gh.pageSize = 100; gh.calls = []; });
+beforeEach(() => { gh.app = null; gh.installations = []; gh.rejectApi = false; gh.mints = 0; gh.issues = []; gh.extraItems = []; gh.pageSize = 100; gh.calls = []; });
 
 function client(fetchFn: typeof fetch = fetch, token = gh.botToken, timeoutMs?: number) {
   const config = loadConfig({
@@ -187,4 +187,58 @@ test('github: a 403 secondary rate limit without headers is kind retry', async (
   gh.failNext('/repos/', 403, {}, 'Resource not accessible by integration');
   e = await fails(c.rest('GET', '/repos/acme/app/issues/1/comments'));
   assert.equal(e.kind, 'fatal');
+});
+
+function appClient(fetchFn: typeof fetch = fetch) {
+  gh.useApp(testKeyPair().publicKeyPem);
+  gh.installations = [{ id: 777, account: 'acme', accountType: 'Organization', permissions: { issues: 'write', metadata: 'read', organization_projects: 'write' } }];
+  const config = loadConfig({
+    DATABASE_URL: 'x', INTERCOM_ALLOWED_USERS: 'ana', INTERCOM_GITHUB_API_URL: gh.url,
+    INTERCOM_GITHUB_BOT_TOKEN: gh.botToken, INTERCOM_GITHUB_PROJECT_OWNER: 'acme', INTERCOM_GITHUB_PROJECT_NUMBER: '1',
+  });
+  config.sync = { ...config.sync!, auth: { kind: 'app', appId: '12345', privateKeyPem: testKeyPair().privateKeyPem, installationId: null } };
+  return createGithub(config, fetchFn);
+}
+
+test('github app: projectItems and a REST write use installation tokens', async () => {
+  gh.addIssue({ repo: 'acme/app', number: 1, title: 'One', body: '', assignees: [] });
+  const c = appClient();
+  assert.equal((await c.projectItems()).length, 1);
+  await c.rest('POST', '/repos/acme/app/issues/1/comments', { body: 'hi' });
+  assert.equal(gh.comments('acme/app', 1).length, 1);
+  assert.equal(gh.mints, 1);
+});
+
+test('github app: the bot token is not accepted in App-mode tests', async () => {
+  gh.useApp(testKeyPair().publicKeyPem);
+  const err = await fails(client().projectItems());
+  assert.equal(err.status, 401);
+});
+
+test('github app: an expired installation token is replaced after one 401 and the call succeeds', async () => {
+  gh.addIssue({ repo: 'acme/app', number: 1, title: 'One', body: '', assignees: [] });
+  const c = appClient();
+  await c.projectItems();
+  gh.revokeInstallationTokens();
+  gh.calls = [];
+  assert.equal((await c.projectItems()).length, 1);
+  assert.equal(gh.mints, 2);
+  assert.equal(gh.calls.filter((x) => x.path === '/graphql').length, 2);
+});
+
+test('github app: second 401 is fatal', async () => {
+  const c = appClient();
+  gh.rejectApi = true;
+  const err = await fails(c.projectItems());
+  assert.equal(err.kind, 'fatal');
+  assert.equal(err.status, 401);
+  assert.equal(gh.calls.filter((x) => x.path === '/graphql').length, 2);
+  assert.ok(gh.mints <= 2);
+});
+
+test('github bot mode: 401 is fatal with no retry', async () => {
+  const err = await fails(client(fetch, 'wrong').projectItems());
+  assert.equal(err.kind, 'fatal');
+  assert.equal(err.status, 401);
+  assert.equal(gh.calls.filter((x) => x.path === '/graphql').length, 1);
 });

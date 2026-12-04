@@ -81,6 +81,8 @@ export class FakeGithub {
   installations: { id: number; account: string; accountType: 'Organization' | 'User'; permissions: Record<string, string> }[] = [];
   tokenTtlMs = 3_600_000;
   mints = 0;
+  /** Answer every graphql/repos call with 401 (installation tokens still mint). */
+  rejectApi = false;
   private minted = new Map<string, number>();
   private gqlErrors: { errors: unknown[]; data: unknown }[] = [];
   private failures: { prefix: string; status: number; headers: Record<string, string>; message: string }[] = [];
@@ -130,13 +132,19 @@ export class FakeGithub {
     // bot endpoints
     if (path === '/graphql' || path.startsWith('/repos/')) {
       const exp = this.minted.get(token);
-      if (token !== this.botToken && !(exp !== undefined && exp > Date.now())) return json(401, { message: 'Bad credentials' });
+      const botOk = token === this.botToken && !this.app; // App-mode tests: the bot token is not accepted
+      if (this.rejectApi || !(botOk || (exp !== undefined && exp > Date.now()))) return json(401, { message: 'Bad credentials' });
       let body: any = {};
       try { body = raw ? JSON.parse(raw) : {}; } catch { return json(400, { message: 'Problems parsing JSON' }); }
       if (path === '/graphql') return this.graphql(method, body, json);
       return this.rest(method, path, body, json);
     }
     json(404, { message: 'Not Found' });
+  }
+
+  /** Server-side revocation: every installation token minted so far stops working. */
+  revokeInstallationTokens(): void {
+    this.minted.clear();
   }
 
   useApp(publicKeyPem: string): void {
