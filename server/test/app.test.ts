@@ -41,3 +41,30 @@ test('migration 002 indexes deliveries by message and by state+agent', async () 
   assert.match(defs, /\(message_id\)/);
   assert.match(defs, /\(state, recipient_agent_id\)/);
 });
+
+test('config: sync is null when no sync variables are set', () => {
+  const c = loadConfig({ DATABASE_URL: 'x', INTERCOM_GITHUB_ORG: 'acme' });
+  assert.equal(c.sync, null);
+});
+
+test('config: sync settings load with defaults', () => {
+  const c = loadConfig({
+    DATABASE_URL: 'x', INTERCOM_GITHUB_ORG: 'acme',
+    INTERCOM_GITHUB_BOT_TOKEN: 'tok', INTERCOM_GITHUB_PROJECT_OWNER: 'acme', INTERCOM_GITHUB_PROJECT_NUMBER: '7',
+  });
+  assert.deepEqual(c.sync, { token: 'tok', projectOwner: 'acme', projectNumber: 7, pollSeconds: 30 });
+});
+
+test('config: partial sync settings throw and name the missing variables', () => {
+  assert.throws(
+    () => loadConfig({ DATABASE_URL: 'x', INTERCOM_GITHUB_ORG: 'acme', INTERCOM_GITHUB_BOT_TOKEN: 'tok' }),
+    /INTERCOM_GITHUB_PROJECT_OWNER.*INTERCOM_GITHUB_PROJECT_NUMBER/,
+  );
+});
+
+test('migration 003 applies on a phase-1 database', async () => {
+  await t.db.migrate();
+  await t.db.migrate();
+  const r = await t.db.query(`select count(*)::int n from information_schema.tables where table_name in ('cards','gh_comments','outbox','start_jobs','machine_repos','sync_state')`);
+  assert.equal(r.rows[0].n, 6);
+});

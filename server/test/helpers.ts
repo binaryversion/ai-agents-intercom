@@ -6,38 +6,262 @@ import { buildApp } from '../src/app.ts';
 
 export const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL ?? 'postgres://postgres:test@localhost:55432/postgres';
 
-const TABLES = ['deliveries', 'messages', 'tokens', 'agents', 'tasks', 'machines', 'persons'];
+const TABLES = ['start_jobs', 'outbox', 'gh_comments', 'cards', 'machine_repos', 'sync_state', 'deliveries', 'messages', 'tokens', 'agents', 'tasks', 'machines', 'persons'];
 
 export async function resetDb(db: Db): Promise<void> {
   await db.query(`TRUNCATE ${TABLES.join(', ')} RESTART IDENTITY CASCADE`);
   await db.query('ALTER SEQUENCE adhoc_seq RESTART WITH 1');
 }
 
-// Minimal fake of the GitHub REST endpoints the server uses.
+/*
+ * Fake of the GitHub endpoints the server uses.
+ *
+ * REST: /user, org membership (login verification) and the bot's issue endpoints
+ * (comments, labels, issue PATCH). Bot endpoints require `Authorization: Bearer <botToken>`.
+ *
+ * GraphQL (POST /graphql) is matched by operation name in the query text, not parsed.
+ * The responses mirror GitHub's real JSON so the real client works unchanged.
+ *
+ * ProjectItems  variables { login, number, cursor }
+ *   { data: { repositoryOwner: { projectV2: {
+ *       id: "PVT_...",
+ *       field: { id: "PVTSSF_...", name: "Status", options: [{ id, name }] },   // field(name: "Status")
+ *       items: {
+ *         pageInfo: { hasNextPage, endCursor },
+ *         nodes: [{
+ *           id: "PVTI_...", updatedAt,
+ *           fieldValues: { nodes: [{ __typename: "ProjectV2ItemFieldSingleSelectValue",
+ *                                    name: "Ready", field: { name: "Status" } }, ...Priority, Size] },
+ *           content: { __typename: "Issue", id: "I_...", number, title, body, state: "OPEN"|"CLOSED",
+ *                      updatedAt, url, repository: { nameWithOwner },
+ *                      assignees: { nodes: [{ login }] } }
+ *         }] } } } } }
+ *   Fields without a value are absent from fieldValues. Wrong login/number: repositoryOwner.projectV2 is null.
+ *
+ * SetStatus  variables { project, item, field, option }   (option is the option id)
+ *   { data: { updateProjectV2ItemFieldValue: { projectV2Item: { id } } } }
+ *
+ * Errors: failNext(pathPrefix, status, headers) answers the next matching request with that status and
+ * body { message }. Bad bot token: 401 { message: "Bad credentials" }.
+ */
+export const STATUS_OPTIONS = ['Backlog', 'Ready', 'In progress', 'In review', 'Done'];
+
+export type FakeIssue = {
+  repo: string; number: number; nodeId: string; itemId: string | null;
+  title: string; body: string; assignees: string[]; state: 'open' | 'closed';
+  status: string | null; priority: string | null; size: string | null;
+  updatedAt: string;
+  comments: { id: number; body: string; createdAt: string }[];
+  labels: string[];
+};
+
 export class FakeGithub {
   users = new Map<string, { login: string; member: boolean }>();
+  botToken = 'bot-token';
+  projectId = 'PVT_kwDOAbCdEf4AAWxy';
+  statusFieldId = 'PVTSSF_lADOAbCdEf4AAWxyzgAbCdE';
+  pageSize = 100;
+  calls: { method: string; path: string }[] = [];
+  issues: FakeIssue[] = [];
+  repoLabels = new Map<string, Set<string>>();
   server: http.Server;
   url = '';
+  private failures: { prefix: string; status: number; headers: Record<string, string> }[] = [];
+  private lastTime = 0;
+  private nextCommentId = 1_700_000_001;
+  private nextNode = 1;
 
   constructor() {
     this.server = http.createServer((req, res) => {
-      const token = (req.headers.authorization ?? '').replace(/^(Bearer|token) /i, '');
-      const u = this.users.get(token);
-      const json = (status: number, body?: unknown) => {
-        res.writeHead(status, { 'content-type': 'application/json' }).end(body === undefined ? undefined : JSON.stringify(body));
-      };
-      const path = new URL(req.url ?? '/', 'http://x').pathname;
-      if (path === '/user') return u ? json(200, { login: u.login }) : json(401, { message: 'Bad credentials' });
-      const m = path.match(/^\/user\/memberships\/orgs\/([^/]+)$/);
-      if (m) return u && u.member ? json(200, { state: 'active' }) : json(404, { message: 'Not Found' });
-      const m2 = path.match(/^\/orgs\/([^/]+)\/members\/([^/]+)$/);
-      if (m2) return u && u.login === m2[2] && u.member ? json(204) : json(404, { message: 'Not Found' });
-      json(404, { message: 'Not Found' });
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => this.handle(req, res, Buffer.concat(chunks).toString('utf8')));
     });
+  }
+
+  private now(): string {
+    this.lastTime = Math.max(Date.now(), this.lastTime + 1);
+    return new Date(this.lastTime).toISOString();
+  }
+
+  private handle(req: http.IncomingMessage, res: http.ServerResponse, raw: string): void {
+    const json = (status: number, body?: unknown, headers: Record<string, string> = {}) => {
+      res.writeHead(status, { 'content-type': 'application/json', ...headers }).end(body === undefined ? undefined : JSON.stringify(body));
+    };
+    const method = req.method ?? 'GET';
+    const path = new URL(req.url ?? '/', 'http://x').pathname;
+    this.calls.push({ method, path });
+    const fi = this.failures.findIndex((f) => path.startsWith(f.prefix));
+    if (fi >= 0) {
+      const [f] = this.failures.splice(fi, 1);
+      return json(f.status, { message: 'Injected failure' }, f.headers);
+    }
+    const token = (req.headers.authorization ?? '').replace(/^(Bearer|token) /i, '');
+    const u = this.users.get(token);
+    if (path === '/user') return u ? json(200, { login: u.login }) : json(401, { message: 'Bad credentials' });
+    const m = path.match(/^\/user\/memberships\/orgs\/([^/]+)$/);
+    if (m) return u && u.member ? json(200, { state: 'active' }) : json(404, { message: 'Not Found' });
+    const m2 = path.match(/^\/orgs\/([^/]+)\/members\/([^/]+)$/);
+    if (m2) return u && u.login === m2[2] && u.member ? json(204) : json(404, { message: 'Not Found' });
+
+    // bot endpoints
+    if (path === '/graphql' || path.startsWith('/repos/')) {
+      if (token !== this.botToken) return json(401, { message: 'Bad credentials' });
+      let body: any = {};
+      try { body = raw ? JSON.parse(raw) : {}; } catch { return json(400, { message: 'Problems parsing JSON' }); }
+      if (path === '/graphql') return this.graphql(method, body, json);
+      return this.rest(method, path, body, json);
+    }
+    json(404, { message: 'Not Found' });
+  }
+
+  private graphql(method: string, body: any, json: (s: number, b?: unknown) => void): void {
+    const q: string = body.query ?? '';
+    const v = body.variables ?? {};
+    if (method !== 'POST') return json(404, { message: 'Not Found' });
+    if (/\bProjectItems\b/.test(q)) {
+      if (v.login !== this.projectOwner || v.number !== this.projectNumber) return json(200, { data: { repositoryOwner: { projectV2: null } } });
+      const items = this.issues.filter((i) => i.itemId);
+      const start = v.cursor ? Number(Buffer.from(String(v.cursor), 'base64').toString('utf8')) : 0;
+      const page = items.slice(start, start + this.pageSize);
+      const end = start + page.length;
+      return json(200, { data: { repositoryOwner: { projectV2: {
+        id: this.projectId,
+        field: { id: this.statusFieldId, name: 'Status', options: STATUS_OPTIONS.map((name) => ({ id: this.optionId(name), name })) },
+        items: {
+          pageInfo: { hasNextPage: end < items.length, endCursor: Buffer.from(String(end)).toString('base64') },
+          nodes: page.map((i) => this.itemNode(i)),
+        },
+      } } } });
+    }
+    if (/\bSetStatus\b/.test(q)) {
+      const issue = this.issues.find((i) => i.itemId === v.item);
+      const option = STATUS_OPTIONS.find((n) => this.optionId(n) === v.option);
+      if (v.project !== this.projectId || v.field !== this.statusFieldId || !issue || !option) {
+        return json(200, { data: null, errors: [{ type: 'NOT_FOUND', message: 'Could not resolve project item, field or option' }] });
+      }
+      issue.status = option;
+      issue.updatedAt = this.now();
+      return json(200, { data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: issue.itemId } } } });
+    }
+    json(200, { data: null, errors: [{ message: 'Unknown operation in fake' }] });
+  }
+
+  projectOwner = 'acme';
+  projectNumber = 1;
+
+  private optionId(name: string): string {
+    return 'opt_' + name.toLowerCase().replace(/\W+/g, '_');
+  }
+
+  private itemNode(i: FakeIssue) {
+    const fv = (field: string, name: string | null) => name === null ? [] : [{ __typename: 'ProjectV2ItemFieldSingleSelectValue', name, field: { name: field } }];
+    return {
+      id: i.itemId,
+      updatedAt: i.updatedAt,
+      fieldValues: { nodes: [...fv('Status', i.status), ...fv('Priority', i.priority), ...fv('Size', i.size)] },
+      content: {
+        __typename: 'Issue', id: i.nodeId, number: i.number, title: i.title, body: i.body,
+        state: i.state === 'open' ? 'OPEN' : 'CLOSED', updatedAt: i.updatedAt,
+        url: `https://github.com/${i.repo}/issues/${i.number}`,
+        repository: { nameWithOwner: i.repo },
+        assignees: { nodes: i.assignees.map((login) => ({ login })) },
+      },
+    };
+  }
+
+  private rest(method: string, path: string, body: any, json: (s: number, b?: unknown) => void): void {
+    const notFound = () => json(404, { message: 'Not Found' });
+    let m = path.match(/^\/repos\/([^/]+\/[^/]+)\/labels$/);
+    if (m) {
+      const set = this.repoLabels.get(m[1]) ?? new Set<string>();
+      if (method === 'GET') return json(200, [...set].map((name) => ({ name })));
+      if (method === 'POST') {
+        if (set.has(body.name)) return json(422, { message: 'Validation Failed', errors: [{ code: 'already_exists' }] });
+        set.add(body.name);
+        this.repoLabels.set(m[1], set);
+        return json(201, { name: body.name, color: body.color });
+      }
+      return notFound();
+    }
+    m = path.match(/^\/repos\/([^/]+\/[^/]+)\/issues\/comments\/(\d+)$/);
+    if (m && method === 'PATCH') {
+      const c = this.issues.filter((i) => i.repo === m![1]).flatMap((i) => i.comments).find((x) => x.id === Number(m![2]));
+      if (!c) return notFound();
+      c.body = body.body;
+      return json(200, { id: c.id, body: c.body });
+    }
+    m = path.match(/^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)(\/comments|\/labels|\/labels\/([^/]+))?$/);
+    if (!m) return notFound();
+    const issue = this.issue(m[1], Number(m[2]));
+    if (!issue) return notFound();
+    const sub = m[3] === undefined ? '' : m[3].startsWith('/labels/') ? '/labels/:name' : m[3];
+    if (sub === '' && method === 'PATCH') {
+      this.setIssue(issue.repo, issue.number, { ...(body.body !== undefined ? { body: body.body } : {}), ...(body.title !== undefined ? { title: body.title } : {}) });
+      return json(200, { number: issue.number, body: issue.body });
+    }
+    if (sub === '/comments' && method === 'GET') return json(200, issue.comments.map((c) => ({ id: c.id, body: c.body, created_at: c.createdAt, user: { login: 'intercom-bot' } })));
+    if (sub === '/comments' && method === 'POST') {
+      const c = { id: this.nextCommentId++, body: String(body.body), createdAt: this.now() };
+      issue.comments.push(c);
+      return json(201, { id: c.id, body: c.body, created_at: c.createdAt });
+    }
+    if (sub === '/labels' && method === 'POST') {
+      for (const l of body.labels ?? []) if (!issue.labels.includes(l)) issue.labels.push(l);
+      return json(200, issue.labels.map((name) => ({ name })));
+    }
+    if (sub === '/labels/:name' && method === 'DELETE') {
+      const name = decodeURIComponent(m[4]);
+      if (!issue.labels.includes(name)) return json(404, { message: 'Label does not exist' });
+      issue.labels = issue.labels.filter((l) => l !== name);
+      return json(200, issue.labels.map((n) => ({ name: n })));
+    }
+    notFound();
   }
 
   addUser(token: string, login: string, opts: { member: boolean }): void {
     this.users.set(token, { login, member: opts.member });
+  }
+
+  addIssue(o: { repo: string; number: number; title: string; body: string; assignees: string[]; state?: 'open' | 'closed'; status?: string; priority?: string; size?: string }): FakeIssue {
+    const n = this.nextNode++;
+    const issue: FakeIssue = {
+      repo: o.repo, number: o.number, nodeId: `I_kwDOAbCdEf${String(n).padStart(6, '0')}`, itemId: `PVTI_lADOAbCdEf4AAWxyzgAb${String(n).padStart(4, '0')}`,
+      title: o.title, body: o.body, assignees: [...o.assignees], state: o.state ?? 'open',
+      status: o.status ?? null, priority: o.priority ?? null, size: o.size ?? null,
+      updatedAt: this.now(), comments: [], labels: [],
+    };
+    this.issues.push(issue);
+    return issue;
+  }
+
+  removeFromProject(repo: string, number: number): void {
+    const i = this.issue(repo, number);
+    if (i) i.itemId = null;
+  }
+
+  setIssue(repo: string, number: number, patch: Partial<Pick<FakeIssue, 'title' | 'body' | 'assignees' | 'state' | 'status' | 'priority' | 'size'>>): FakeIssue {
+    const i = this.issue(repo, number);
+    if (!i) throw new Error(`no issue ${repo}#${number}`);
+    Object.assign(i, patch);
+    i.updatedAt = this.now();
+    return i;
+  }
+
+  issue(repo: string, number: number): FakeIssue | undefined {
+    return this.issues.find((i) => i.repo === repo && i.number === number);
+  }
+
+  comments(repo: string, number: number): { id: number; body: string }[] {
+    return this.issue(repo, number)?.comments ?? [];
+  }
+
+  labels(repo: string, number: number): string[] {
+    return this.issue(repo, number)?.labels ?? [];
+  }
+
+  failNext(pathPrefix: string, status: number, headers: Record<string, string> = {}): void {
+    this.failures.push({ prefix: pathPrefix, status, headers });
   }
 
   async start(): Promise<void> {
