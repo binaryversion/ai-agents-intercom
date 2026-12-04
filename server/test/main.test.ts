@@ -16,7 +16,7 @@ function run(env: Record<string, string>) {
   const mk = (name: string) => () => { started.push(name); return { stop() { stopped.push(name); } }; };
   const app = { db: {} } as never;
   const bg = startBackground(app, loadConfig(env), {
-    fetch: (async () => new Response('{}')) as typeof fetch,
+    fetch: (async () => new Response('{}')) as typeof fetch, log() {},
     startSweep: mk('sweep') as never, startSync: mk('sync') as never, startOutbox: mk('outbox') as never,
   });
   return { started, stopped, bg };
@@ -50,6 +50,7 @@ test('main: App mode starts the sync loops with a client that can poll', async (
     const started: string[] = [];
     let polled: Promise<unknown> | null = null;
     const bg = startBackground({ db: {} } as never, config, {
+      log() {},
       startSweep: (() => { started.push('sweep'); return { stop() {} }; }) as never,
       startSync: ((_db: unknown, client: { projectItems(): Promise<unknown> }) => { started.push('sync'); polled = client.projectItems(); return { stop() {} }; }) as never,
       startOutbox: (() => { started.push('outbox'); return { stop() {} }; }) as never,
@@ -59,4 +60,34 @@ test('main: App mode starts the sync loops with a client that can poll', async (
     assert.equal(gh.mints, 1);
     bg.stop();
   } finally { await gh.close(); }
+});
+
+test('main: the GitHub check is logged once at start with its prefix', async () => {
+  const gh = new FakeGithub();
+  await gh.start();
+  try {
+    gh.statusOptions = null;
+    const config = loadConfig({ ...base, ...syncEnv, INTERCOM_GITHUB_BOT_TOKEN: gh.botToken, INTERCOM_GITHUB_API_URL: gh.url });
+    const logged: string[] = [];
+    const bg = startBackground({ db: {} } as never, config, {
+      log: (l) => logged.push(l),
+      startSweep: (() => ({ stop() {} })) as never, startSync: (() => ({ stop() {} })) as never, startOutbox: (() => ({ stop() {} })) as never,
+    });
+    for (let i = 0; i < 100 && !logged.some((l) => l.includes('Status field missing')); i++) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(logged.includes('github check: identity: bot intercom-bot'), logged.join('\n'));
+    assert.ok(logged.includes('github check: PROBLEM Status field missing'));
+    bg.stop();
+  } finally { await gh.close(); }
+});
+
+test('main: a check that throws is logged and does not crash', async () => {
+  const config = loadConfig({ ...base, ...syncEnv });
+  const logged: string[] = [];
+  const bg = startBackground({ db: {} } as never, config, {
+    fetch: (async () => { throw new Error('boom'); }) as typeof fetch, log: (l) => logged.push(l),
+    startSweep: (() => ({ stop() {} })) as never, startSync: (() => ({ stop() {} })) as never, startOutbox: (() => ({ stop() {} })) as never,
+  });
+  for (let i = 0; i < 100 && logged.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(logged.length > 0 && logged.every((l) => l.startsWith('github check: ')), logged.join('\n'));
+  bg.stop();
 });

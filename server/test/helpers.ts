@@ -83,6 +83,11 @@ export class FakeGithub {
   mints = 0;
   /** Answer every graphql/repos call with 401 (installation tokens still mint). */
   rejectApi = false;
+  /** Bot token identity for GET /user: login and the x-oauth-scopes header (null: header absent). */
+  botLogin = 'intercom-bot';
+  botScopes: string | null = 'repo, project';
+  /** Status options the project reports; null: the project has no Status field. */
+  statusOptions: string[] | null = [...STATUS_OPTIONS];
   private minted = new Map<string, number>();
   private gqlErrors: { errors: unknown[]; data: unknown }[] = [];
   private failures: { prefix: string; status: number; headers: Record<string, string>; message: string }[] = [];
@@ -119,6 +124,9 @@ export class FakeGithub {
     }
     const token = (req.headers.authorization ?? '').replace(/^(Bearer|token) /i, '');
     const u = this.users.get(token);
+    if (path === '/user' && !this.app && token === this.botToken && !u) {
+      return json(200, { login: this.botLogin }, this.botScopes === null ? {} : { 'x-oauth-scopes': this.botScopes });
+    }
     if (path === '/user') return u ? json(200, { login: u.login }) : json(401, { message: 'Bad credentials' });
     const m = path.match(/^\/user\/memberships\/orgs\/([^/]+)$/);
     if (m) return u && u.member ? json(200, { state: 'active' }) : json(404, { message: 'Not Found' });
@@ -207,7 +215,7 @@ export class FakeGithub {
       }]);
       return json(200, { ...(errors.length ? { errors } : {}), data: { repositoryOwner: { projectV2: {
         id: this.projectId,
-        field: { id: this.statusFieldId, name: 'Status', options: STATUS_OPTIONS.map((name) => ({ id: this.optionId(name), name })) },
+        field: this.statusOptions === null ? null : { id: this.statusFieldId, name: 'Status', options: this.statusOptions.map((name) => ({ id: this.optionId(name), name })) },
         items: {
           pageInfo: { hasNextPage: end < items.length, endCursor: Buffer.from(String(end)).toString('base64') },
           nodes: page.map((i) => 'kind' in i ? this.extraNode(i) : this.itemNode(i)),
