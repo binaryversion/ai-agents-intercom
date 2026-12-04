@@ -146,3 +146,13 @@ test("outbox: set_body stores GitHub's new updatedAt", async () => {
   const at = (await t.db.query('SELECT gh_updated_at FROM tasks WHERE id = $1', [ID(1)])).rows[0].gh_updated_at;
   assert.equal(new Date(at).toISOString(), issue.updatedAt);
 });
+
+test('outbox: enqueueStatus compares against the newest pending set_status, not only tasks.status', async () => {
+  const issue = await seed(); // Backlog
+  await tx((c) => enqueueStatus(c, ID(1), 'Ready'));
+  await tx((c) => enqueueStatus(c, ID(1), 'Backlog')); // must not be skipped
+  await tx((c) => enqueueStatus(c, ID(1), 'Backlog')); // duplicate of the newest pending: skipped
+  assert.equal((await rows()).length, 2);
+  while ((await outboxOnce(t.db, gh)) > 0);
+  assert.equal(issue.status, 'Backlog');
+});

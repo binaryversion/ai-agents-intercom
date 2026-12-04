@@ -13,9 +13,13 @@ async function enqueue(c: Queryable, task: string, op: string, args: object): Pr
   await c.query('INSERT INTO outbox(task, op, args) VALUES ($1, $2, $3::jsonb)', [task, op, JSON.stringify(args)]);
 }
 
-/** Skipped when GitHub already shows this Status (tasks.status is kept current by the poller and the worker). */
+/** Skipped when the Status GitHub will end up with already is this one: the newest pending set_status, else tasks.status. */
 export async function enqueueStatus(c: Queryable, task: string, status: string): Promise<void> {
-  const cur = (await c.query('SELECT status FROM tasks WHERE id = $1', [task])).rows[0]?.status ?? null;
+  const pending = (await c.query(
+    "SELECT args->>'status' AS status FROM outbox WHERE task = $1 AND op = 'set_status' AND state = 'pending' ORDER BY id DESC LIMIT 1",
+    [task],
+  )).rows[0];
+  const cur = pending ? pending.status : ((await c.query('SELECT status FROM tasks WHERE id = $1', [task])).rows[0]?.status ?? null);
   if (cur === status) return;
   await enqueue(c, task, 'set_status', { status });
 }
