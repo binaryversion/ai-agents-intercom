@@ -34,6 +34,9 @@ HC="$(command -v hc || true)"
   echo '#!/bin/sh'
   if [ -n "$HC" ]; then printf 'export INTERCOM_HC="%s"\n' "$HC"
   else echo "intercom install: hc not found on PATH; the waker will look for hc on its PATH at run time" >&2; fi
+  # the PATH of this shell: the waker starts card agents with it (hc run gives programs the Herdr app's poorer PATH)
+  case ":$PATH:" in *":$HOME/.local/bin:"*) AGENT_PATH="$PATH" ;; *) AGENT_PATH="$HOME/.local/bin:$PATH" ;; esac
+  printf 'export INTERCOM_AGENT_PATH=%s\n' "$(printf '%s' "$AGENT_PATH" | sed "s/'/'\\\\''/g; s/^/'/; s/\$/'/")"
   printf 'exec "%s" "$HOME/.local/share/intercom/intercom.mjs" "$@"\n' "$NODE"
 } > "$BIN"
 chmod +x "$BIN"

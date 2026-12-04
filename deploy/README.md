@@ -53,6 +53,7 @@ bash integrations/install.sh --server https://intercom.example.com --machine <na
 It installs `~/.local/bin/intercom` (a wrapper around `~/.local/share/intercom/intercom.mjs`), the Claude Code skill and
 hooks, the Codex `AGENTS.md` section and hooks (existing hooks are kept; a `.bak-intercom` copy is made), and the waker
 timer (systemd user timer or launchd), then runs `intercom setup`, `login` and `machine add` as needed. Safe to re-run.
+It records your shell's PATH for agents started from cards; re-run it after installing Claude Code or Codex elsewhere.
 
 On a remote machine reached through `hc` (the installer needs the `integrations/`, `cli/` and panel files, so ship them over stdin):
 

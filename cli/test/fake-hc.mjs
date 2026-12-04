@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Fake `hc` for tests. State lives in the JSON file named by FAKE_HC_STATE:
 // { terminals: [{ address, agent, status, labels, sendFails? }], sends: [{ terminal, text, if }] }
-// Supports: run --bg --json (records runs, adds a terminal; runFails), kill, rm, ls --json, get <t> --json, label <t> k=v..., send [--if idle] [--json] <t> <text>.
+// Supports: run --bg --json (records runs, adds a terminal; runFails; runFinishes {exit_code,text} makes it finished at once), read <t> --json, kill, rm, ls --json, get <t> --json, label <t> k=v..., send [--if idle] [--json] <t> <text>.
 // Statuses as real hc: idle, working, done (turn ended, waiting for input), blocked, error; plain send refuses blocked.
 import fs from 'node:fs';
 
@@ -44,7 +44,12 @@ if (cmd === 'ls') {
   if (!t) fail(1, 'not_found', `no terminal ${pos[0]}`);
   // like real hc: `get` gives the status as an object, `ls` as a string
   const status = t.status ? { app: t.agent, state: t.status } : null;
-  process.stdout.write(JSON.stringify({ address: t.address, state: 'live', status, labels: t.labels ?? {} }) + '\n');
+  const fin = t.finished ? { exit_code: t.finished.exit_code } : {};
+  process.stdout.write(JSON.stringify({ address: t.address, state: t.finished ? 'finished' : 'live', status, labels: t.labels ?? {}, ...fin }) + '\n');
+} else if (cmd === 'read') {
+  const t = find(pos[0]);
+  if (!t) fail(1, 'not_found', `no terminal ${pos[0]}`);
+  process.stdout.write(JSON.stringify({ complete: true, how: 'screen', text: t.finished?.text ?? '' }) + '\n');
 } else if (cmd === 'label') {
   const t = find(pos[0]);
   if (!t) fail(1, 'not_found', `no terminal ${pos[0]}`);
@@ -70,10 +75,11 @@ if (cmd === 'ls') {
   if (state.runFails) fail(1, 'failed', 'run failed');
   state.runs ??= [];
   state.runs.push({ cwd: opts.cwd ?? null, name: opts.name ?? null, cmd: runCmd });
+  const finished = state.runFinishes ?? undefined; // { exit_code, text }: the program ends at once
   const n = state.terminals.reduce((m, t) => Math.max(m, Number(t.address.slice(1)) || 0), 100) + 1;
   // like hc, report the program `env VAR=x prog` runs, not env
   const program = (runCmd[0] === 'env' ? runCmd.find((w, i) => i > 0 && !w.includes('=')) : runCmd[0])?.split('/').pop();
-  state.terminals.push({ address: `t${n}`, agent: program === 'claude' ? 'claude-code' : program, status: 'idle', labels: {} });
+  state.terminals.push({ address: `t${n}`, agent: program === 'claude' ? 'claude-code' : program, status: 'idle', labels: {}, ...(finished ? { finished } : {}) });
   save(state);
   process.stdout.write(JSON.stringify({ address: `t${n}` }) + '\n');
 } else if (cmd === 'kill' || cmd === 'rm') {
