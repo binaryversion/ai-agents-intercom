@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { loadConfig, type Config } from '../src/config.ts';
@@ -337,4 +338,17 @@ export async function startTestApp(overrides: Partial<Config> = {}) {
       await github.close();
     },
   };
+}
+
+let cachedKeyPair: { privateKeyPem: string; publicKeyPem: string } | null = null;
+/** RSA key pair for GitHub App tests, generated once per process. */
+export function testKeyPair(): { privateKeyPem: string; publicKeyPem: string } {
+  if (!cachedKeyPair) {
+    const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    cachedKeyPair = {
+      privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+      publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+    };
+  }
+  return cachedKeyPair;
 }

@@ -82,6 +82,8 @@ export function createGithub(config: Config, fetchFn: typeof fetch, opts: { time
   const timeoutMs = opts.timeoutMs ?? 30_000;
   const sync = config.sync;
   if (!sync) throw new Error('createGithub requires GitHub sync to be configured');
+  if (sync.auth.kind !== 'token') throw new Error('GitHub App mode is not wired yet');
+  const botToken = sync.auth.token;
   const base = config.githubApiUrl;
   let statusCache: { projectId: string; fieldId: string; options: Record<string, string> } | null = null;
 
@@ -91,7 +93,7 @@ export function createGithub(config: Config, fetchFn: typeof fetch, opts: { time
       res = await fetchFn(url, {
         method,
         headers: {
-          authorization: `Bearer ${sync!.token}`,
+          authorization: `Bearer ${botToken}`,
           accept: 'application/vnd.github+json',
           'user-agent': 'intercom-server',
           'x-github-api-version': '2022-11-28',

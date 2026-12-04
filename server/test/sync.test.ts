@@ -13,7 +13,7 @@ const ID = (n: number) => `${REPO}#${n}`;
 
 before(async () => {
   t = await startTestApp();
-  t.config.sync = { token: t.github.botToken, projectOwner: 'acme', projectNumber: 1, pollSeconds: 30 };
+  t.config.sync = { auth: { kind: 'token', token: t.github.botToken }, projectOwner: 'acme', projectNumber: 1, pollSeconds: 30 };
   gh = createGithub(t.config, fetch);
 });
 after(async () => { await t.close(); });
