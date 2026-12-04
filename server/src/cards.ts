@@ -4,7 +4,7 @@ import type { Config } from './config.ts';
 import { HttpError, type Auth } from './http.ts';
 import { displayTask, type Queryable } from './tasks.ts';
 import { statusForCard, type Column } from './mapping.ts';
-import { enqueueStatus, enqueueLabel, enqueueBody, setComment } from './outbox.ts';
+import { enqueueStatus, enqueueLabel, enqueueBody, setComment, appendComment } from './outbox.ts';
 
 export const ONLINE_MINUTES = 3;
 export const JOB_TIMEOUT_MINUTES = 10;
@@ -246,4 +246,92 @@ export async function ackJob(db: Db, machineId: string, jobId: string, result: {
       await failJob(c, job, error);
     }
   });
+}
+
+// ---- hooks: called inside the message and agent transactions; no-ops for tasks without a card ----
+
+const STOPPED = 'agent stopped before done';
+
+/** Locks the task's card row; null when there is none or it is archived (hooks leave archived cards alone). */
+async function lockForHook(c: Queryable, task: string | null): Promise<any | null> {
+  if (!task) return null;
+  const card = (await c.query('SELECT task, col, done_target, warning FROM cards WHERE task = $1 FOR UPDATE', [task])).rows[0];
+  return card && card.col !== 'archived' ? card : null;
+}
+
+export type HookMsg = {
+  id: string; kind: string; subkind: string | null; task: string | null; senderLabel: string; body: string;
+  replyTo: string | null; closedQuestionId: string | null; fromAgent: boolean;
+};
+
+export async function onMessage(c: Queryable, msg: HookMsg): Promise<void> {
+  const card = await lockForHook(c, msg.task);
+  if (!card) return;
+  const task = card.task as string;
+  if (msg.kind === 'reply') {
+    if (!msg.closedQuestionId) return;
+    const has = await c.query('SELECT 1 FROM gh_comments WHERE key = $1', [`q:${msg.closedQuestionId}`]);
+    if (!has.rowCount) return;
+    await appendComment(c, task, `q:${msg.closedQuestionId}`, `\n\n**${msg.senderLabel} answered:**\n\n${msg.body}`);
+    if (card.col !== 'needs_you') return;
+    const open = await c.query(
+      `SELECT 1 FROM messages WHERE task = $1 AND kind IN ('question','request') AND sender_agent_id IS NOT NULL AND closed_at IS NULL LIMIT 1`,
+      [task],
+    );
+    if (open.rowCount) return;
+    await setColumn(c, task, 'running', card.done_target);
+    await enqueueLabel(c, task, LABEL, false);
+    return;
+  }
+  if (!msg.fromAgent) return;
+  if (msg.kind === 'question' || msg.kind === 'request') {
+    if (card.col !== 'needs_you') {
+      await setColumn(c, task, 'needs_you', card.done_target);
+      await enqueueLabel(c, task, LABEL, true);
+    }
+    await setComment(c, task, `q:${msg.id}`, `**${msg.senderLabel}** asks:\n\n${msg.body}`);
+  } else if (msg.kind === 'status' && msg.subkind === null) {
+    await setComment(c, task, `where:${task}`, `**${msg.senderLabel}**\nWhere we are:\n\n${msg.body}`);
+  } else if (msg.kind === 'status' && msg.subkind === 'done') {
+    await setColumn(c, task, 'done', card.done_target);
+    if (card.col === 'needs_you') await enqueueLabel(c, task, LABEL, false);
+    await setComment(c, task, `done:${msg.id}`, `**${msg.senderLabel}** finished:\n\n${msg.body}`);
+  }
+}
+
+export async function onAgentRegistered(c: Queryable, agentId: string, task: string): Promise<void> {
+  const card = await lockForHook(c, task);
+  if (!card) return;
+  const a = (await c.query('SELECT machine_id, terminal FROM agents WHERE id = $1', [agentId])).rows[0];
+  if (!a) return;
+  await c.query(
+    'UPDATE cards SET agent_id = $2, machine_id = $3, terminal = $4, updated_at = now() WHERE task = $1',
+    [task, agentId, a.machine_id, a.terminal],
+  );
+  if (card.col === 'todo' || card.col === 'ready' || card.col === 'done') {
+    await setColumn(c, task, 'running', card.done_target);
+  } else if (card.col === 'needs_you' && card.warning === STOPPED) {
+    // a replacement agent registered (e.g. terminal reuse marked the old one gone first)
+    await c.query('UPDATE cards SET warning = NULL WHERE task = $1', [task]);
+    await setColumn(c, task, 'running', card.done_target);
+    await enqueueLabel(c, task, LABEL, false);
+  }
+}
+
+export async function onAgentsGone(c: Queryable, agentIds: string[]): Promise<void> {
+  if (agentIds.length === 0) return;
+  const tasks = (await c.query(
+    "SELECT task FROM cards WHERE agent_id = ANY($1::uuid[]) AND col = 'running' ORDER BY task",
+    [agentIds],
+  )).rows;
+  for (const { task } of tasks) {
+    const card = (await c.query(
+      "SELECT done_target FROM cards WHERE task = $1 AND col = 'running' AND agent_id = ANY($2::uuid[]) FOR UPDATE",
+      [task, agentIds],
+    )).rows[0];
+    if (!card) continue;
+    await c.query('UPDATE cards SET warning = $2 WHERE task = $1', [task, STOPPED]);
+    await setColumn(c, task, 'needs_you', card.done_target);
+    await enqueueLabel(c, task, LABEL, true);
+  }
 }

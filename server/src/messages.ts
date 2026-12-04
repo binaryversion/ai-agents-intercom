@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Db } from './db.ts';
 import { HttpError, type Auth } from './http.ts';
 import { displayTask, ensureTask, normalizeTask, type Queryable } from './tasks.ts';
+import { onMessage } from './cards.ts';
 import { watchers } from './agents.ts';
 
 export type Msg = {
@@ -111,7 +112,10 @@ export async function sendMessage(
     // sender context
     let agent: any = null;
     if (auth.kind === 'agent') {
-      const r = await c.query('SELECT id, owner, task FROM agents WHERE id = $1', [auth.agentId]);
+      const r = await c.query(
+        'SELECT a.id, a.owner, a.task, a.harness, mc.name AS machine FROM agents a LEFT JOIN machines mc ON mc.id = a.machine_id WHERE a.id = $1',
+        [auth.agentId],
+      );
       if (r.rowCount === 0) throw new HttpError(403, 'forbidden', 'unknown agent');
       agent = r.rows[0];
     }
@@ -223,9 +227,15 @@ export async function sendMessage(
       created.push({ login: d.login ?? null, agentId: d.agentId ?? null, deliveryId });
     }
 
+    let closedQuestionId: string | null = null;
     if (orig && (orig.kind === 'question' || orig.kind === 'request') && kind === 'reply') {
-      await c.query('UPDATE messages SET closed_at = now(), closed_by = $2 WHERE id = $1 AND closed_at IS NULL', [orig.id, auth.login]);
+      const closed = await c.query('UPDATE messages SET closed_at = now(), closed_by = $2 WHERE id = $1 AND closed_at IS NULL', [orig.id, auth.login]);
+      if (closed.rowCount) closedQuestionId = orig.id;
     }
+    await onMessage(c, {
+      id, kind, subkind, task, body, replyTo, closedQuestionId, fromAgent: !!agent,
+      senderLabel: agent ? `${agent.owner}'s agent (${agent.harness}, ${agent.machine})` : `${auth.login} (via intercom)`,
+    });
     return { id, created: true, deliveries: created };
   });
 

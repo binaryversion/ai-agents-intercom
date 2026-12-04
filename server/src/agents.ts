@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Db } from './db.ts';
 import { HttpError, type Auth } from './http.ts';
 import { issueToken } from './auth.ts';
+import { onAgentRegistered, onAgentsGone } from './cards.ts';
 import { ensureTask, type Queryable } from './tasks.ts';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -65,6 +66,7 @@ export async function markGone(c: Queryable, agentIds: string[]): Promise<void> 
   if (agentIds.length === 0) return;
   await c.query("UPDATE agents SET state = 'gone' WHERE id = ANY($1::uuid[])", [agentIds]);
   await unbindGoneDeliveries(c, agentIds);
+  await onAgentsGone(c, agentIds);
 }
 
 export async function registerAgent(
@@ -99,12 +101,20 @@ export async function registerAgent(
       );
     }
     await bindUnbound(c, input.task);
+    await onAgentRegistered(c, id, input.task);
   });
   const token = await issueToken(db, 'agent', { login: auth.login, agentId: id, ttlHours: 24 });
   return { id, token, task: input.task };
 }
 
 export async function watchers(c: Queryable, task: string): Promise<string[]> {
-  const r = await c.query('SELECT DISTINCT owner FROM agents WHERE task = $1', [task]);
-  return r.rows.map((x) => x.owner);
+  // agent owners plus the GitHub assignees (as their stored person login)
+  const r = await c.query(
+    `SELECT owner AS login FROM agents WHERE task = $1
+     UNION
+     SELECT p.login FROM persons p JOIN tasks t ON t.id = $1
+     WHERE lower(p.login) IN (SELECT lower(x) FROM unnest(t.assignees) x)`,
+    [task],
+  );
+  return r.rows.map((x) => x.login);
 }

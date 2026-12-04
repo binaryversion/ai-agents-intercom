@@ -1,0 +1,161 @@
+import { test, before, after, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { startTestApp, resetDb } from './helpers.ts';
+import { createGithub } from '../src/github.ts';
+import { syncOnce } from '../src/sync.ts';
+
+let t: Awaited<ReturnType<typeof startTestApp>>;
+let gh: ReturnType<typeof createGithub>;
+let ana: string, bob: string, machineId: string, machineTok: string;
+const REPO = 'acme/app';
+const ID = (n: number) => `${REPO}#${n}`;
+
+const api = (path: string, init: RequestInit = {}, token?: string) =>
+  fetch(`${t.url}/api/v1${path}`, {
+    ...init,
+    headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+  });
+const post = (path: string, body: unknown, token?: string) => api(path, { method: 'POST', body: JSON.stringify(body) }, token);
+const login = async (u: string) => {
+  t.github.addUser(`gh-${u}`, u, { member: true });
+  return ((await (await post('/login', { githubToken: `gh-${u}` })).json()) as any).token as string;
+};
+const rows = async (sql: string, p: unknown[] = []) => (await t.db.query(sql, p)).rows;
+let cid = 0;
+const send = async (tok: string, body: any) => (await (await post('/messages', { clientId: `c${++cid}`, ...body }, tok)).json()) as any;
+const regAgent = async (tok: string, task: string, terminal = 't1') =>
+  ((await (await post('/agents', { task, machineId, terminal, harness: 'claude-code' }, tok)).json()) as any);
+
+before(async () => {
+  t = await startTestApp();
+  t.config.sync = { token: t.github.botToken, projectOwner: 'acme', projectNumber: 1, pollSeconds: 30 };
+  gh = createGithub(t.config, fetch);
+});
+after(async () => { await t.close(); });
+beforeEach(async () => {
+  await resetDb(t.db);
+  t.github.issues = []; t.github.calls = []; t.github.repoLabels.clear();
+  ana = await login('ana'); bob = await login('bob');
+  const m = (await (await post('/machines', { name: 'laptop-2' }, ana)).json()) as any;
+  machineId = m.id; machineTok = m.token;
+});
+
+async function seed(n = 1, status = 'Ready', assignees = ['ana']) {
+  t.github.addIssue({ repo: REPO, number: n, title: `T${n}`, body: 'b', assignees, status });
+  await syncOnce(t.db, gh, t.config);
+  await t.db.query('DELETE FROM outbox');
+}
+const card = async (n = 1) => (await rows('SELECT * FROM cards WHERE task = $1', [ID(n)]))[0];
+const outbox = async (n = 1) => rows('SELECT op, args FROM outbox WHERE task = $1 ORDER BY id', [ID(n)]);
+const comment = async (key: string) => (await rows('SELECT body FROM gh_comments WHERE key = $1', [key]))[0]?.body;
+const setCol = (col: string, n = 1) => t.db.query('UPDATE cards SET col = $2 WHERE task = $1', [ID(n), col]);
+
+test('agent question on a card task: needs_you, label, question comment', async () => {
+  await seed();
+  const ag = await regAgent(ana, ID(1));
+  assert.equal((await card()).col, 'running');
+  await t.db.query('DELETE FROM outbox');
+  const q = await send(ag.token, { kind: 'question', body: 'which db?' });
+  assert.equal((await card()).col, 'needs_you');
+  assert.deepEqual((await outbox()).map((o) => o.op), ['set_status', 'add_label', 'comment_upsert']);
+  assert.equal(await comment(`q:${q.id}`), "**ana's agent (claude-code, laptop-2)** asks:\n\nwhich db?");
+});
+
+test('reply closing the question appends the answer and returns the card to running', async () => {
+  await seed();
+  const ag = await regAgent(ana, ID(1));
+  const q = await send(ag.token, { kind: 'question', body: 'which db?' });
+  await t.db.query('DELETE FROM outbox');
+  await send(ana, { kind: 'reply', replyTo: q.id, body: 'postgres' });
+  assert.equal((await card()).col, 'running');
+  assert.equal(await comment(`q:${q.id}`), "**ana's agent (claude-code, laptop-2)** asks:\n\nwhich db?\n\n**ana (via intercom) answered:**\n\npostgres");
+  const ops = (await outbox()).map((o) => o.op);
+  assert.ok(ops.includes('remove_label') && ops.includes('comment_upsert'));
+});
+
+test('two open questions: card stays needs_you until both are answered', async () => {
+  await seed();
+  const ag = await regAgent(ana, ID(1));
+  const q1 = await send(ag.token, { kind: 'question', body: 'one?' });
+  const q2 = await send(ag.token, { kind: 'request', subkind: 'review', body: 'two?' });
+  await send(ana, { kind: 'reply', replyTo: q1.id, body: 'a' });
+  assert.equal((await card()).col, 'needs_you');
+  await send(ana, { kind: 'reply', replyTo: q2.id, body: 'b' });
+  assert.equal((await card()).col, 'running');
+});
+
+test('status lines edit one where-we-are comment', async () => {
+  await seed();
+  const ag = await regAgent(ana, ID(1));
+  await send(ag.token, { kind: 'status', body: 'first' });
+  await send(ag.token, { kind: 'status', body: 'second' });
+  assert.equal(await comment(`where:${ID(1)}`), "**ana's agent (claude-code, laptop-2)**\nWhere we are:\n\nsecond");
+  assert.equal((await rows('SELECT 1 FROM gh_comments WHERE key LIKE $1', ['where:%'])).length, 1);
+  assert.equal((await card()).col, 'running');
+});
+
+test('done moves to done with In review for pr-ready and Done for local', async () => {
+  await seed(1); await seed(2);
+  await t.db.query("UPDATE cards SET done_target = 'local' WHERE task = $1", [ID(2)]);
+  const a1 = await regAgent(ana, ID(1), 't1');
+  const a2 = await regAgent(ana, ID(2), 't2');
+  await t.db.query('DELETE FROM outbox');
+  const d1 = await send(a1.token, { kind: 'status', subkind: 'done', body: 'shipped' });
+  await send(a2.token, { kind: 'status', subkind: 'done', body: 'shipped' });
+  assert.equal((await card(1)).col, 'done');
+  assert.equal((await card(2)).col, 'done');
+  assert.deepEqual((await outbox(1)).find((o) => o.op === 'set_status')?.args, { status: 'In review' });
+  assert.deepEqual((await outbox(2)).find((o) => o.op === 'set_status')?.args, { status: 'Done' });
+  assert.equal(await comment(`done:${d1.id}`), "**ana's agent (claude-code, laptop-2)** finished:\n\nshipped");
+});
+
+test('agent gone while running moves the card to needs_you with a warning', async () => {
+  await seed();
+  const ag = await regAgent(ana, ID(1));
+  await t.db.query('DELETE FROM outbox');
+  assert.equal((await api(`/agents/${ag.id}`, { method: 'DELETE' }, ag.token)).status, 204);
+  const c = await card();
+  assert.equal(c.col, 'needs_you');
+  assert.equal(c.warning, 'agent stopped before done');
+  assert.deepEqual((await outbox()).map((o) => o.op), ['set_status', 'add_label']);
+});
+
+test('registering on a card task links the agent and moves ready to running', async () => {
+  await seed();
+  const ag = await regAgent(ana, ID(1), 't9');
+  const c = await card();
+  assert.equal(c.col, 'running');
+  assert.equal(c.agent_id, ag.id);
+  assert.equal(c.machine_id, machineId);
+  assert.equal(c.terminal, 't9');
+  assert.deepEqual((await outbox()).map((o) => o.args.status), ['In progress']);
+});
+
+test('messages on tasks without a card change nothing in cards or outbox', async () => {
+  const ag = await regAgent(ana, '#77');
+  const q = await send(ag.token, { kind: 'question', body: 'hi?' });
+  await send(ag.token, { kind: 'status', body: 'x' });
+  await send(ana, { kind: 'reply', replyTo: q.id, body: 'y' });
+  assert.equal((await rows('SELECT 1 FROM cards')).length, 0);
+  assert.equal((await rows('SELECT 1 FROM outbox')).length, 0);
+  assert.equal((await rows('SELECT 1 FROM gh_comments')).length, 0);
+});
+
+test('archived cards are left alone', async () => {
+  await seed();
+  const ag = await regAgent(ana, ID(1));
+  await setCol('archived');
+  await t.db.query('DELETE FROM outbox');
+  await send(ag.token, { kind: 'question', body: 'q?' });
+  assert.equal((await card()).col, 'archived');
+  assert.equal((await rows('SELECT 1 FROM outbox')).length, 0);
+  assert.equal((await rows('SELECT 1 FROM gh_comments')).length, 0);
+});
+
+test('assignee is a watcher and receives agent traffic on the task', async () => {
+  await seed(1, 'Ready', ['bob']);
+  const ag = await regAgent(ana, ID(1));
+  const m = await send(ag.token, { to: `task:${ID(1)}`, kind: 'status', body: 'hello' });
+  const d = await rows('SELECT recipient_login FROM deliveries WHERE message_id = $1 AND recipient_login IS NOT NULL', [m.id]);
+  assert.deepEqual(d.map((x) => x.recipient_login).sort(), ['ana', 'bob']); // owner and assignee
+});
