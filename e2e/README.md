@@ -30,6 +30,23 @@ The flow:
    `inbox --json` (the panel's "For you" list reads the same inbox).
 6. The agent runs `done`. The message is in `recent` for both ana and bob.
 
+## GitHub Project flow
+
+`fake-github.mjs` also serves the project (GraphQL `ProjectItems`/`SetStatus`, REST comments, labels, issues, same
+shapes as the server tests' `FakeGithub`) for bot token `bot-token`, project `acme/1`; `compose.e2e.yml` turns sync
+on with a 2 s poll. Control routes: `POST /_test/issues`, `GET /_test/issues/:owner/:repo/:number` (run.sh reaches
+them with `compose exec`). The waker's agent command is `INTERCOM_HARNESS_CMD_CLAUDE_CODE=node e2e/fake-agent.mjs`,
+so no real Claude starts. Steps, on machine-a with a local git repo registered as `acme/widgets`:
+
+7. Issue #7 assigned to ana appears on her board as `todo` (not on bob's).
+8. `approve '#7' --target local` and `start --machine machine-a` (short form, the stack sets `INTERCOM_DEFAULT_REPO`), then `wake`: a second hc terminal runs in the
+   `issue-7` worktree, labelled with the agent id; GitHub Status is `In progress` with a start comment.
+9. The agent asks: GitHub has the `needs-you` label and the question comment.
+10. ana replies: the comment holds the answer, the label is gone, the card is `running`.
+11. The agent runs `done`: card `done`, Status `Done`, done comment; exactly 3 comments on #7.
+
+The script kills and removes that second terminal too (found from the board), and no other.
+
 ## Prerequisites
 
 - Docker with the compose plugin; ports 80 and 443 free on this computer.

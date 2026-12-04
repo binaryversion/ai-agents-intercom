@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import net from 'node:net';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 export { startTestApp, resetDb } from '../../server/test/helpers.ts';
 
@@ -110,4 +110,14 @@ export async function closedPort() {
   const { port } = s.address();
   await new Promise((r) => s.close(r));
   return port;
+}
+
+/** Temp git repo with one commit; returns its path (inside `dir`). */
+export function makeRepo(dir, name = 'app') {
+  const repo = path.join(dir, name);
+  fs.mkdirSync(repo, { recursive: true });
+  const git = (...a) => execFileSync('git', ['-C', repo, ...a], { stdio: 'pipe' });
+  git('init', '-q', '-b', 'main');
+  git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'init');
+  return repo;
 }

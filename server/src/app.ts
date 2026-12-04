@@ -6,6 +6,7 @@ import { createAdhoc, normalizeTask, displayTask } from './tasks.ts';
 import { registerAgent, markGone } from './agents.ts';
 import { sendMessage, getMessage, listMessages } from './messages.ts';
 import { inbox, machineAgents, machineReport, claim, ack, release, markRead } from './deliveries.ts';
+import { board, approveCard, startCard, archiveCard, saveBody, machineJobs, ackJob } from './cards.ts';
 import { overview } from './overview.ts';
 import { attachWs } from './ws.ts';
 import { githubLogin, headerAuthenticator, issueToken, registerMachine } from './auth.ts';
@@ -139,6 +140,54 @@ export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
     const a = requireAuth(req, 'person');
     return { status: 200, body: await overview(db, a, config) };
   }, ['person']);
+
+  const syncOn = () => {
+    if (!config.sync) throw new HttpError(409, 'sync_off', 'GitHub sync is not configured on this server');
+  };
+  const cardTask = (req: { params: Record<string, string> }) => normalizeTask(req.params.task, config.defaultRepo);
+
+  router.route('GET', '/api/v1/board', async (req) => {
+    const a = requireAuth(req, 'person');
+    syncOn();
+    return { status: 200, body: await board(db, a.login, config) };
+  }, ['person']);
+
+  router.route('POST', '/api/v1/cards/:task/approve', async (req) => {
+    const a = requireAuth(req, 'person');
+    syncOn();
+    return { status: 200, body: await approveCard(db, a, cardTask(req), req.body ?? {}, config.defaultRepo) };
+  }, ['person']);
+
+  router.route('POST', '/api/v1/cards/:task/start', async (req) => {
+    const a = requireAuth(req, 'person');
+    syncOn();
+    return { status: 200, body: await startCard(db, a, cardTask(req), req.body?.machineId, config.defaultRepo) };
+  }, ['person']);
+
+  router.route('POST', '/api/v1/cards/:task/archive', async (req) => {
+    const a = requireAuth(req, 'person');
+    syncOn();
+    return { status: 200, body: await archiveCard(db, a, cardTask(req), config.defaultRepo) };
+  }, ['person']);
+
+  router.route('PATCH', '/api/v1/cards/:task/body', async (req) => {
+    const a = requireAuth(req, 'person');
+    syncOn();
+    return { status: 200, body: await saveBody(db, a, cardTask(req), req.body?.body, req.body?.baseUpdatedAt, config.defaultRepo) };
+  }, ['person']);
+
+  router.route('GET', '/api/v1/machines/:id/jobs', async (req) => {
+    const id = ownMachine(req);
+    syncOn();
+    return { status: 200, body: { jobs: await machineJobs(db, id) } };
+  }, ['machine']);
+
+  router.route('POST', '/api/v1/jobs/:id/ack', async (req) => {
+    const a = machineOnly(req);
+    syncOn();
+    await ackJob(db, a.machineId!, req.params.id, req.body ?? {});
+    return { status: 204 };
+  }, ['machine']);
 
   return {
     server,

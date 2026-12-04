@@ -61,11 +61,38 @@ tar c integrations cli/intercom.mjs mod/intercom/mod.json mod/intercom/main.js m
   'd=$(mktemp -d) && tar x -C "$d" && bash "$d/integrations/install.sh" --server https://intercom.example.com --machine <name>'
 ```
 
+Then tell the machine where each repo lives, so a card can be started there:
+`intercom repo add owner/repo ~/code/repo` (`intercom repo ls` shows the map, `intercom repo rm owner/repo` removes
+an entry). The map is reported to the server with the waker's next report.
+
 `login` there needs a GitHub token (`gh auth login` on that machine, or run `intercom login --token <t>` afterwards). Raise
 `--timeout` if the first run is slow. Put `~/.local/bin` on PATH; hooks and the timer use the full path anyway.
 
 The installer pins the absolute paths of `node` and `hc` into the wrapper (`INTERCOM_HC`), because the systemd user
 manager's PATH has no `~/.local/bin`. If `hc` moves, re-run the installer.
+
+## GitHub Project sync
+
+Optional. With it, issues in a GitHub Project become cards on their assignee's board (`intercom board`), and a
+card's progress flows back as Status, a `needs-you` label and milestone comments.
+
+1. Create a GitHub user for the bot (a normal account, not your own).
+2. Invite it as a collaborator with write access to every repo whose issues are in the project, and to the project
+   itself (admin or write). Accept the invitations as the bot.
+3. As the bot, create a **classic** personal access token with scopes `repo`, `project` and `read:org`. A project
+   owned by a personal account cannot be edited with fine-grained tokens or GitHub Apps.
+4. Set in `deploy/.env` (sync stays off unless the first three are all set):
+   ```
+   INTERCOM_GITHUB_BOT_TOKEN=<classic token>
+   INTERCOM_GITHUB_PROJECT_OWNER=<user or org that owns the project>
+   INTERCOM_GITHUB_PROJECT_NUMBER=<number in the project URL>
+   INTERCOM_SYNC_POLL_SECONDS=30
+   ```
+   People of a personal-account project log in through `INTERCOM_ALLOWED_USERS` (no org needed).
+5. `docker compose up -d`, then check `docker compose logs app`: each poll logs `sync: N items`. Errors show as
+   `github sync failed ...` or `outbox failed ...`.
+
+The project needs a single-select field `Status` with the options Backlog, Ready, In progress, In review, Done.
 
 ## Tokens
 

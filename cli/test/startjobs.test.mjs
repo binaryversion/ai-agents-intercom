@@ -1,0 +1,152 @@
+import { test, before, after, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { startTestApp, resetDb, tempHome, run, fakeHc, makeRepo, startFaultProxy } from './helpers.mjs';
+import { createGithub } from '../../server/src/github.ts';
+import { syncOnce } from '../../server/src/sync.ts';
+
+let app, gh, h, hc, repo, agentFileOf;
+const REPO = 'acme/api';
+const TASK = `${REPO}#142`;
+before(async () => {
+  app = await startTestApp({ defaultRepo: REPO });
+  app.config.sync = { token: app.github.botToken, projectOwner: 'acme', projectNumber: 1, pollSeconds: 30 };
+  gh = createGithub(app.config, fetch);
+  app.github.addUser('gh-ana', 'ana', { member: true });
+});
+after(() => app.close());
+beforeEach(async () => {
+  await resetDb(app.db);
+  app.github.issues = []; app.github.calls = []; app.github.repoLabels.clear();
+  h = tempHome();
+  hc = fakeHc(h.dir, []);
+  repo = makeRepo(h.dir);
+  for (const a of [['setup', app.url], ['login', '--token', 'gh-ana'], ['machine', 'add', 'laptop-2'], ['repo', 'add', REPO, repo]]) {
+    assert.equal((await cli(a)).code, 0);
+  }
+  assert.equal((await cli(['wake'])).code, 0);
+  app.github.addIssue({ repo: REPO, number: 142, title: 'Add the thing', body: 'Make it so.', assignees: ['ana'], status: 'Backlog' });
+  await syncOnce(app.db, gh, app.config);
+});
+afterEach(() => h.cleanup());
+const cli = (args, env = {}) => run(args, { home: h.dir, env: { HC_TERMINAL_ID: null, INTERCOM_HARNESS_CMD_CLAUDE_CODE: 'claude --stand-in', ...hc?.env, ...env } });
+const startCard = async () => {
+  assert.equal((await cli(['approve', '#142'])).code, 0);
+  const s = await cli(['start', '#142', '--machine', 'laptop-2']);
+  assert.equal(s.code, 0, s.stderr);
+};
+const wt = () => path.join(h.dir, 'app-worktrees', 'issue-142');
+const job = async () => (await app.db.query('SELECT state, terminal, error FROM start_jobs')).rows[0];
+const card = async () => (await app.db.query('SELECT col, terminal, agent_id, warning FROM cards WHERE task = $1', [TASK])).rows[0];
+
+test('start job creates the worktree, runs the harness in it, registers and labels', async () => {
+  await startCard();
+  const w = await cli(['wake']);
+  assert.equal(w.code, 0, w.stderr);
+  assert.equal(hc.state().runs.length, 1);
+  const r = hc.state().runs[0];
+  assert.equal(r.cwd, wt());
+  assert.equal(r.name, 'issue-142');
+  assert.match(r.name, /^[a-z0-9_-]{1,32}$/);
+  // the hooks (SessionStart after /clear) re-register from INTERCOM_TASK as INTERCOM_USER
+  assert.deepEqual(r.cmd.slice(0, 5), ['env', `INTERCOM_TASK=${TASK}`, 'INTERCOM_USER=ana', 'claude', '--stand-in']);
+  assert.equal(r.cmd.length, 6);
+  assert.equal(hc.terminal((await card()).terminal).agent, 'claude-code');
+  assert.equal(r.cmd[5], `Work on GitHub issue ${TASK}: Add the thing.\n\nMake it so.\n\nDone target: pr-ready. You are registered with intercom on ${TASK}; use intercom status for progress, intercom ask when you need a person, intercom done when the target is reached.`);
+  assert.equal(execFileSync('git', ['-C', wt(), 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).trim(), 'issue-142');
+  const c = await card();
+  assert.equal(c.col, 'running');
+  assert.match(c.terminal, /^t\d+$/);
+  const reg = JSON.parse(fs.readFileSync(path.join(h.dir, 'agents', `${c.terminal}.json`), 'utf8'));
+  assert.equal(reg.agentId, c.agent_id);
+  assert.equal(reg.task, '#142');
+  assert.equal(hc.terminal(c.terminal).labels['intercom.agent'], c.agent_id);
+  assert.equal((await job()).state, 'done');
+  // a second wake does not start it again
+  await cli(['wake']);
+  assert.equal(hc.state().runs.length, 1);
+});
+
+test('start job reuses an existing worktree and branch', async () => {
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', '-b', 'issue-142', wt()]);
+  fs.writeFileSync(path.join(wt(), 'keep.txt'), 'x');
+  execFileSync('git', ['-C', wt(), 'add', 'keep.txt']);
+  execFileSync('git', ['-C', wt(), '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'work on issue']);
+  const work = execFileSync('git', ['-C', wt(), 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  await startCard();
+  assert.equal((await cli(['wake'])).code, 0);
+  assert.equal(hc.state().runs[0].cwd, wt());
+  assert.equal(fs.existsSync(path.join(wt(), 'keep.txt')), true);
+  assert.equal((await job()).state, 'done');
+  // branch exists but no worktree: reused, not reset
+  fs.rmSync(wt(), { recursive: true });
+  execFileSync('git', ['-C', repo, 'worktree', 'prune']);
+  await app.db.query('DELETE FROM start_jobs'); 
+  await app.db.query("UPDATE cards SET col = 'ready', terminal = NULL, agent_id = NULL WHERE task = $1", [TASK]);
+  await app.db.query('DELETE FROM agents');
+  assert.equal((await cli(['start', '#142', '--machine', 'laptop-2'])).code, 0);
+  assert.equal((await cli(['wake'])).code, 0);
+  assert.equal(hc.state().runs.length, 2);
+  assert.equal(execFileSync('git', ['-C', wt(), 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), work); // -B would reset to main
+});
+
+test('start job with missing repo fails and reports', async () => {
+  await startCard();
+  await cli(['repo', 'rm', REPO]);
+  const w = await cli(['wake']);
+  assert.equal(w.code, 0, w.stderr);
+  assert.equal(hc.state().runs?.length ?? 0, 0);
+  const j = await job();
+  assert.equal(j.state, 'failed');
+  assert.match(j.error, /no checkout of acme\/api/);
+  const c = await card();
+  assert.equal(c.col, 'needs_you');
+  assert.match(c.warning, /no checkout/);
+});
+
+test('start job whose registration fails removes the terminal and reports', async () => {
+  await startCard();
+  fs.rmSync(path.join(h.dir, 'credentials', 'ana.json'));
+  const w = await cli(['wake']);
+  assert.equal(w.code, 0, w.stderr);
+  const s = hc.state();
+  assert.equal(s.runs.length, 1);
+  assert.equal(s.kills.length, 1);
+  assert.deepEqual(s.rms, s.kills);
+  assert.equal(s.terminals.length, 0);
+  assert.equal(fs.existsSync(path.join(h.dir, 'agents')) && fs.readdirSync(path.join(h.dir, 'agents')).length, false);
+  assert.equal((await job()).state, 'failed');
+  assert.equal((await card()).col, 'needs_you');
+});
+
+test('a failed ack does not abort the pass; the next wake resends it and starts nothing twice', async () => {
+  await startCard();
+  let failing = true;
+  const proxy = await startFaultProxy(app.url, (req) => (failing && req.url.includes('/jobs/') && req.url.endsWith('/ack') ? 500 : null));
+  try {
+    assert.equal((await cli(['setup', proxy.url])).code, 0);
+    const w = await cli(['wake']);
+    assert.equal(w.code, 0, w.stderr);
+    assert.equal(hc.state().runs.length, 1);
+    assert.equal((await job()).state, 'taken');
+    failing = false;
+    const w2 = await cli(['wake']);
+    assert.equal(w2.code, 0, w2.stderr);
+  } finally { await proxy.close(); }
+  assert.equal(hc.state().runs.length, 1);
+  assert.equal((await job()).state, 'done');
+  const c = await card();
+  assert.equal(c.col, 'running');
+  assert.match(c.terminal, /^t\d+$/);
+  assert.equal(fs.existsSync(path.join(h.dir, 'unacked-jobs.json')), false);
+});
+
+test('fake hc rejects run names real hc would refuse', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const go = (name) => spawnSync('hc', ['run', '--bg', '--json', '--name', name, 'claude'], { env: { ...process.env, ...hc.env }, encoding: 'utf8' });
+  assert.equal(go('issue-142').status, 0);
+  assert.equal(go('#142 Add the thing').status, 1);
+  assert.equal(go('a'.repeat(33)).status, 1);
+});

@@ -1,0 +1,66 @@
+import { test, before, after, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { startTestApp, resetDb, tempHome, run, fakeHc, makeRepo } from './helpers.mjs';
+import { createGithub } from '../../server/src/github.ts';
+import { syncOnce } from '../../server/src/sync.ts';
+
+let app, gh, h, hc;
+const REPO = 'acme/api';
+before(async () => {
+  app = await startTestApp({ defaultRepo: REPO });
+  app.config.sync = { token: app.github.botToken, projectOwner: 'acme', projectNumber: 1, pollSeconds: 30 };
+  gh = createGithub(app.config, fetch);
+  app.github.addUser('gh-ana', 'ana', { member: true });
+});
+after(() => app.close());
+beforeEach(async () => {
+  await resetDb(app.db);
+  app.github.issues = []; app.github.calls = []; app.github.repoLabels.clear();
+  h = tempHome();
+  hc = fakeHc(h.dir, []);
+  for (const a of [['setup', app.url], ['login', '--token', 'gh-ana'], ['machine', 'add', 'laptop-2'], ['repo', 'add', REPO, makeRepo(h.dir)]]) {
+    assert.equal((await cli(a)).code, 0);
+  }
+  assert.equal((await cli(['wake'])).code, 0); // reports the repo list
+});
+afterEach(() => h.cleanup());
+const cli = (args) => run(args, { home: h.dir, env: { HC_TERMINAL_ID: null, ...hc?.env } });
+const seed = async (n, title, status) => {
+  app.github.addIssue({ repo: REPO, number: n, title, body: 'b', assignees: ['ana'], status });
+  await syncOnce(app.db, gh, app.config);
+};
+
+test('board prints cards grouped by column', async () => {
+  await seed(2, 'Second', 'Backlog');
+  await seed(1, 'First', 'Ready');
+  await seed(3, 'Third', 'Backlog');
+  await app.db.query("UPDATE cards SET col = 'needs_you', machine_id = (SELECT id FROM machines LIMIT 1), terminal = 't7' WHERE task = $1", [`${REPO}#3`]);
+  const r = await cli(['board']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(r.stdout.trim().split('\n'), [
+    '#2  todo  Second',
+    '#1  ready  First',
+    '#3  needs_you  Third  [laptop-2/t7]',
+  ]);
+  const j = (await cli(['board', '--json'])).json();
+  assert.equal(j.cards.length, 3);
+  assert.equal(j.machines[0].name, 'laptop-2');
+});
+
+test('approve and start call the server', async () => {
+  await seed(1, 'First', 'Backlog');
+  const a = await cli(['approve', '#1', '--target', 'draft-pr', '--harness', 'codex', '--model', 'm1', '--json']);
+  assert.equal(a.code, 0, a.stderr);
+  assert.deepEqual([a.json().column, a.json().doneTarget, a.json().harness, a.json().model], ['ready', 'draft-pr', 'codex', 'm1']);
+  const bad = await cli(['start', '#1', '--machine', 'nope']);
+  assert.equal(bad.code, 1);
+  assert.match(bad.stderr, /no machine nope/);
+  const s = await cli(['start', '#1', '--machine', 'laptop-2', '--json']);
+  assert.equal(s.code, 0, s.stderr);
+  assert.equal(s.json().column, 'running');
+  assert.equal(s.json().job.state, 'pending');
+  assert.equal((await cli(['start', '#1', '--machine', 'laptop-2'])).code, 1); // second start: conflict
+  await seed(2, 'Other', 'Backlog');
+  const ar = await cli(['archive', '#2', '--json']);
+  assert.equal(ar.json().column, 'archived');
+});

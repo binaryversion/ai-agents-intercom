@@ -4,6 +4,7 @@ import { markGone, unbindGoneDeliveries } from './agents.ts';
 import { MSG_SELECT, toMsg, type Msg } from './messages.ts';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const REPO = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 export const CLAIM_LEASE_MINUTES = 2;
 
 export type InboxItem = { deliveryId: string; msg: Msg };
@@ -38,7 +39,7 @@ export async function machineAgents(db: Db, machineId: string): Promise<{ id: st
 export async function machineReport(
   db: Db,
   machineId: string,
-  input: { seen?: unknown; gone?: unknown },
+  input: { seen?: unknown; gone?: unknown; repos?: unknown },
   defaultRepo: string | null = null,
 ): Promise<{ deliveries: { agentId: string; terminal: string; items: ReportItem[] }[] }> {
   const seenRaw = input.seen ?? [];
@@ -48,6 +49,13 @@ export async function machineReport(
     return { agentId: s.agentId.toLowerCase(), status: typeof s.status === 'string' ? s.status : '' };
   });
   const gone = idList(input.gone ?? [], 'gone');
+  let repos: string[] | null = null;
+  if (input.repos !== undefined) {
+    if (!Array.isArray(input.repos) || input.repos.some((r) => typeof r !== 'string' || !REPO.test(r))) {
+      throw new HttpError(400, 'bad_request', 'repos must be an array of owner/repo');
+    }
+    repos = [...new Set(input.repos as string[])];
+  }
 
   const all = [...new Set([...seen.map((s) => s.agentId), ...gone])];
   if (all.length > 0) {
@@ -56,6 +64,11 @@ export async function machineReport(
   }
 
   await db.tx(async (c) => {
+    await c.query('UPDATE machines SET last_report_at = now() WHERE id = $1', [machineId]);
+    if (repos) {
+      await c.query('DELETE FROM machine_repos WHERE machine_id = $1 AND repo <> ALL($2::text[])', [machineId, repos]);
+      await c.query('INSERT INTO machine_repos(machine_id, repo) SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING', [machineId, repos]);
+    }
     // lock the agent rows so a concurrent register/markGone cannot interleave with this report
     if (all.length > 0) await c.query('SELECT 1 FROM agents WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE', [all]);
     const goneSet = new Set(gone);

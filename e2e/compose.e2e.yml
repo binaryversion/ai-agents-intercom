@@ -1,4 +1,5 @@
-# Overlay for e2e/run.sh: a fake GitHub API for the app to verify logins against.
+# Overlay for e2e/run.sh: a fake GitHub API for the app to verify logins against
+# and to sync a project from (bot token, project acme/1, poll every 2 s).
 services:
   fake-github:
     image: node:24-alpine
@@ -7,6 +8,12 @@ services:
       - ../e2e/fake-github.mjs:/fake-github.mjs:ro
     networks: [egress]
   app:
+    environment:
+      INTERCOM_GITHUB_BOT_TOKEN: bot-token
+      INTERCOM_GITHUB_PROJECT_OWNER: acme
+      INTERCOM_GITHUB_PROJECT_NUMBER: "1"
+      INTERCOM_SYNC_POLL_SECONDS: "2"
+      INTERCOM_DEFAULT_REPO: acme/widgets
     depends_on:
       fake-github:
         condition: service_started
