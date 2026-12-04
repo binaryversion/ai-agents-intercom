@@ -78,6 +78,7 @@ export class FakeGithub {
   private gqlErrors: { errors: unknown[]; data: unknown }[] = [];
   private failures: { prefix: string; status: number; headers: Record<string, string> }[] = [];
   private lastTime = 0;
+  private lastUrl = '/';
   private nextCommentId = 1_700_000_001;
   private nextNode = 1;
 
@@ -100,6 +101,7 @@ export class FakeGithub {
     };
     const method = req.method ?? 'GET';
     const path = new URL(req.url ?? '/', 'http://x').pathname;
+    this.lastUrl = req.url ?? '/';
     this.calls.push({ method, path });
     const fi = this.failures.findIndex((f) => path.startsWith(f.prefix));
     if (fi >= 0) {
@@ -222,9 +224,13 @@ export class FakeGithub {
     const sub = m[3] === undefined ? '' : m[3].startsWith('/labels/') ? '/labels/:name' : m[3];
     if (sub === '' && method === 'PATCH') {
       this.setIssue(issue.repo, issue.number, { ...(body.body !== undefined ? { body: body.body } : {}), ...(body.title !== undefined ? { title: body.title } : {}) });
-      return json(200, { number: issue.number, body: issue.body });
+      return json(200, { number: issue.number, body: issue.body, updated_at: issue.updatedAt });
     }
-    if (sub === '/comments' && method === 'GET') return json(200, issue.comments.map((c) => ({ id: c.id, body: c.body, created_at: c.createdAt, user: { login: 'intercom-bot' } })));
+    if (sub === '/comments' && method === 'GET') {
+      const q = new URL(this.lastUrl, 'http://x').searchParams;
+      const per = Number(q.get('per_page') ?? 30), pg = Number(q.get('page') ?? 1);
+      return json(200, issue.comments.slice((pg - 1) * per, pg * per).map((c) => ({ id: c.id, body: c.body, created_at: c.createdAt, user: { login: 'intercom-bot' } })));
+    }
     if (sub === '/comments' && method === 'POST') {
       const c = { id: this.nextCommentId++, body: String(body.body), createdAt: this.now() };
       issue.comments.push(c);

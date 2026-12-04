@@ -12,7 +12,7 @@ export type Github = {
   graphql<T>(operationName: string, query: string, variables: object): Promise<T>;
   rest<T>(method: string, path: string, body?: object): Promise<T>;
   projectItems(): Promise<ProjectItem[]>;
-  statusField(): Promise<{ fieldId: string; options: Record<string, string> }>;
+  statusField(): Promise<{ projectId: string; fieldId: string; options: Record<string, string> }>;
 };
 
 function ghError(kind: 'retry' | 'fatal', status: number, message: string, retryAfterMs: number | null = null): GhError {
@@ -82,7 +82,7 @@ export function createGithub(config: Config, fetchFn: typeof fetch, opts: { time
   const sync = config.sync;
   if (!sync) throw new Error('createGithub requires GitHub sync to be configured');
   const base = config.githubApiUrl;
-  let statusCache: { fieldId: string; options: Record<string, string> } | null = null;
+  let statusCache: { projectId: string; fieldId: string; options: Record<string, string> } | null = null;
 
   async function call(what: string, method: string, url: string, body: object | undefined): Promise<unknown> {
     let res: Response;
@@ -137,7 +137,7 @@ export function createGithub(config: Config, fetchFn: typeof fetch, opts: { time
 
   function remember(p: NonNullable<NonNullable<ItemsPage['repositoryOwner']>['projectV2']>) {
     if (p.field && !statusCache) {
-      statusCache = { fieldId: p.field.id, options: Object.fromEntries(p.field.options.map((o) => [o.name, o.id])) };
+      statusCache = { projectId: p.id, fieldId: p.field.id, options: Object.fromEntries(p.field.options.map((o) => [o.name, o.id])) };
     }
   }
 
