@@ -77,7 +77,8 @@ type ItemsPage = {
   } };
 };
 
-export function createGithub(config: Config, fetchFn: typeof fetch): Github {
+export function createGithub(config: Config, fetchFn: typeof fetch, opts: { timeoutMs?: number } = {}): Github {
+  const timeoutMs = opts.timeoutMs ?? 30_000;
   const sync = config.sync;
   if (!sync) throw new Error('createGithub requires GitHub sync to be configured');
   const base = config.githubApiUrl;
@@ -96,11 +97,15 @@ export function createGithub(config: Config, fetchFn: typeof fetch): Github {
           ...(body === undefined ? {} : { 'content-type': 'application/json' }),
         },
         body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (e) {
       throw ghError('retry', 0, `GitHub ${what}: network error: ${(e as Error).message}`);
     }
-    const text = await res.text().catch(() => '');
+    let text: string;
+    try { text = await res.text(); } catch (e) {
+      throw ghError('retry', 0, `GitHub ${what}: network error reading response: ${(e as Error).message}`);
+    }
     let json: any;
     try { json = text ? JSON.parse(text) : undefined; } catch { json = undefined; }
     if (!res.ok) throw classify(res, what, typeof json?.message === 'string' ? json.message : '');
@@ -108,15 +113,23 @@ export function createGithub(config: Config, fetchFn: typeof fetch): Github {
     return json;
   }
 
-  async function graphql<T>(operationName: string, query: string, variables: object): Promise<T> {
+  type GqlError = { type?: string; message?: string; path?: unknown[] };
+
+  /** Throws on errors, except those `tolerate` accepts when data came back (partial success). */
+  async function exec<T>(operationName: string, query: string, variables: object, tolerate: (e: GqlError) => boolean): Promise<T> {
     const json: any = await call(`graphql ${operationName}`, 'POST', `${base}/graphql`, { query, variables });
-    if (Array.isArray(json?.errors) && json.errors.length > 0) {
-      const errs: any[] = json.errors;
-      const msg = `GitHub graphql ${operationName}: ${errs.map((e) => e.message ?? e.type ?? 'error').join('; ')}`;
-      throw ghError(errs.some((e) => e.type === 'RATE_LIMITED') ? 'retry' : 'fatal', 200, msg);
+    const errs: GqlError[] = Array.isArray(json?.errors) ? json.errors : [];
+    if (errs.length > 0) {
+      const transient = errs.some((e) => e.type === undefined || e.type === 'RATE_LIMITED' || e.type === 'INTERNAL');
+      if (transient || json.data == null || !errs.every(tolerate)) {
+        const msg = `GitHub graphql ${operationName}: ${errs.map((e) => e.message ?? e.type ?? 'error').join('; ')}`;
+        throw ghError(transient ? 'retry' : 'fatal', 200, msg);
+      }
     }
     return json?.data as T;
   }
+
+  const graphql = <T>(operationName: string, query: string, variables: object) => exec<T>(operationName, query, variables, () => false);
 
   async function rest<T>(method: string, path: string, body?: object): Promise<T> {
     return (await call(`${method} ${path}`, method, `${base}${path}`, body)) as T;
@@ -129,7 +142,9 @@ export function createGithub(config: Config, fetchFn: typeof fetch): Github {
   }
 
   async function page(cursor: string | null) {
-    const data = await graphql<ItemsPage>('ProjectItems', ITEMS_QUERY, { login: sync!.projectOwner, number: sync!.projectNumber, cursor });
+    // An item whose issue the bot cannot read comes back as content null plus an error under that content.
+    const inaccessible = (e: GqlError) => Array.isArray(e.path) && e.path.includes('items') && e.path[e.path.length - 1] === 'content';
+    const data = await exec<ItemsPage>('ProjectItems', ITEMS_QUERY, { login: sync!.projectOwner, number: sync!.projectNumber, cursor }, inaccessible);
     const p = data?.repositoryOwner?.projectV2;
     if (!p) throw ghError('fatal', 200, `GitHub project ${sync!.projectOwner}/${sync!.projectNumber} not found`);
     remember(p);

@@ -1,3 +1,5 @@
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { FakeGithub } from './helpers.ts';
@@ -9,12 +11,12 @@ before(async () => { gh = new FakeGithub(); await gh.start(); });
 after(async () => { await gh.close(); });
 beforeEach(() => { gh.issues = []; gh.extraItems = []; gh.pageSize = 100; gh.calls = []; });
 
-function client(fetchFn: typeof fetch = fetch, token = gh.botToken) {
+function client(fetchFn: typeof fetch = fetch, token = gh.botToken, timeoutMs?: number) {
   const config = loadConfig({
     DATABASE_URL: 'x', INTERCOM_ALLOWED_USERS: 'ana', INTERCOM_GITHUB_API_URL: gh.url,
     INTERCOM_GITHUB_BOT_TOKEN: token, INTERCOM_GITHUB_PROJECT_OWNER: 'acme', INTERCOM_GITHUB_PROJECT_NUMBER: '1',
   });
-  return createGithub(config, fetchFn);
+  return createGithub(config, fetchFn, timeoutMs === undefined ? undefined : { timeoutMs });
 }
 
 async function fails(p: Promise<unknown>): Promise<GhError> {
@@ -137,4 +139,39 @@ test('github: graphql errors array becomes a GhError', async () => {
     e = await fails(c.projectItems());
     assert.equal(e.kind, 'fatal'); assert.match(e.message, /Could not resolve/);
   } finally { gh.projectNumber = 1; }
+});
+
+test('github: partial page with an inaccessible item still returns the other items', async () => {
+  gh.addIssue({ repo: 'acme/app', number: 1, title: 'A', body: '', assignees: [] });
+  gh.addIssue({ repo: 'acme/secret', number: 2, title: 'B', body: '', assignees: [] }).inaccessible = true;
+  gh.addIssue({ repo: 'acme/app', number: 3, title: 'C', body: '', assignees: [] });
+  assert.deepEqual((await client().projectItems()).map((i) => i.number), [1, 3]);
+});
+
+test('github: typeless and INTERNAL graphql errors are kind retry', async () => {
+  const c = client();
+  gh.failNextGraphql([{ message: 'Something went wrong while executing your query.' }]);
+  let e = await fails(c.projectItems());
+  assert.equal(e.kind, 'retry');
+  gh.failNextGraphql([{ type: 'INTERNAL', message: 'timeout' }]);
+  e = await fails(c.projectItems());
+  assert.equal(e.kind, 'retry');
+  gh.failNextGraphql([{ type: 'FORBIDDEN', message: 'nope' }]);
+  e = await fails(c.graphql('SetStatus', 'mutation SetStatus { x }', {}));
+  assert.equal(e.kind, 'fatal');
+});
+
+test('github: a request that never answers is kind retry within the timeout', async () => {
+  const hang = http.createServer(() => {});
+  await new Promise<void>((r) => hang.listen(0, '127.0.0.1', r));
+  try {
+    const config = loadConfig({
+      DATABASE_URL: 'x', INTERCOM_ALLOWED_USERS: 'ana', INTERCOM_GITHUB_API_URL: `http://127.0.0.1:${(hang.address() as AddressInfo).port}`,
+      INTERCOM_GITHUB_BOT_TOKEN: 't', INTERCOM_GITHUB_PROJECT_OWNER: 'acme', INTERCOM_GITHUB_PROJECT_NUMBER: '1',
+    });
+    const started = Date.now();
+    const e = await fails(createGithub(config, fetch, { timeoutMs: 100 }).projectItems());
+    assert.equal(e.kind, 'retry'); assert.equal(e.status, 0);
+    assert.ok(Date.now() - started < 3000);
+  } finally { hang.closeAllConnections(); hang.close(); }
 });

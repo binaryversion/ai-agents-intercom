@@ -58,6 +58,8 @@ export type FakeIssue = {
   labels: string[];
   /** When set, the project item's updatedAt (content.updatedAt stays `updatedAt`). */
   itemUpdatedAt?: string;
+  /** The bot cannot read this issue: its item has content null plus a FORBIDDEN error under items.nodes[i].content. */
+  inaccessible?: boolean;
 };
 
 export class FakeGithub {
@@ -135,7 +137,11 @@ export class FakeGithub {
       const start = v.cursor ? Number(Buffer.from(String(v.cursor), 'base64').toString('utf8')) : 0;
       const page = items.slice(start, start + this.pageSize);
       const end = start + page.length;
-      return json(200, { data: { repositoryOwner: { projectV2: {
+      const errors = page.flatMap((i, idx) => 'kind' in i || !i.inaccessible ? [] : [{
+        type: 'FORBIDDEN', path: ['repositoryOwner', 'projectV2', 'items', 'nodes', idx, 'content'],
+        message: `Resource not accessible by personal access token`,
+      }]);
+      return json(200, { ...(errors.length ? { errors } : {}), data: { repositoryOwner: { projectV2: {
         id: this.projectId,
         field: { id: this.statusFieldId, name: 'Status', options: STATUS_OPTIONS.map((name) => ({ id: this.optionId(name), name })) },
         items: {
@@ -166,6 +172,7 @@ export class FakeGithub {
 
   private itemNode(i: FakeIssue) {
     const fv = (field: string, name: string | null) => name === null ? [] : [{ __typename: 'ProjectV2ItemFieldSingleSelectValue', name, field: { name: field } }];
+    if (i.inaccessible) return { id: i.itemId, updatedAt: i.updatedAt, fieldValues: { nodes: [] }, content: null };
     return {
       id: i.itemId,
       updatedAt: i.itemUpdatedAt ?? i.updatedAt,
