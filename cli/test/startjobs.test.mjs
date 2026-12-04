@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { startTestApp, resetDb, tempHome, run, fakeHc, makeRepo } from './helpers.mjs';
+import { startTestApp, resetDb, tempHome, run, fakeHc, makeRepo, startFaultProxy } from './helpers.mjs';
 import { createGithub } from '../../server/src/github.ts';
 import { syncOnce } from '../../server/src/sync.ts';
 
@@ -48,7 +48,8 @@ test('start job creates the worktree, runs the harness in it, registers and labe
   assert.equal(hc.state().runs.length, 1);
   const r = hc.state().runs[0];
   assert.equal(r.cwd, wt());
-  assert.equal(r.name, `${TASK} Add the thing`);
+  assert.equal(r.name, 'issue-142');
+  assert.match(r.name, /^[a-z0-9_-]{1,32}$/);
   assert.deepEqual(r.cmd.slice(0, 2), ['claude', '--stand-in']);
   assert.equal(r.cmd.length, 3);
   assert.equal(r.cmd[2], `Work on GitHub issue ${TASK}: Add the thing.\n\nMake it so.\n\nDone target: pr-ready. You are registered with intercom on ${TASK}; use intercom status for progress, intercom ask when you need a person, intercom done when the target is reached.`);
@@ -69,6 +70,9 @@ test('start job creates the worktree, runs the harness in it, registers and labe
 test('start job reuses an existing worktree and branch', async () => {
   execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', '-b', 'issue-142', wt()]);
   fs.writeFileSync(path.join(wt(), 'keep.txt'), 'x');
+  execFileSync('git', ['-C', wt(), 'add', 'keep.txt']);
+  execFileSync('git', ['-C', wt(), '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'work on issue']);
+  const work = execFileSync('git', ['-C', wt(), 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
   await startCard();
   assert.equal((await cli(['wake'])).code, 0);
   assert.equal(hc.state().runs[0].cwd, wt());
@@ -83,7 +87,7 @@ test('start job reuses an existing worktree and branch', async () => {
   assert.equal((await cli(['start', '#142', '--machine', 'laptop-2'])).code, 0);
   assert.equal((await cli(['wake'])).code, 0);
   assert.equal(hc.state().runs.length, 2);
-  assert.equal(fs.existsSync(wt()), true);
+  assert.equal(execFileSync('git', ['-C', wt(), 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), work); // -B would reset to main
 });
 
 test('start job with missing repo fails and reports', async () => {
@@ -113,4 +117,34 @@ test('start job whose registration fails removes the terminal and reports', asyn
   assert.equal(fs.existsSync(path.join(h.dir, 'agents')) && fs.readdirSync(path.join(h.dir, 'agents')).length, false);
   assert.equal((await job()).state, 'failed');
   assert.equal((await card()).col, 'needs_you');
+});
+
+test('a failed ack does not abort the pass; the next wake resends it and starts nothing twice', async () => {
+  await startCard();
+  let failing = true;
+  const proxy = await startFaultProxy(app.url, (req) => (failing && req.url.includes('/jobs/') && req.url.endsWith('/ack') ? 500 : null));
+  try {
+    assert.equal((await cli(['setup', proxy.url])).code, 0);
+    const w = await cli(['wake']);
+    assert.equal(w.code, 0, w.stderr);
+    assert.equal(hc.state().runs.length, 1);
+    assert.equal((await job()).state, 'taken');
+    failing = false;
+    const w2 = await cli(['wake']);
+    assert.equal(w2.code, 0, w2.stderr);
+  } finally { await proxy.close(); }
+  assert.equal(hc.state().runs.length, 1);
+  assert.equal((await job()).state, 'done');
+  const c = await card();
+  assert.equal(c.col, 'running');
+  assert.match(c.terminal, /^t\d+$/);
+  assert.equal(fs.existsSync(path.join(h.dir, 'unacked-jobs.json')), false);
+});
+
+test('fake hc rejects run names real hc would refuse', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const go = (name) => spawnSync('hc', ['run', '--bg', '--json', '--name', name, 'claude'], { env: { ...process.env, ...hc.env }, encoding: 'utf8' });
+  assert.equal(go('issue-142').status, 0);
+  assert.equal(go('#142 Add the thing').status, 1);
+  assert.equal(go('a'.repeat(33)).status, 1);
 });

@@ -66,6 +66,7 @@ if (cmd === 'ls') {
   save(state);
   process.stdout.write(JSON.stringify({ started: null, status: t.status ?? null, turn: 0 }) + '\n');
 } else if (cmd === 'run') {
+  if (opts.name !== undefined && !/^[a-z0-9_-]{1,32}$/.test(opts.name)) fail(1, 'bad_name', `invalid --name ${opts.name}: 1-32 chars of [a-z0-9-_]`);
   if (state.runFails) fail(1, 'failed', 'run failed');
   state.runs ??= [];
   state.runs.push({ cwd: opts.cwd ?? null, name: opts.name ?? null, cmd: runCmd });

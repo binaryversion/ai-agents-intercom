@@ -683,7 +683,7 @@ async function runJob(machine, job) {
   if (!bin) throw new CliError(`unknown harness ${job.harness}`);
   const wt = ensureWorktree(repoDir, job.number);
   const base = (process.env[bin[1]] || bin[0]).split(/\s+/).filter(Boolean);
-  const name = `${job.task} ${(job.title ?? '').slice(0, 40)}`.trim();
+  const name = `issue-${job.number}`.slice(0, 32); // hc run --name: 1-32 chars of [a-z0-9-_]
   const run = hc(['run', '--bg', '--json', '--no-parent', '--no-notify', '--name', name, '--cwd', wt,
     ...base, ...(job.model ? ['--model', job.model] : []), firstPrompt(job)], 60000);
   const terminal = run.json?.address;
@@ -707,8 +707,27 @@ async function runJob(machine, job) {
   }
 }
 
+const unackedJobsFile = () => path.join(home(), 'unacked-jobs.json');
+
+/** Sends job acks that earlier passes could not deliver; the file keeps the ones still failing. */
+async function flushJobAcks(tok) {
+  const pending = readJson(unackedJobsFile())?.acks ?? [];
+  if (pending.length === 0) return;
+  const keep = [];
+  for (const a of pending) {
+    try { await api('POST', `/jobs/${a.id}/ack`, a.result, tok); } catch (e) {
+      if (e.exitCode === 2) { keep.push(a); continue; }
+      if (e.status >= 400 && e.status < 500) log(`wake: dropping job ack the server refused: ${e.message}`);
+      else keep.push(a);
+    }
+  }
+  if (keep.length) writeJson(unackedJobsFile(), { acks: keep });
+  else fs.rmSync(unackedJobsFile(), { force: true });
+}
+
 async function startJobs(machine) {
   const tok = machine.token;
+  await flushJobAcks(tok);
   let jobs;
   try { jobs = (await api('GET', `/machines/${machine.id}/jobs`, undefined, tok)).jobs ?? []; } catch (e) {
     if (e.exitCode === 2) throw e;
@@ -726,7 +745,13 @@ async function startJobs(machine) {
       log(`wake: start ${job.task} failed: ${e.message}`);
       result = { ok: false, error: e.message };
     }
-    await api('POST', `/jobs/${job.id}/ack`, result, tok);
+    try { await api('POST', `/jobs/${job.id}/ack`, result, tok); } catch (e) {
+      // the agent is running: remember the ack and resend next pass, or the server fails the job after 10 minutes
+      log(`wake: ack for ${job.task} failed (${e.message}); will resend`);
+      const prev = readJson(unackedJobsFile())?.acks ?? [];
+      writeJson(unackedJobsFile(), { acks: [...prev, { id: job.id, result }] });
+      if (e.exitCode === 2) throw e;
+    }
   }
 }
 
