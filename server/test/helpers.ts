@@ -41,6 +41,9 @@ export async function resetDb(db: Db): Promise<void> {
  * SetStatus  variables { project, item, field, option }   (option is the option id)
  *   { data: { updateProjectV2ItemFieldValue: { projectV2Item: { id } } } }
  *
+ * Non-issue items: addExtraItem('DraftIssue'|'PullRequest'|null) adds items whose content is that type (content: { __typename } / null).
+ * Item updatedAt may differ from content.updatedAt (FakeIssue.itemUpdatedAt).
+ * GraphQL errors: failNextGraphql(errors) answers the next /graphql with 200 + errors; unresolved project returns NOT_FOUND errors with projectV2: null.
  * Errors: failNext(pathPrefix, status, headers) answers the next matching request with that status and
  * body { message }. Bad bot token: 401 { message: "Bad credentials" }.
  */
@@ -53,6 +56,8 @@ export type FakeIssue = {
   updatedAt: string;
   comments: { id: number; body: string; createdAt: string }[];
   labels: string[];
+  /** When set, the project item's updatedAt (content.updatedAt stays `updatedAt`). */
+  itemUpdatedAt?: string;
 };
 
 export class FakeGithub {
@@ -66,6 +71,9 @@ export class FakeGithub {
   repoLabels = new Map<string, Set<string>>();
   server: http.Server;
   url = '';
+  /** Project items whose content is not an Issue (DraftIssue, PullRequest, or null). */
+  extraItems: { itemId: string; kind: 'DraftIssue' | 'PullRequest' | null; updatedAt: string }[] = [];
+  private gqlErrors: { errors: unknown[]; data: unknown }[] = [];
   private failures: { prefix: string; status: number; headers: Record<string, string> }[] = [];
   private lastTime = 0;
   private nextCommentId = 1_700_000_001;
@@ -119,9 +127,11 @@ export class FakeGithub {
     const q: string = body.query ?? '';
     const v = body.variables ?? {};
     if (method !== 'POST') return json(404, { message: 'Not Found' });
+    const injected = this.gqlErrors.shift();
+    if (injected) return json(200, { data: injected.data, errors: injected.errors });
     if (/\bProjectItems\b/.test(q)) {
-      if (v.login !== this.projectOwner || v.number !== this.projectNumber) return json(200, { data: { repositoryOwner: { projectV2: null } } });
-      const items = this.issues.filter((i) => i.itemId);
+      if (v.login !== this.projectOwner || v.number !== this.projectNumber) return json(200, { data: { repositoryOwner: { projectV2: null } }, errors: [{ type: 'NOT_FOUND', path: ['repositoryOwner', 'projectV2'], message: `Could not resolve to a ProjectV2 with the number ${v.number}.` }] });
+      const items: any[] = [...this.issues.filter((i) => i.itemId), ...this.extraItems];
       const start = v.cursor ? Number(Buffer.from(String(v.cursor), 'base64').toString('utf8')) : 0;
       const page = items.slice(start, start + this.pageSize);
       const end = start + page.length;
@@ -130,7 +140,7 @@ export class FakeGithub {
         field: { id: this.statusFieldId, name: 'Status', options: STATUS_OPTIONS.map((name) => ({ id: this.optionId(name), name })) },
         items: {
           pageInfo: { hasNextPage: end < items.length, endCursor: Buffer.from(String(end)).toString('base64') },
-          nodes: page.map((i) => this.itemNode(i)),
+          nodes: page.map((i) => 'kind' in i ? this.extraNode(i) : this.itemNode(i)),
         },
       } } } });
     }
@@ -158,7 +168,7 @@ export class FakeGithub {
     const fv = (field: string, name: string | null) => name === null ? [] : [{ __typename: 'ProjectV2ItemFieldSingleSelectValue', name, field: { name: field } }];
     return {
       id: i.itemId,
-      updatedAt: i.updatedAt,
+      updatedAt: i.itemUpdatedAt ?? i.updatedAt,
       fieldValues: { nodes: [...fv('Status', i.status), ...fv('Priority', i.priority), ...fv('Size', i.size)] },
       content: {
         __typename: 'Issue', id: i.nodeId, number: i.number, title: i.title, body: i.body,
@@ -167,6 +177,13 @@ export class FakeGithub {
         repository: { nameWithOwner: i.repo },
         assignees: { nodes: i.assignees.map((login) => ({ login })) },
       },
+    };
+  }
+
+  private extraNode(e: { itemId: string; kind: 'DraftIssue' | 'PullRequest' | null; updatedAt: string }) {
+    return {
+      id: e.itemId, updatedAt: e.updatedAt, fieldValues: { nodes: [] },
+      content: e.kind === null ? null : { __typename: e.kind },
     };
   }
 
@@ -262,6 +279,15 @@ export class FakeGithub {
 
   failNext(pathPrefix: string, status: number, headers: Record<string, string> = {}): void {
     this.failures.push({ prefix: pathPrefix, status, headers });
+  }
+
+  /** Answer the next GraphQL request with HTTP 200 and this `errors` array (e.g. type RATE_LIMITED). */
+  failNextGraphql(errors: unknown[], data: unknown = null): void {
+    this.gqlErrors.push({ errors, data });
+  }
+
+  addExtraItem(kind: 'DraftIssue' | 'PullRequest' | null): void {
+    this.extraItems.push({ itemId: `PVTI_extra${this.nextNode++}`, kind, updatedAt: this.now() });
   }
 
   async start(): Promise<void> {
