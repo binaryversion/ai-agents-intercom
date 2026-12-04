@@ -1,3 +1,4 @@
+import { createPublicKey, generateKeyPairSync, verify } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { loadConfig, type Config } from '../src/config.ts';
@@ -75,6 +76,19 @@ export class FakeGithub {
   url = '';
   /** Project items whose content is not an Issue (DraftIssue, PullRequest, or null). */
   extraItems: { itemId: string; kind: 'DraftIssue' | 'PullRequest' | null; updatedAt: string }[] = [];
+  /** App mode: set by useApp(). */
+  app: { id: string; slug: string; name: string; publicKeyPem: string } | null = null;
+  installations: { id: number; account: string; accountType: 'Organization' | 'User'; permissions: Record<string, string> }[] = [];
+  tokenTtlMs = 3_600_000;
+  mints = 0;
+  /** Answer every graphql/repos call with 401 (installation tokens still mint). */
+  rejectApi = false;
+  /** Bot token identity for GET /user: login and the x-oauth-scopes header (null: header absent). */
+  botLogin = 'intercom-bot';
+  botScopes: string | null = 'repo, project';
+  /** Status options the project reports; null: the project has no Status field. */
+  statusOptions: string[] | null = [...STATUS_OPTIONS];
+  private minted = new Map<string, number>();
   private gqlErrors: { errors: unknown[]; data: unknown }[] = [];
   private failures: { prefix: string; status: number; headers: Record<string, string>; message: string }[] = [];
   private lastTime = 0;
@@ -110,19 +124,75 @@ export class FakeGithub {
     }
     const token = (req.headers.authorization ?? '').replace(/^(Bearer|token) /i, '');
     const u = this.users.get(token);
+    if (path === '/user' && !this.app && token === this.botToken && !u) {
+      return json(200, { login: this.botLogin }, this.botScopes === null ? {} : { 'x-oauth-scopes': this.botScopes });
+    }
     if (path === '/user') return u ? json(200, { login: u.login }) : json(401, { message: 'Bad credentials' });
     const m = path.match(/^\/user\/memberships\/orgs\/([^/]+)$/);
     if (m) return u && u.member ? json(200, { state: 'active' }) : json(404, { message: 'Not Found' });
     const m2 = path.match(/^\/orgs\/([^/]+)\/members\/([^/]+)$/);
     if (m2) return u && u.login === m2[2] && u.member ? json(204) : json(404, { message: 'Not Found' });
 
+    if (path === '/app' || path.startsWith('/app/') || /^\/(orgs|users)\/[^/]+\/installation$/.test(path)) {
+      return this.appEndpoint(method, path, token, json);
+    }
+
     // bot endpoints
     if (path === '/graphql' || path.startsWith('/repos/')) {
-      if (token !== this.botToken) return json(401, { message: 'Bad credentials' });
+      const exp = this.minted.get(token);
+      const botOk = token === this.botToken && !this.app; // App-mode tests: the bot token is not accepted
+      if (this.rejectApi || !(botOk || (exp !== undefined && exp > Date.now()))) return json(401, { message: 'Bad credentials' });
       let body: any = {};
       try { body = raw ? JSON.parse(raw) : {}; } catch { return json(400, { message: 'Problems parsing JSON' }); }
       if (path === '/graphql') return this.graphql(method, body, json);
       return this.rest(method, path, body, json);
+    }
+    json(404, { message: 'Not Found' });
+  }
+
+  /** Server-side revocation: every installation token minted so far stops working. */
+  revokeInstallationTokens(): void {
+    this.minted.clear();
+  }
+
+  useApp(publicKeyPem: string): void {
+    this.app = { id: '12345', slug: 'acme-intercom', name: 'Acme Intercom', publicKeyPem };
+  }
+
+  private jwtValid(token: string): boolean {
+    if (!this.app) return false;
+    const parts = token.split('.');
+    if (parts.length !== 3) return false;
+    try {
+      const ok = verify('sha256', Buffer.from(`${parts[0]}.${parts[1]}`), createPublicKey(this.app.publicKeyPem), Buffer.from(parts[2], 'base64url'));
+      if (!ok) return false;
+      const c = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+      const now = Math.floor(Date.now() / 1000);
+      return c.iss === this.app.id && c.iat <= now && c.exp > now && c.exp - c.iat <= 600;
+    } catch { return false; }
+  }
+
+  private appEndpoint(method: string, path: string, token: string, json: (s: number, b?: unknown, h?: Record<string, string>) => void): void {
+    if (!this.jwtValid(token)) return json(401, { message: 'A JSON web token could not be decoded' });
+    if (path === '/app' && method === 'GET') return json(200, { id: Number(this.app!.id), slug: this.app!.slug, name: this.app!.name });
+    let m = path.match(/^\/(orgs|users)\/([^/]+)\/installation$/);
+    if (m && method === 'GET') {
+      const inst = this.installations.find((i) => i.account === m![2] && (m![1] === 'users' || i.accountType === 'Organization'));
+      return inst ? json(200, { id: inst.id, account: { login: inst.account, type: inst.accountType }, permissions: inst.permissions }) : json(404, { message: 'Not Found' });
+    }
+    m = path.match(/^\/app\/installations\/(\d+)$/);
+    if (m && method === 'GET') {
+      const inst = this.installations.find((i) => i.id === Number(m![1]));
+      return inst ? json(200, { id: inst.id, account: { login: inst.account, type: inst.accountType }, permissions: inst.permissions }) : json(404, { message: 'Not Found' });
+    }
+    m = path.match(/^\/app\/installations\/(\d+)\/access_tokens$/);
+    if (m && method === 'POST') {
+      const inst = this.installations.find((i) => i.id === Number(m![1]));
+      if (!inst) return json(404, { message: 'Not Found' });
+      const t = `ghs_${++this.mints}`;
+      const expires = Date.now() + this.tokenTtlMs;
+      this.minted.set(t, expires);
+      return json(201, { token: t, expires_at: new Date(expires).toISOString(), permissions: inst.permissions });
     }
     json(404, { message: 'Not Found' });
   }
@@ -145,7 +215,7 @@ export class FakeGithub {
       }]);
       return json(200, { ...(errors.length ? { errors } : {}), data: { repositoryOwner: { projectV2: {
         id: this.projectId,
-        field: { id: this.statusFieldId, name: 'Status', options: STATUS_OPTIONS.map((name) => ({ id: this.optionId(name), name })) },
+        field: this.statusOptions === null ? null : { id: this.statusFieldId, name: 'Status', options: this.statusOptions.map((name) => ({ id: this.optionId(name), name })) },
         items: {
           pageInfo: { hasNextPage: end < items.length, endCursor: Buffer.from(String(end)).toString('base64') },
           nodes: page.map((i) => 'kind' in i ? this.extraNode(i) : this.itemNode(i)),
@@ -337,4 +407,17 @@ export async function startTestApp(overrides: Partial<Config> = {}) {
       await github.close();
     },
   };
+}
+
+let cachedKeyPair: { privateKeyPem: string; publicKeyPem: string } | null = null;
+/** RSA key pair for GitHub App tests, generated once per process. */
+export function testKeyPair(): { privateKeyPem: string; publicKeyPem: string } {
+  if (!cachedKeyPair) {
+    const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    cachedKeyPair = {
+      privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+      publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+    };
+  }
+  return cachedKeyPair;
 }

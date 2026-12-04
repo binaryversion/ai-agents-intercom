@@ -33,8 +33,13 @@ The flow:
 ## GitHub Project flow
 
 `fake-github.mjs` also serves the project (GraphQL `ProjectItems`/`SetStatus`, REST comments, labels, issues, same
-shapes as the server tests' `FakeGithub`) for bot token `bot-token`, project `acme/1`; `compose.e2e.yml` turns sync
-on with a 2 s poll. Control routes: `POST /_test/issues`, `GET /_test/issues/:owner/:repo/:number` (run.sh reaches
+shapes as the server tests' `FakeGithub`) for project `acme/1`; `compose.e2e.yml` turns sync
+on with a 2 s poll **as a GitHub App** (the mode customers use). `run.sh` generates an RSA key pair per run
+(`openssl genpkey`, in a temp dir removed on exit) and mounts it into the app (`/run/intercom-secrets/github-app.pem`)
+and the fake. The fake serves `GET /app`, `GET /orgs|users/:owner/installation` and `POST /app/installations/:id/access_tokens`,
+verifies the App JWT (RS256, claims) against the public key, issues 1-hour installation tokens and accepts only those on
+`/graphql` and `/repos`. Before the card flow, `docker compose exec app node src/github-check.ts` must exit 0 and the
+app log must contain `github check: identity: app`. Control routes: `POST /_test/issues`, `GET /_test/issues/:owner/:repo/:number` (run.sh reaches
 them with `compose exec`). The waker's agent command is `INTERCOM_HARNESS_CMD_CLAUDE_CODE=node e2e/fake-agent.mjs`,
 so no real Claude starts. Steps, on machine-a with a local git repo registered as `acme/widgets`:
 
@@ -50,7 +55,7 @@ The script kills and removes that second terminal too (found from the board), an
 ## Prerequisites
 
 - Docker with the compose plugin; ports 80 and 443 free on this computer.
-- `hc` (herdr-core) running, plus `node` (>= 18), `jq`, `curl`.
+- `hc` (herdr-core) running, plus `node` (>= 18), `jq`, `curl`, `openssl`.
 - Network access for the first run (it builds the app image and pulls `caddy`, `postgres` and `node` images).
 
 ## Running

@@ -52,7 +52,7 @@ test('config: sync settings load with defaults', () => {
     DATABASE_URL: 'x', INTERCOM_GITHUB_ORG: 'acme',
     INTERCOM_GITHUB_BOT_TOKEN: 'tok', INTERCOM_GITHUB_PROJECT_OWNER: 'acme', INTERCOM_GITHUB_PROJECT_NUMBER: '7',
   });
-  assert.deepEqual(c.sync, { token: 'tok', projectOwner: 'acme', projectNumber: 7, pollSeconds: 30 });
+  assert.deepEqual(c.sync, { auth: { kind: 'token', token: 'tok' }, projectOwner: 'acme', projectNumber: 7, pollSeconds: 30 });
 });
 
 test('config: partial sync settings throw and name the missing variables', () => {

@@ -1,3 +1,5 @@
 node_modules/
 .env
 .superpowers/
+deploy/secrets/*
+!deploy/secrets/.gitkeep

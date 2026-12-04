@@ -1,3 +1,10 @@
+import fs from 'node:fs';
+import { createPrivateKey } from 'node:crypto';
+
+export type SyncAuth =
+  | { kind: 'token'; token: string }
+  | { kind: 'app'; appId: string; privateKeyPem: string; installationId: number | null };
+
 export type Config = {
   databaseUrl: string;
   port: number;
@@ -7,7 +14,7 @@ export type Config = {
   defaultRepo: string | null;
   staleMinutes: number;
   agentGoneMinutes: number;
-  sync: null | { token: string; projectOwner: string; projectNumber: number; pollSeconds: number };
+  sync: null | { auth: SyncAuth; projectOwner: string; projectNumber: number; pollSeconds: number };
 };
 
 function num(v: string | undefined, def: number, name: string): number {
@@ -25,19 +32,7 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
   if (!githubOrg && allowedUsers.length === 0) {
     throw new Error('Set INTERCOM_GITHUB_ORG and/or INTERCOM_ALLOWED_USERS: at least one is required');
   }
-  const syncVars = ['INTERCOM_GITHUB_BOT_TOKEN', 'INTERCOM_GITHUB_PROJECT_OWNER', 'INTERCOM_GITHUB_PROJECT_NUMBER'];
-  const setVars = syncVars.filter((k) => env[k]);
-  let sync: Config['sync'] = null;
-  if (setVars.length > 0) {
-    const missing = syncVars.filter((k) => !env[k]);
-    if (missing.length > 0) throw new Error(`GitHub sync is partially configured; missing ${missing.join(', ')}`);
-    sync = {
-      token: env.INTERCOM_GITHUB_BOT_TOKEN!,
-      projectOwner: env.INTERCOM_GITHUB_PROJECT_OWNER!,
-      projectNumber: num(env.INTERCOM_GITHUB_PROJECT_NUMBER, 0, 'INTERCOM_GITHUB_PROJECT_NUMBER'),
-      pollSeconds: num(env.INTERCOM_SYNC_POLL_SECONDS, 30, 'INTERCOM_SYNC_POLL_SECONDS'),
-    };
-  }
+  const sync = loadSync(env);
   return {
     databaseUrl,
     port: num(env.PORT, 8080, 'PORT'),
@@ -48,5 +43,57 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     staleMinutes: num(env.INTERCOM_STALE_MINUTES, 15, 'INTERCOM_STALE_MINUTES'),
     agentGoneMinutes: num(env.INTERCOM_AGENT_GONE_MINUTES, 10, 'INTERCOM_AGENT_GONE_MINUTES'),
     sync,
+  };
+}
+
+function loadSync(env: Record<string, string | undefined>): Config['sync'] {
+  const project = ['INTERCOM_GITHUB_PROJECT_OWNER', 'INTERCOM_GITHUB_PROJECT_NUMBER'];
+  const appVars = ['INTERCOM_GITHUB_APP_ID', 'INTERCOM_GITHUB_APP_PRIVATE_KEY_FILE'];
+  const hasToken = !!env.INTERCOM_GITHUB_BOT_TOKEN;
+  const hasApp = appVars.some((k) => env[k]);
+  const anySet = hasToken || hasApp || !!env.INTERCOM_GITHUB_APP_INSTALLATION_ID || project.some((k) => env[k]);
+  if (!anySet) return null;
+  if (hasToken && hasApp) {
+    throw new Error('Set either INTERCOM_GITHUB_BOT_TOKEN or INTERCOM_GITHUB_APP_ID (with INTERCOM_GITHUB_APP_PRIVATE_KEY_FILE), not both');
+  }
+  if (hasApp) {
+    const missingApp = appVars.filter((k) => !env[k]);
+    if (missingApp.length > 0) throw new Error(`GitHub App is partially configured; missing ${missingApp.join(', ')}`);
+  }
+  const needed = [...project, ...(hasToken || hasApp ? [] : ['INTERCOM_GITHUB_BOT_TOKEN or INTERCOM_GITHUB_APP_ID'])];
+  const missing = needed.filter((k) => !env[k]);
+  if (missing.length > 0) throw new Error(`GitHub sync is partially configured; missing ${missing.join(', ')}`);
+
+  let auth: SyncAuth;
+  if (hasToken) {
+    auth = { kind: 'token', token: env.INTERCOM_GITHUB_BOT_TOKEN! };
+  } else {
+    const file = env.INTERCOM_GITHUB_APP_PRIVATE_KEY_FILE!;
+    let pem: string;
+    try {
+      pem = fs.readFileSync(file, 'utf8');
+    } catch (e) {
+      throw new Error(`INTERCOM_GITHUB_APP_PRIVATE_KEY_FILE: cannot read ${file} (${(e as NodeJS.ErrnoException).code ?? 'error'})`);
+    }
+    try {
+      createPrivateKey(pem);
+    } catch {
+      throw new Error(`INTERCOM_GITHUB_APP_PRIVATE_KEY_FILE: ${file} is not a valid private key`);
+    }
+    let installationId: number | null = null;
+    const raw = env.INTERCOM_GITHUB_APP_INSTALLATION_ID;
+    if (raw) {
+      installationId = Number(raw);
+      if (!Number.isInteger(installationId) || installationId <= 0) {
+        throw new Error('INTERCOM_GITHUB_APP_INSTALLATION_ID must be a positive integer');
+      }
+    }
+    auth = { kind: 'app', appId: env.INTERCOM_GITHUB_APP_ID!, privateKeyPem: pem, installationId };
+  }
+  return {
+    auth,
+    projectOwner: env.INTERCOM_GITHUB_PROJECT_OWNER!,
+    projectNumber: num(env.INTERCOM_GITHUB_PROJECT_NUMBER, 0, 'INTERCOM_GITHUB_PROJECT_NUMBER'),
+    pollSeconds: num(env.INTERCOM_SYNC_POLL_SECONDS, 30, 'INTERCOM_SYNC_POLL_SECONDS'),
   };
 }

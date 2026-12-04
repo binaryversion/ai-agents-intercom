@@ -1,6 +1,8 @@
 import type { Config } from './config.ts';
+import { createTokenSource, type TokenSource } from './github-auth.ts';
 
-export type GhError = Error & { kind: 'retry' | 'fatal'; status: number; retryAfterMs: number | null };
+/** `credential`: the GitHub App credential or installation is at fault (not the call), so queued work should wait, not fail. */
+export type GhError = Error & { kind: 'retry' | 'fatal'; status: number; retryAfterMs: number | null; credential?: true };
 
 export type ProjectItem = {
   itemId: string; projectId: string; issueNodeId: string; repo: string; number: number; title: string; body: string;
@@ -15,7 +17,7 @@ export type Github = {
   statusField(): Promise<{ projectId: string; fieldId: string; options: Record<string, string> }>;
 };
 
-function ghError(kind: 'retry' | 'fatal', status: number, message: string, retryAfterMs: number | null = null): GhError {
+export function ghError(kind: 'retry' | 'fatal', status: number, message: string, retryAfterMs: number | null = null): GhError {
   return Object.assign(new Error(message), { kind, status, retryAfterMs });
 }
 
@@ -29,7 +31,7 @@ function retryAfter(h: Headers): number | null {
   return null;
 }
 
-function classify(res: Response, what: string, detail: string): GhError {
+export function classify(res: Response, what: string, detail: string): GhError {
   const msg = `GitHub ${what}: HTTP ${res.status}${detail ? ` ${detail}` : ''}`;
   // secondary rate limits may come with neither header; their message says so
   const limited = res.headers.get('x-ratelimit-remaining') === '0' || res.headers.has('retry-after') || /rate limit/i.test(detail);
@@ -78,20 +80,33 @@ type ItemsPage = {
   } };
 };
 
-export function createGithub(config: Config, fetchFn: typeof fetch, opts: { timeoutMs?: number } = {}): Github {
+export function createGithub(config: Config, fetchFn: typeof fetch, opts: { timeoutMs?: number; tokens?: TokenSource } = {}): Github {
   const timeoutMs = opts.timeoutMs ?? 30_000;
   const sync = config.sync;
   if (!sync) throw new Error('createGithub requires GitHub sync to be configured');
+  const tokens = opts.tokens ?? createTokenSource(config, fetchFn, { timeoutMs });
   const base = config.githubApiUrl;
   let statusCache: { projectId: string; fieldId: string; options: Record<string, string> } | null = null;
 
   async function call(what: string, method: string, url: string, body: object | undefined): Promise<unknown> {
+    const token = await tokens.token();
+    try {
+      return await send(what, method, url, body, token);
+    } catch (e) {
+      // App mode: an installation token GitHub no longer accepts is replaced once; bot mode never retries
+      if (tokens.mode !== 'app' || (e as GhError).status !== 401) throw e;
+      tokens.invalidate(token);
+      return await send(what, method, url, body, await tokens.token());
+    }
+  }
+
+  async function send(what: string, method: string, url: string, body: object | undefined, token: string): Promise<unknown> {
     let res: Response;
     try {
       res = await fetchFn(url, {
         method,
         headers: {
-          authorization: `Bearer ${sync!.token}`,
+          authorization: `Bearer ${token}`,
           accept: 'application/vnd.github+json',
           'user-agent': 'intercom-server',
           'x-github-api-version': '2022-11-28',

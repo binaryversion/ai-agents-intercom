@@ -12,7 +12,7 @@ const REPO = 'acme/api';
 const TASK = `${REPO}#142`;
 before(async () => {
   app = await startTestApp({ defaultRepo: REPO });
-  app.config.sync = { token: app.github.botToken, projectOwner: 'acme', projectNumber: 1, pollSeconds: 30 };
+  app.config.sync = { auth: { kind: 'token', token: app.github.botToken }, projectOwner: 'acme', projectNumber: 1, pollSeconds: 30 };
   gh = createGithub(app.config, fetch);
   app.github.addUser('gh-ana', 'ana', { member: true });
 });

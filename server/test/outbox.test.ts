@@ -1,6 +1,6 @@
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { startTestApp, resetDb } from './helpers.ts';
+import { startTestApp, resetDb, testKeyPair } from './helpers.ts';
 import { createGithub } from '../src/github.ts';
 import { syncOnce } from '../src/sync.ts';
 import { outboxOnce, enqueueStatus, enqueueLabel, setComment, appendComment, enqueueBody } from '../src/outbox.ts';
@@ -12,7 +12,7 @@ const ID = (n: number) => `${REPO}#${n}`;
 
 before(async () => {
   t = await startTestApp();
-  t.config.sync = { token: t.github.botToken, projectOwner: 'acme', projectNumber: 1, pollSeconds: 30 };
+  t.config.sync = { auth: { kind: 'token', token: t.github.botToken }, projectOwner: 'acme', projectNumber: 1, pollSeconds: 30 };
   gh = createGithub(t.config, fetch);
 });
 after(async () => { await t.close(); });
@@ -167,4 +167,52 @@ test('outbox: a 403 secondary rate limit is retried, not failed', async () => {
   assert.equal(r.state, 'pending');
   assert.equal(r.attempts, 1);
   assert.equal((await t.db.query('SELECT warning FROM cards WHERE task = $1', [ID(1)])).rows[0].warning, null);
+});
+
+test('outbox: App mode comment is created, and after a crash the marker search edits it, not duplicates', async () => {
+  t.github.useApp(testKeyPair().publicKeyPem);
+  t.github.installations = [{ id: 777, account: 'acme', accountType: 'Organization', permissions: { issues: 'write' } }];
+  try {
+    const config = { ...t.config, sync: { ...t.config.sync!, auth: { kind: 'app' as const, appId: '12345', privateKeyPem: testKeyPair().privateKeyPem, installationId: null } } };
+    const app = createGithub(config, fetch);
+    t.github.addIssue({ repo: REPO, number: 1, title: 'T', body: 'b', assignees: ['ana'], status: 'Backlog' });
+    await syncOnce(t.db, app, config);
+    await tx((c) => setComment(c, ID(1), 'start:#1', '**x**\nfirst'));
+    await outboxOnce(t.db, app);
+    assert.equal(t.github.comments(REPO, 1).length, 1);
+    await t.db.query("UPDATE gh_comments SET comment_id = NULL, body = '**x**\nedited' WHERE key = 'start:#1'");
+    await t.db.query("INSERT INTO outbox(task, op, args) VALUES ($1, 'comment_upsert', '{\"key\":\"start:#1\"}')", [ID(1)]);
+    await outboxOnce(t.db, app);
+    const all = t.github.comments(REPO, 1);
+    assert.equal(all.length, 1);
+    assert.match(all[0].body, /edited/);
+    assert.equal(t.github.mints, 1);
+  } finally { t.github.app = null; t.github.installations = []; t.github.mints = 0; }
+});
+
+test('outbox: a GitHub App credential failure keeps the row pending, backs off and warns nothing', async (tc) => {
+  await seed(); // with the bot client, before the fake switches to App mode
+  t.github.useApp(testKeyPair().publicKeyPem);
+  t.github.installations = []; // App not installed: the mint is a fatal credential error
+  const lines: string[] = [];
+  tc.mock.method(console, 'error', (...a: unknown[]) => { lines.push(a.join(' ')); });
+  try {
+    const config = { ...t.config, sync: { ...t.config.sync!, auth: { kind: 'app' as const, appId: '12345', privateKeyPem: testKeyPair().privateKeyPem, installationId: null } } };
+    const app = createGithub(config, fetch);
+    await tx((c) => enqueueLabel(c, ID(1), 'needs-you', true));
+    await outboxOnce(t.db, app);
+    const [r] = await rows();
+    assert.equal(r.state, 'pending');
+    assert.equal(r.attempts, 1);
+    assert.match(r.last_error, /^GitHub App:/);
+    assert.ok(new Date(r.next_at).getTime() - Date.now() > 3000, 'backed off');
+    assert.equal((await t.db.query('SELECT warning FROM cards WHERE task = $1', [ID(1)])).rows[0].warning, null);
+    assert.ok(lines.some((l) => /credential/i.test(l) && l.includes(ID(1)) && l.includes('GitHub App:')), lines.join('\n'));
+    assert.ok(!lines.join('\n').includes('PRIVATE KEY'));
+    // the admin fixes the installation: the same row goes through
+    t.github.installations = [{ id: 777, account: 'acme', accountType: 'Organization', permissions: { issues: 'write' } }];
+    await t.db.query('UPDATE outbox SET next_at = now() WHERE id = $1', [r.id]);
+    await outboxOnce(t.db, app);
+    assert.equal((await rows())[0].state, 'done');
+  } finally { t.github.app = null; t.github.installations = []; t.github.mints = 0; }
 });

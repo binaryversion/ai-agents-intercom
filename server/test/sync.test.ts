@@ -2,7 +2,7 @@ import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
-import { startTestApp, resetDb } from './helpers.ts';
+import { startTestApp, resetDb, testKeyPair } from './helpers.ts';
 import { createGithub, type GhError } from '../src/github.ts';
 import { syncOnce, startSync, backoffMs } from '../src/sync.ts';
 
@@ -13,7 +13,7 @@ const ID = (n: number) => `${REPO}#${n}`;
 
 before(async () => {
   t = await startTestApp();
-  t.config.sync = { token: t.github.botToken, projectOwner: 'acme', projectNumber: 1, pollSeconds: 30 };
+  t.config.sync = { auth: { kind: 'token', token: t.github.botToken }, projectOwner: 'acme', projectNumber: 1, pollSeconds: 30 };
   gh = createGithub(t.config, fetch);
 });
 after(async () => { await t.close(); });
@@ -311,4 +311,16 @@ test('sync: one item that cannot be stored does not stop the others', async () =
   assert.match(String((errors[0] as unknown[])[0]), /acme\/app#1/);
   // the failed item is still seen: it is not treated as removed from the project
   assert.equal((await t.db.query('SELECT 1 FROM tasks WHERE id = $1 AND in_project = false', [ID(1)])).rowCount, 0);
+});
+
+test('sync: App mode polls through an installation token', async () => {
+  t.github.useApp(testKeyPair().publicKeyPem);
+  t.github.installations = [{ id: 777, account: 'acme', accountType: 'Organization', permissions: { issues: 'write' } }];
+  try {
+    const config = { ...t.config, sync: { ...t.config.sync!, auth: { kind: 'app' as const, appId: '12345', privateKeyPem: testKeyPair().privateKeyPem, installationId: null } } };
+    t.github.addIssue({ repo: REPO, number: 5, title: 'App', body: '', assignees: ['ana'], status: 'Ready' });
+    await syncOnce(t.db, createGithub(config, fetch), config);
+    assert.equal((await card(5)).col, 'ready');
+    assert.equal(t.github.mints, 1);
+  } finally { t.github.app = null; t.github.installations = []; t.github.mints = 0; }
 });
