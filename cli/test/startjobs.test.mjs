@@ -50,9 +50,11 @@ test('start job creates the worktree, runs the harness in it, registers and labe
   assert.equal(r.cwd, wt());
   assert.equal(r.name, 'issue-142');
   assert.match(r.name, /^[a-z0-9_-]{1,32}$/);
-  assert.deepEqual(r.cmd.slice(0, 2), ['claude', '--stand-in']);
-  assert.equal(r.cmd.length, 3);
-  assert.equal(r.cmd[2], `Work on GitHub issue ${TASK}: Add the thing.\n\nMake it so.\n\nDone target: pr-ready. You are registered with intercom on ${TASK}; use intercom status for progress, intercom ask when you need a person, intercom done when the target is reached.`);
+  // the hooks (SessionStart after /clear) re-register from INTERCOM_TASK as INTERCOM_USER
+  assert.deepEqual(r.cmd.slice(0, 5), ['env', `INTERCOM_TASK=${TASK}`, 'INTERCOM_USER=ana', 'claude', '--stand-in']);
+  assert.equal(r.cmd.length, 6);
+  assert.equal(hc.terminal((await card()).terminal).agent, 'claude-code');
+  assert.equal(r.cmd[5], `Work on GitHub issue ${TASK}: Add the thing.\n\nMake it so.\n\nDone target: pr-ready. You are registered with intercom on ${TASK}; use intercom status for progress, intercom ask when you need a person, intercom done when the target is reached.`);
   assert.equal(execFileSync('git', ['-C', wt(), 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).trim(), 'issue-142');
   const c = await card();
   assert.equal(c.col, 'running');

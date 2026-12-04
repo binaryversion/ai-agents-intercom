@@ -684,8 +684,10 @@ async function runJob(machine, job) {
   const wt = ensureWorktree(repoDir, job.number);
   const base = (process.env[bin[1]] || bin[0]).split(/\s+/).filter(Boolean);
   const name = `issue-${job.number}`.slice(0, 32); // hc run --name: 1-32 chars of [a-z0-9-_]
+  // hc run takes no environment; the harness hooks (SessionStart after /clear) re-register from these
+  const env = ['env', `INTERCOM_TASK=${job.task}`, `INTERCOM_USER=${job.owner}`];
   const run = hc(['run', '--bg', '--json', '--no-parent', '--no-notify', '--name', name, '--cwd', wt,
-    ...base, ...(job.model ? ['--model', job.model] : []), firstPrompt(job)], 60000);
+    ...env, ...base, ...(job.model ? ['--model', job.model] : []), firstPrompt(job)], 60000);
   const terminal = run.json?.address;
   if (run.code !== 0 || !terminal) throw new CliError(`hc run failed: ${run.detail}`);
   let agentId = null, token = null;

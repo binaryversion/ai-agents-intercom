@@ -71,7 +71,8 @@ if (cmd === 'ls') {
   state.runs ??= [];
   state.runs.push({ cwd: opts.cwd ?? null, name: opts.name ?? null, cmd: runCmd });
   const n = state.terminals.reduce((m, t) => Math.max(m, Number(t.address.slice(1)) || 0), 100) + 1;
-  const program = runCmd[0]?.split('/').pop();
+  // like hc, report the program `env VAR=x prog` runs, not env
+  const program = (runCmd[0] === 'env' ? runCmd.find((w, i) => i > 0 && !w.includes('=')) : runCmd[0])?.split('/').pop();
   state.terminals.push({ address: `t${n}`, agent: program === 'claude' ? 'claude-code' : program, status: 'idle', labels: {} });
   save(state);
   process.stdout.write(JSON.stringify({ address: `t${n}` }) + '\n');
