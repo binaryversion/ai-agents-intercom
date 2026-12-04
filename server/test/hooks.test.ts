@@ -258,3 +258,40 @@ test('reply to a question on a task without a card changes nothing', async () =>
   assert.equal((await rows('SELECT 1 FROM gh_comments')).length, 0);
   assert.equal((await card()).col, 'ready');
 });
+
+test('re-registering the agent of a done card keeps the card done', async () => {
+  await seed();
+  const ag = await regAgent(ana, ID(1), 't1');
+  await send(ag.token, { kind: 'status', subkind: 'done', body: 'fin' });
+  assert.equal((await card()).col, 'done');
+  await t.db.query('DELETE FROM outbox');
+  const again = await regAgent(ana, ID(1), 't1'); // the waker revives the same session after sleep
+  assert.equal(again.id, ag.id);
+  assert.equal((await card()).col, 'done');
+  await regAgent(ana, ID(1), 't2');
+  assert.equal((await card()).col, 'done');
+  assert.deepEqual(await outbox(), []);
+});
+
+test('done or a question on a card GitHub already finished posts only the comment', async () => {
+  await seed(1); await seed(2);
+  const a1 = await regAgent(ana, ID(1), 't1');
+  const a2 = await regAgent(ana, ID(2), 't2');
+  t.github.setIssue(REPO, 1, { state: 'closed' }); // closed on GitHub while its agent runs
+  t.github.setIssue(REPO, 2, { status: 'Done' });  // Status Done, issue still open
+  await syncOnce(t.db, gh, t.config);
+  assert.equal((await card(1)).col, 'done');
+  assert.equal((await card(2)).col, 'done');
+  await t.db.query('DELETE FROM outbox');
+  const d = await send(a1.token, { kind: 'status', subkind: 'done', body: 'fin' });
+  const q = await send(a1.token, { kind: 'question', body: 'still?' });
+  const q2 = await send(a2.token, { kind: 'question', body: 'more?' });
+  const d2 = await send(a2.token, { kind: 'status', subkind: 'done', body: 'fin2' });
+  for (const n of [1, 2]) {
+    assert.equal((await card(n)).col, 'done');
+    assert.deepEqual((await outbox(n)).map((o) => o.op), ['comment_upsert', 'comment_upsert'], `card ${n}`);
+  }
+  assert.match(await comment(`done:${d.id}`), /finished:\n\nfin$/);
+  assert.match(await comment(`q:${q.id}`), /asks:\n\nstill\?$/);
+  assert.ok(await comment(`q:${q2.id}`)); assert.ok(await comment(`done:${d2.id}`));
+});

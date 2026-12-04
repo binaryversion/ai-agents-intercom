@@ -88,6 +88,10 @@ async function setColumn(c: Queryable, task: string, col: Column, doneTarget: st
   if (status) await enqueueStatus(c, task, status);
 }
 
+async function hasLiveAgent(c: Queryable, task: string): Promise<boolean> {
+  return !!(await c.query("SELECT 1 FROM agents WHERE task = $1 AND state = 'active' LIMIT 1", [task])).rowCount;
+}
+
 function optString(v: unknown, name: string): string | null | undefined {
   if (v === undefined) return undefined;
   if (v === null) return null;
@@ -131,6 +135,8 @@ export async function startCard(db: Db, auth: Auth, task: string, machineId: unk
       throw new HttpError(409, 'conflict', 'a start job is already open for this card');
     }
     if (card.col !== 'ready' && card.col !== 'needs_you') throw new HttpError(409, 'conflict', `card is ${card.col}, only a ready or needs-you card can be started`);
+    // needs_you is also an agent waiting on a question; a second agent would share its worktree
+    if (await hasLiveAgent(c, task)) throw new HttpError(409, 'conflict', 'an agent is still running on this task');
     if (!machine.online) throw new HttpError(400, 'bad_request', `machine ${machine.name} is offline`);
     if (!card.repo || !(await c.query('SELECT 1 FROM machine_repos WHERE machine_id = $1 AND repo = $2', [machine.id, card.repo])).rowCount) {
       throw new HttpError(400, 'bad_request', `machine ${machine.name} has no checkout of ${card.repo}`);
@@ -154,7 +160,9 @@ export async function startCard(db: Db, auth: Auth, task: string, machineId: unk
 export async function archiveCard(db: Db, auth: Auth, task: string, defaultRepo: string | null = null): Promise<Card> {
   return db.tx(async (c) => {
     const card = await lockCard(c, auth, task);
-    if (card.col === 'running') throw new HttpError(409, 'conflict', 'card is running: stop the agent first');
+    if (await hasLiveAgent(c, task)) throw new HttpError(409, 'conflict', 'card is running: stop the agent first');
+    // a job nobody ran yet must not start an agent on an archived card
+    await c.query("UPDATE start_jobs SET state = 'failed', error = 'card archived' WHERE task = $1 AND state IN ('pending','taken')", [task]);
     await setColumn(c, task, 'archived', card.done_target);
     if (card.col === 'needs_you') await enqueueLabel(c, task, LABEL, false);
     return loadCard(c, task, defaultRepo);
@@ -166,6 +174,7 @@ export async function saveBody(db: Db, auth: Auth, task: string, body: unknown, 
   const base = typeof baseUpdatedAt === 'string' ? Date.parse(baseUpdatedAt) : NaN;
   if (Number.isNaN(base)) throw new HttpError(400, 'bad_request', 'baseUpdatedAt must be an ISO timestamp');
   return db.tx(async (c) => {
+    await c.query('SELECT 1 FROM tasks WHERE id = $1 FOR UPDATE', [task]); // tasks before cards, as the poller locks them
     const card = await lockCard(c, auth, task);
     const cur = card.gh_updated_at ? new Date(card.gh_updated_at).getTime() : null;
     if (cur !== null && cur !== base) {
@@ -195,18 +204,26 @@ async function failJob(c: Queryable, job: { id: string; task: string }, error: s
   }
 }
 
-export async function machineJobs(db: Db, machineId: string): Promise<JobInfo[]> {
-  const stale = (await db.query(
-    `SELECT id, task FROM start_jobs WHERE machine_id = $1 AND state = 'taken' AND taken_at < now() - make_interval(mins => $2)`,
-    [machineId, JOB_TIMEOUT_MINUTES],
-  )).rows;
+// a job is stale when it waited (pending) or ran (taken) longer than the timeout, e.g. its machine stopped polling
+const STALE_JOB = `((state = 'pending' AND created_at < now() - make_interval(mins => $1))
+                 OR (state = 'taken' AND taken_at < now() - make_interval(mins => $1)))`;
+
+/** Fails every stale start job (all machines), moving its card to needs_you. Run by the sweep and before handing out jobs. */
+export async function expireJobs(db: Db): Promise<number> {
+  const stale = (await db.query(`SELECT id, task FROM start_jobs WHERE ${STALE_JOB} ORDER BY id`, [JOB_TIMEOUT_MINUTES])).rows;
+  let n = 0;
   for (const j of stale) {
     await db.tx(async (c) => {
       await c.query('SELECT 1 FROM cards WHERE task = $1 FOR UPDATE', [j.task]);
-      const still = await c.query("SELECT 1 FROM start_jobs WHERE id = $1 AND state = 'taken' AND taken_at < now() - make_interval(mins => $2)", [j.id, JOB_TIMEOUT_MINUTES]);
-      if (still.rowCount) await failJob(c, j, 'start timed out');
+      const still = await c.query(`SELECT 1 FROM start_jobs WHERE id = $2 AND ${STALE_JOB} FOR UPDATE`, [JOB_TIMEOUT_MINUTES, j.id]);
+      if (still.rowCount) { await failJob(c, j, 'start timed out'); n++; }
     });
   }
+  return n;
+}
+
+export async function machineJobs(db: Db, machineId: string): Promise<JobInfo[]> {
+  await expireJobs(db);
   const r = await db.query(
     `UPDATE start_jobs j SET state = 'taken', taken_at = now()
      FROM cards c, tasks t
@@ -255,7 +272,10 @@ const STOPPED = 'agent stopped before done';
 /** Locks the task's card row; null when there is none or it is archived (hooks leave archived cards alone). */
 async function lockForHook(c: Queryable, task: string | null): Promise<any | null> {
   if (!task) return null;
-  const card = (await c.query('SELECT task, col, done_target, warning FROM cards WHERE task = $1 FOR UPDATE', [task])).rows[0];
+  const card = (await c.query(
+    'SELECT c.task, c.col, c.done_target, c.warning, t.issue_state FROM cards c JOIN tasks t ON t.id = c.task WHERE c.task = $1 FOR UPDATE OF c',
+    [task],
+  )).rows[0];
   return card && card.col !== 'archived' ? card : null;
 }
 
@@ -287,8 +307,10 @@ export async function onMessage(c: Queryable, msg: HookMsg): Promise<void> {
     return;
   }
   if (!msg.fromAgent) return;
+  // GitHub finished it (issue closed, or the card is done): the agent's word becomes a comment, nothing more
+  const finished = card.col === 'done' || card.issue_state === 'closed';
   if (msg.kind === 'question' || msg.kind === 'request') {
-    if (card.col !== 'needs_you') {
+    if (!finished && card.col !== 'needs_you') {
       await setColumn(c, task, 'needs_you', card.done_target);
       await enqueueLabel(c, task, LABEL, true);
     }
@@ -296,8 +318,10 @@ export async function onMessage(c: Queryable, msg: HookMsg): Promise<void> {
   } else if (msg.kind === 'status' && msg.subkind === null) {
     await setComment(c, task, `where:${task}`, `**${msg.senderLabel}**\nWhere we are:\n\n${msg.body}`);
   } else if (msg.kind === 'status' && msg.subkind === 'done') {
-    await setColumn(c, task, 'done', card.done_target);
-    if (card.col === 'needs_you') await enqueueLabel(c, task, LABEL, false);
+    if (!finished) {
+      await setColumn(c, task, 'done', card.done_target);
+      if (card.col === 'needs_you') await enqueueLabel(c, task, LABEL, false);
+    }
     await setComment(c, task, `done:${msg.id}`, `**${msg.senderLabel}** finished:\n\n${msg.body}`);
   }
 }
@@ -311,7 +335,8 @@ export async function onAgentRegistered(c: Queryable, agentId: string, task: str
     'UPDATE cards SET agent_id = $2, machine_id = $3, terminal = $4, updated_at = now() WHERE task = $1',
     [task, agentId, a.machine_id, a.terminal],
   );
-  if (card.col === 'todo' || card.col === 'ready' || card.col === 'done') {
+  // a done card stays done: the waker re-registers its agent after sleep, and that is no new work
+  if (card.col === 'todo' || card.col === 'ready') {
     await setColumn(c, task, 'running', card.done_target);
   } else if (card.col === 'needs_you' && card.warning === STOPPED) {
     // a replacement agent registered (e.g. terminal reuse marked the old one gone first)

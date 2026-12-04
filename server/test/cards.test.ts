@@ -4,6 +4,8 @@ import { startTestApp, resetDb } from './helpers.ts';
 import { createGithub } from '../src/github.ts';
 import { syncOnce } from '../src/sync.ts';
 import { outboxOnce } from '../src/outbox.ts';
+import { sweepOnce } from '../src/sweep.ts';
+import pg from 'pg';
 
 let t: Awaited<ReturnType<typeof startTestApp>>;
 let gh: ReturnType<typeof createGithub>;
@@ -150,13 +152,25 @@ test('body save with current base enqueues set_body', async () => {
   assert.equal((await api(`/cards/${enc(1)}/body`, { method: 'PATCH', body: JSON.stringify({ body: 1, baseUpdatedAt: issue.updatedAt }) }, ana)).status, 400);
 });
 
-test('archive moves a card to archived and refuses a live one', async () => {
+test('archive moves a card to archived and refuses one whose agent is running', async () => {
   await seed();
   const c = (await (await post(`/cards/${enc(1)}/archive`, {}, ana)).json()) as any;
   assert.equal(c.column, 'archived');
   assert.deepEqual(await outbox(), []);
   await seed(2); await approve(2); await start(2);
-  assert.equal((await post(`/cards/${enc(2)}/archive`, {}, ana)).status, 409);
+  await post('/agents', { task: ID(2), machineId, terminal: 't7', harness: 'claude-code' }, ana);
+  const r = await post(`/cards/${enc(2)}/archive`, {}, ana);
+  assert.equal(r.status, 409);
+  assert.match(((await r.json()) as any).error.message, /stop the agent first/);
+});
+
+test('archive: a running card with no live agent can be archived and its open job is cancelled', async () => {
+  await seed(); await approve(); await start(); // job pending, nothing registered
+  const r = await post(`/cards/${enc(1)}/archive`, {}, ana);
+  assert.equal(r.status, 200);
+  assert.equal(((await r.json()) as any).column, 'archived');
+  assert.deepEqual(await rows('SELECT state, error FROM start_jobs'), [{ state: 'failed', error: 'card archived' }]);
+  assert.deepEqual(((await (await api(`/machines/${machineId}/jobs`, {}, machineTok)).json()) as any).jobs, []);
 });
 
 test('archive: a needs_you card can be archived and loses the needs-you label', async () => {
@@ -224,4 +238,85 @@ test('card routes answer sync_off when sync is not configured', async () => {
       assert.equal(((await r.json()) as any).error.code, 'sync_off');
     }
   } finally { t.config.sync = saved; }
+});
+
+test('start is refused while an agent on the task is still active (needs_you question, or after a start timeout)', async () => {
+  await seed(); await approve(); await start();
+  const job = (((await (await api(`/machines/${machineId}/jobs`, {}, machineTok)).json()) as any).jobs[0]);
+  const reg = (await (await post('/agents', { task: ID(1), machineId, terminal: 't7', harness: 'claude-code' }, ana)).json()) as any;
+  assert.equal((await post(`/jobs/${job.id}/ack`, { ok: true, terminal: 't7', agentId: reg.id }, machineTok)).status, 204);
+  assert.equal((await post('/messages', { clientId: 'q1', kind: 'question', body: 'which db?' }, reg.token)).status, 201);
+  assert.equal((await card()).col, 'needs_you');
+  const r = await start();
+  assert.equal(r.status, 409);
+  const e = ((await r.json()) as any).error;
+  assert.equal(e.code, 'conflict'); assert.equal(e.message, 'an agent is still running on this task');
+  assert.equal((await rows('SELECT 1 FROM start_jobs')).length, 1);
+  await api(`/agents/${reg.id}`, { method: 'DELETE' }, reg.token);
+  assert.equal((await start()).status, 200);
+
+  // the start timed out, but the agent did register
+  await seed(2); await approve(2); await start(2);
+  await api(`/machines/${machineId}/jobs`, {}, machineTok);
+  await post('/agents', { task: ID(2), machineId, terminal: 't8', harness: 'claude-code' }, ana);
+  await t.db.query("UPDATE start_jobs SET taken_at = now() - interval '11 minutes' WHERE task = $1", [ID(2)]);
+  await api(`/machines/${machineId}/jobs`, {}, machineTok);
+  assert.equal((await card(2)).col, 'needs_you');
+  assert.equal((await start(2)).status, 409);
+});
+
+test('jobs: pending and taken jobs expire globally after 10 minutes (sweep) and the card can be started again', async () => {
+  await seed(1); await approve(1); await start(1);
+  await api(`/machines/${machineId}/jobs`, {}, machineTok); // job 1 taken; the machine then stops polling
+  await seed(2); await approve(2); await start(2);           // job 2 stays pending
+  await t.db.query("UPDATE start_jobs SET created_at = now() - interval '11 minutes', taken_at = CASE WHEN taken_at IS NULL THEN NULL ELSE now() - interval '11 minutes' END");
+  await sweepOnce(t.db, t.config);
+  for (const n of [1, 2]) {
+    const c = await card(n);
+    assert.equal(c.col, 'needs_you', `card ${n}`); assert.equal(c.warning, 'start timed out');
+    assert.ok((await outbox(n)).some((o) => o.op === 'add_label'));
+  }
+  assert.deepEqual((await rows('SELECT DISTINCT state FROM start_jobs')).map((x) => x.state), ['failed']);
+  assert.equal((await start(1)).status, 200);
+  // a fresh job is not expired
+  await sweepOnce(t.db, t.config);
+  assert.equal((await card(1)).col, 'running');
+});
+
+test('body save: a poll that lands before the outbox sends cannot leave the card on the old body', async () => {
+  const issue = await seed();
+  const r = await api(`/cards/${enc(1)}/body`, { method: 'PATCH', body: JSON.stringify({ body: 'mine', baseUpdatedAt: issue.updatedAt }) }, ana);
+  assert.equal(r.status, 200);
+  t.github.setIssue(REPO, 1, { title: 'T1 renamed' }); // a GitHub edit before the outbox runs
+  await syncOnce(t.db, gh, t.config);                // applies GitHub's (pre-save) body
+  await outboxOnce(t.db, gh);
+  assert.equal(issue.body, 'mine');
+  await syncOnce(t.db, gh, t.config);
+  assert.equal((await rows('SELECT body FROM tasks WHERE id = $1', [ID(1)]))[0].body, 'mine');
+});
+
+test('body save locks the task row before the card row (same order as the poller)', async () => {
+  const issue = await seed();
+  const holder = new pg.Client({ connectionString: t.config.databaseUrl });
+  const probe = new pg.Client({ connectionString: t.config.databaseUrl });
+  await holder.connect(); await probe.connect();
+  try {
+    await holder.query('BEGIN');
+    await holder.query('SELECT 1 FROM tasks WHERE id = $1 FOR UPDATE', [ID(1)]); // as the poller does first
+    const saving = api(`/cards/${enc(1)}/body`, { method: 'PATCH', body: JSON.stringify({ body: 'mine', baseUpdatedAt: issue.updatedAt }) }, ana);
+    let waiting = false;
+    for (let i = 0; i < 200 && !waiting; i++) {
+      waiting = ((await probe.query("SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()")).rowCount ?? 0) > 0;
+      if (!waiting) await new Promise((res) => setTimeout(res, 10));
+    }
+    assert.ok(waiting, 'the save waits on the task lock');
+    await probe.query('BEGIN');
+    const cardLock = await probe.query('SELECT 1 FROM cards WHERE task = $1 FOR UPDATE NOWAIT', [ID(1)]).then(() => 'free', (e) => e.code);
+    await probe.query('ROLLBACK');
+    assert.equal(cardLock, 'free', 'the save must not hold the card row while it waits for the task row');
+    await holder.query('ROLLBACK');
+    assert.equal((await saving).status, 200);
+  } finally {
+    await holder.end(); await probe.end();
+  }
 });
