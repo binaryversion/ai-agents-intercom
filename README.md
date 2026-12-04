@@ -64,7 +64,7 @@ intercom done "Added cache; PR #57"
    an organization; recommended) or a **bot account's classic token** (projects owned by a personal account).
    Setup and the `github-check` command are in [deploy/README.md](deploy/README.md#github-project-sync).
 3. **Each developer machine** (needs `node`, `jq`, Herdr's `hc`, and Claude Code and/or Codex; `gh` logged in as
-   yourself, or pass `--token` with a GitHub token):
+   yourself, or run `intercom login --token <github-token>` after installing):
    ```bash
    git clone https://github.com/binaryversion/ai-agents-intercom.git && cd ai-agents-intercom
    bash integrations/install.sh --server https://intercom.example.com --machine <name>
