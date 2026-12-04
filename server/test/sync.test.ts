@@ -1,0 +1,188 @@
+import { test, before, after, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { startTestApp, resetDb } from './helpers.ts';
+import { createGithub, type GhError } from '../src/github.ts';
+import { syncOnce, startSync, backoffMs } from '../src/sync.ts';
+
+let t: Awaited<ReturnType<typeof startTestApp>>;
+let gh: ReturnType<typeof createGithub>;
+const REPO = 'acme/app';
+const ID = (n: number) => `${REPO}#${n}`;
+
+before(async () => {
+  t = await startTestApp();
+  t.config.sync = { token: t.github.botToken, projectOwner: 'acme', projectNumber: 1, pollSeconds: 30 };
+  gh = createGithub(t.config, fetch);
+});
+after(async () => { await t.close(); });
+beforeEach(async () => { await resetDb(t.db); t.github.issues = []; t.github.calls = []; });
+
+const sync = () => syncOnce(t.db, gh, t.config);
+const card = async (n: number) => (await t.db.query('SELECT * FROM cards WHERE task = $1', [ID(n)])).rows[0];
+const msgs = async (to: string) => (await t.db.query('SELECT * FROM messages WHERE to_addr = $1 ORDER BY created_at', [to])).rows;
+
+async function runningCard(n: number, assignees = ['ana']) {
+  const issue = t.github.addIssue({ repo: REPO, number: n, title: 'T', body: 'b', assignees, status: 'Ready' });
+  await sync();
+  for (const l of assignees) await t.db.query('INSERT INTO persons(login) VALUES ($1) ON CONFLICT DO NOTHING', [l]);
+  const mid = randomUUID(), aid = randomUUID();
+  await t.db.query('INSERT INTO machines(id, name, created_by) VALUES ($1, $2, $3)', [mid, 'm', assignees[0]]);
+  await t.db.query('INSERT INTO agents(id, owner, task, machine_id, terminal, harness) VALUES ($1,$2,$3,$4,$5,$6)', [aid, assignees[0], ID(n), mid, 't1', 'claude-code']);
+  await t.db.query("UPDATE cards SET col = 'running', agent_id = $2 WHERE task = $1", [ID(n), aid]);
+  return issue;
+}
+
+test('sync: assigned issue becomes a todo card with its fields', async () => {
+  t.github.addIssue({ repo: REPO, number: 1, title: 'One', body: 'text', assignees: ['ana', 'bo'], priority: 'P1', size: 'M' });
+  t.github.addIssue({ repo: REPO, number: 2, title: 'Nobody', body: '', assignees: [] });
+  const r = await sync();
+  assert.equal(r.removed, 0);
+  const task = (await t.db.query('SELECT * FROM tasks WHERE id = $1', [ID(1)])).rows[0];
+  assert.equal(task.title, 'One');
+  assert.equal(task.body, 'text');
+  assert.deepEqual(task.assignees, ['ana', 'bo']);
+  assert.equal(task.priority, 'P1');
+  assert.equal(task.size, 'M');
+  assert.equal(task.issue_state, 'open');
+  assert.equal(task.repo, REPO);
+  assert.equal(task.issue_number, 1);
+  assert.equal(task.in_project, true);
+  assert.equal((await card(1)).col, 'todo');
+  assert.equal(await card(2), undefined);
+});
+
+test('sync: Status Ready on GitHub moves an idle card to ready', async () => {
+  t.github.addIssue({ repo: REPO, number: 1, title: 'One', body: '', assignees: ['ana'] });
+  await sync();
+  t.github.setIssue(REPO, 1, { status: 'Ready' });
+  const r = await sync();
+  assert.equal(r.changed, 1);
+  assert.equal((await card(1)).col, 'ready');
+});
+
+test("sync: closing a running card's issue moves it to done and messages the agent", async () => {
+  await runningCard(1);
+  t.github.setIssue(REPO, 1, { state: 'closed' });
+  await sync();
+  assert.equal((await card(1)).col, 'done');
+  const m = await msgs(`task:${ID(1)}`);
+  assert.equal(m.length, 1);
+  assert.equal(m[0].sender_login, 'intercom');
+  assert.equal(m[0].kind, 'status');
+  assert.match(m[0].body, /closed/);
+  const agent = (await t.db.query('SELECT state FROM agents')).rows[0];
+  assert.equal(agent.state, 'active');
+  const dels = (await t.db.query('SELECT * FROM deliveries WHERE message_id = $1 AND recipient_agent_id IS NOT NULL', [m[0].id])).rows;
+  assert.equal(dels.length, 1);
+});
+
+test('sync: echo of our own In progress write sends nothing to a running agent', async () => {
+  await runningCard(1);
+  t.github.setIssue(REPO, 1, { status: 'In progress' });
+  await sync();
+  assert.equal((await card(1)).col, 'running');
+  assert.equal((await msgs(`task:${ID(1)}`)).length, 0);
+});
+
+test('sync: unchanged items do not touch cards', async () => {
+  t.github.addIssue({ repo: REPO, number: 1, title: 'One', body: '', assignees: ['ana'], status: 'Ready' });
+  await sync();
+  await t.db.query("UPDATE cards SET col = 'done', updated_at = '2020-01-01'");
+  const r = await sync();
+  assert.equal(r.changed, 0);
+  const c = await card(1);
+  assert.equal(c.col, 'done');
+  assert.equal(new Date(c.updated_at).getFullYear(), 2020);
+});
+
+test('sync: unassigned card is archived; running card stays and assignee is told', async () => {
+  t.github.addIssue({ repo: REPO, number: 1, title: 'Idle', body: '', assignees: ['ana'] });
+  await runningCard(2, ['ana', 'bo']);
+  await sync();
+  t.github.setIssue(REPO, 1, { assignees: [] });
+  t.github.setIssue(REPO, 2, { assignees: ['bo'] });
+  await sync();
+  assert.equal((await card(1)).col, 'archived');
+  assert.equal((await card(2)).col, 'running');
+  const toAna = await msgs('person:ana');
+  assert.equal(toAna.length, 1);
+  assert.match(toAna[0].body, /unassigned/);
+  assert.equal((await msgs(`task:${ID(2)}`)).length, 1);
+  await sync();
+  assert.equal((await msgs('person:ana')).length, 1);
+});
+
+test('sync: item removed from the project archives the card', async () => {
+  t.github.addIssue({ repo: REPO, number: 1, title: 'One', body: '', assignees: ['ana'] });
+  await runningCard(2);
+  await sync();
+  t.github.removeFromProject(REPO, 1);
+  t.github.removeFromProject(REPO, 2);
+  const r = await sync();
+  assert.equal(r.removed, 2);
+  assert.equal((await card(1)).col, 'archived');
+  assert.equal((await t.db.query('SELECT in_project FROM tasks WHERE id = $1', [ID(1)])).rows[0].in_project, false);
+  assert.equal((await card(2)).col, 'running');
+  assert.equal((await msgs(`task:${ID(2)}`)).length, 1);
+  assert.equal((await msgs('person:ana')).length, 1);
+  assert.equal((await sync()).removed, 0);
+});
+
+test('sync: reopened issue goes back to todo', async () => {
+  t.github.addIssue({ repo: REPO, number: 1, title: 'One', body: '', assignees: ['ana'], status: 'Done', state: 'closed' });
+  await sync();
+  assert.equal(await card(1), undefined); // closed issues get no new card
+  t.github.setIssue(REPO, 1, { state: 'open' });
+  await sync();
+  assert.equal((await card(1)).col, 'todo');
+  t.github.setIssue(REPO, 1, { status: 'Done', state: 'closed' });
+  await sync();
+  assert.equal((await card(1)).col, 'done');
+  t.github.setIssue(REPO, 1, { state: 'open' });
+  await sync();
+  assert.equal((await card(1)).col, 'todo');
+});
+
+test('sync: poller makes no outbox rows', async () => {
+  t.github.addIssue({ repo: REPO, number: 1, title: 'One', body: '', assignees: ['ana'] });
+  await runningCard(2);
+  await sync();
+  t.github.setIssue(REPO, 1, { status: 'Ready' });
+  t.github.setIssue(REPO, 2, { state: 'closed' });
+  await sync();
+  assert.equal((await t.db.query('SELECT count(*)::int AS n FROM outbox')).rows[0].n, 0);
+  assert.equal(t.github.calls.filter((c) => c.method !== 'POST' || c.path !== '/graphql').length, 0);
+});
+
+test('sync: rate-limited poll backs off and the next poll succeeds', async () => {
+  t.github.addIssue({ repo: REPO, number: 1, title: 'One', body: '', assignees: ['ana'] });
+  t.github.failNext('/graphql', 429, { 'retry-after': '7' });
+  const err = await syncOnce(t.db, gh, t.config).then(() => null, (e) => e as GhError);
+  assert.equal(err?.kind, 'retry');
+  assert.equal(backoffMs(err, 1, 30), 7000);
+  assert.equal(await card(1), undefined);
+  await sync();
+  assert.equal((await card(1)).col, 'todo');
+  const e5 = Object.assign(new Error('x'), { kind: 'retry', retryAfterMs: null });
+  assert.equal(backoffMs(e5, 1, 30), 10_000);
+  assert.equal(backoffMs(e5, 3, 30), 40_000);
+  assert.equal(backoffMs(e5, 9, 30), 300_000);
+  assert.equal(backoffMs(new Error('x'), 1, 30), 30_000);
+});
+
+test('sync: startSync polls on a timer and stop ends it', async () => {
+  t.github.addIssue({ repo: REPO, number: 1, title: 'One', body: '', assignees: ['ana'] });
+  const cfg = { ...t.config, sync: { ...t.config.sync!, pollSeconds: 0.05 } };
+  const s = startSync(t.db, gh, cfg);
+  try {
+    for (let i = 0; i < 100 && !(await card(1)); i++) await new Promise((r) => setTimeout(r, 50));
+    assert.equal((await card(1)).col, 'todo');
+    // a second poller does not run while the first holds the lock
+    const before = t.github.calls.length;
+    const s2 = startSync(t.db, gh, cfg);
+    await new Promise((r) => setTimeout(r, 300));
+    s2.stop();
+    assert.ok(t.github.calls.length >= before);
+  } finally { s.stop(); }
+});

@@ -1,0 +1,169 @@
+import pg from 'pg';
+import type { Db } from './db.ts';
+import type { Config } from './config.ts';
+import type { Github, GhError, ProjectItem } from './github.ts';
+import { columnFromGithub, type Column } from './mapping.ts';
+import { HttpError, type Auth } from './http.ts';
+import { sendMessage } from './messages.ts';
+import { normalizeTask } from './tasks.ts';
+
+const SYSTEM: Auth = { kind: 'person', login: 'intercom' };
+const LOCK_KEY = 727275;
+const LIVE: Column[] = ['running', 'needs_you'];
+
+type Notice = { to: string; task: string; key: string; body: string };
+
+// Server-originated notices go through sendMessage as sender `intercom`; the clientId is derived from the
+// change that caused the notice, so a repeated poll cannot send it twice.
+async function deliver(db: Db, notices: Notice[]): Promise<void> {
+  for (const n of notices) {
+    try {
+      await sendMessage(db, SYSTEM, { clientId: `sync:${n.key}`, to: n.to, kind: 'status', body: n.body, task: n.task });
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 404) continue; // the person is not registered here
+      throw e;
+    }
+  }
+}
+
+function lostAssignee(task: string, login: string, display: string, key: string): Notice[] {
+  return [
+    { to: `person:${login}`, task, key: `${key}:p:${login}`, body: `You were unassigned from ${display} on GitHub. Its agent keeps running; the card stays as it is.` },
+    { to: `task:${task}`, task, key: `${key}:t:${login}`, body: `${login} was unassigned from ${display} on GitHub. You were not stopped.` },
+  ];
+}
+
+async function applyItem(db: Db, item: ProjectItem): Promise<{ changed: boolean; notices: Notice[] }> {
+  const task = normalizeTask(`${item.repo}#${item.number}`, null);
+  const display = `${item.repo}#${item.number}`;
+  const at = new Date(item.updatedAt);
+  return db.tx(async (c) => {
+    await c.query('INSERT INTO tasks(id) VALUES ($1) ON CONFLICT DO NOTHING', [task]);
+    const t = (await c.query('SELECT gh_updated_at, issue_state, status, assignees FROM tasks WHERE id = $1 FOR UPDATE', [task])).rows[0];
+    const card = (await c.query(
+      'SELECT c.col, c.agent_id, (a.state = \'active\') AS agent_active FROM cards c LEFT JOIN agents a ON a.id = c.agent_id WHERE c.task = $1 FOR UPDATE OF c',
+      [task],
+    )).rows[0];
+    const unchanged = t.gh_updated_at && new Date(t.gh_updated_at).getTime() === at.getTime();
+    if (unchanged && (card || item.state === 'closed' || item.assignees.length === 0)) {
+      await c.query('UPDATE tasks SET in_project = true WHERE id = $1', [task]);
+      return { changed: false, notices: [] };
+    }
+    await c.query(
+      `UPDATE tasks SET repo=$2, issue_number=$3, issue_node_id=$4, item_id=$5, title=$6, body=$7, assignees=$8, status=$9,
+         priority=$10, size=$11, issue_state=$12, gh_updated_at=$13, in_project=true WHERE id=$1`,
+      [task, item.repo, item.number, item.issueNodeId, item.itemId, item.title, item.body, item.assignees, item.status, item.priority, item.size, item.state, at.toISOString()],
+    );
+    const notices: Notice[] = [];
+    const key = `${task}@${at.toISOString()}`;
+    if (!card) {
+      if (item.state === 'open' && item.assignees.length > 0) {
+        const { col } = columnFromGithub(null, { status: item.status, state: item.state }, (t.issue_state as 'open' | 'closed' | null) ?? null);
+        await c.query('INSERT INTO cards(task, col) VALUES ($1, $2) ON CONFLICT DO NOTHING', [task, col]);
+      }
+      return { changed: true, notices };
+    }
+    const cur = card.col as Column;
+    const next = columnFromGithub(cur, { status: item.status, state: item.state }, (t.issue_state as 'open' | 'closed' | null) ?? null);
+    let col = next.col;
+    if (item.assignees.length === 0 && !LIVE.includes(cur)) col = 'archived';
+    const statusMoved = t.status !== item.status || t.issue_state !== item.state; // not for title/body/assignee edits
+    if (next.tellAgent && statusMoved && card.agent_active) notices.push({ to: `task:${task}`, task, key: `${key}:gh`, body: next.tellAgent });
+    if (LIVE.includes(cur)) {
+      for (const login of (t.assignees as string[]).filter((l) => !item.assignees.includes(l))) notices.push(...lostAssignee(task, login, display, key));
+    }
+    if (col !== cur) await c.query('UPDATE cards SET col = $2, updated_at = now() WHERE task = $1', [task, col]);
+    return { changed: true, notices };
+  });
+}
+
+export async function syncOnce(db: Db, gh: Github, _config?: Config): Promise<{ changed: number; removed: number }> {
+  const items = await gh.projectItems();
+  let changed = 0;
+  const seen: string[] = [];
+  for (const item of items) {
+    const r = await applyItem(db, item);
+    seen.push(normalizeTask(`${item.repo}#${item.number}`, null));
+    if (r.changed) changed++;
+    await deliver(db, r.notices);
+  }
+
+  const gone = await db.tx(async (c) => {
+    const rows = (await c.query(
+      `UPDATE tasks SET in_project = false WHERE in_project AND id <> ALL($1::text[]) RETURNING id, repo, issue_number, assignees`,
+      [seen],
+    )).rows;
+    const notices: Notice[] = [];
+    for (const t of rows) {
+      const card = (await c.query('SELECT col FROM cards WHERE task = $1 FOR UPDATE', [t.id])).rows[0];
+      if (!card) continue;
+      if (LIVE.includes(card.col)) {
+        const key = `${t.id}:removed:${Date.now()}`;
+        const body = `${t.repo}#${t.issue_number} was removed from the GitHub Project. Its card stays ${card.col === 'running' ? 'running' : 'needs you'}; you were not stopped.`;
+        notices.push({ to: `task:${t.id}`, task: t.id, key: `${key}:t`, body });
+        for (const login of t.assignees as string[]) notices.push({ to: `person:${login}`, task: t.id, key: `${key}:p:${login}`, body });
+      } else if (card.col !== 'archived') {
+        await c.query("UPDATE cards SET col = 'archived', updated_at = now() WHERE task = $1", [t.id]);
+      }
+    }
+    return { removed: rows.length, notices };
+  });
+  await deliver(db, gone.notices);
+  return { changed, removed: gone.removed };
+}
+
+/** Delay before the next poll after a failure: GitHub's retry-after, else min(2^attempts x 5 s, 300 s). */
+export function backoffMs(err: unknown, attempts: number, pollSeconds: number): number {
+  const e = err as Partial<GhError>;
+  if (e?.kind !== 'retry') return pollSeconds * 1000;
+  return e.retryAfterMs ?? Math.min(2 ** attempts * 5, 300) * 1000;
+}
+
+export function startSync(db: Db, gh: Github, config: Config): { stop(): void } {
+  const pollMs = (config.sync?.pollSeconds ?? 30) * 1000;
+  let stopped = false;
+  let timer: NodeJS.Timeout | undefined;
+  let lock: pg.Client | null = null;
+  let attempts = 0;
+
+  // The lock lives on its own connection, so it is released if this process dies.
+  const hasLock = async (): Promise<boolean> => {
+    if (lock) return true;
+    const cl = new pg.Client({ connectionString: config.databaseUrl });
+    cl.on('error', () => { if (lock === cl) lock = null; });
+    try {
+      await cl.connect();
+      const ok = (await cl.query('SELECT pg_try_advisory_lock($1) AS ok', [LOCK_KEY])).rows[0].ok;
+      if (!ok) { await cl.end(); return false; }
+      lock = cl;
+      return true;
+    } catch (e) {
+      await cl.end().catch(() => {});
+      throw e;
+    }
+  };
+
+  const tick = async () => {
+    let delay = pollMs;
+    try {
+      if (await hasLock()) {
+        await syncOnce(db, gh, config);
+        attempts = 0;
+      }
+    } catch (e) {
+      attempts++;
+      delay = backoffMs(e, attempts, config.sync?.pollSeconds ?? 30);
+      console.error('github sync failed', (e as Error).message);
+    }
+    if (!stopped) { timer = setTimeout(tick, delay); timer.unref(); }
+  };
+  timer = setTimeout(tick, 0);
+  return {
+    stop() {
+      stopped = true;
+      clearTimeout(timer);
+      const l = lock; lock = null;
+      l?.end().catch(() => {});
+    },
+  };
+}
