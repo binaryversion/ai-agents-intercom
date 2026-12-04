@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { loadConfig, type Config } from '../src/config.ts';
 import { checkGithub } from '../src/github-check.ts';
 import { FakeGithub, STATUS_OPTIONS, testKeyPair } from './helpers.ts';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 let gh: FakeGithub;
 before(async () => { gh = new FakeGithub(); await gh.start(); });
@@ -126,4 +126,45 @@ test('check: run directly with sync off prints the line and exits 1', () => {
   });
   assert.equal(r.status, 1);
   assert.match(r.stdout, /GitHub sync is not configured/);
+});
+
+/** Runs `node src/github-check.ts` without blocking this process, so FakeGithub can answer. */
+function runCheck(env: Record<string, string>): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const p = spawn(process.execPath, ['src/github-check.ts'], {
+      cwd: new URL('..', import.meta.url), env: { PATH: process.env.PATH, DATABASE_URL: 'postgres://x', INTERCOM_ALLOWED_USERS: 'ana', ...env },
+    });
+    let stdout = '', stderr = '';
+    p.stdout.on('data', (d) => { stdout += d; });
+    p.stderr.on('data', (d) => { stderr += d; });
+    p.on('close', (status) => resolve({ status, stdout, stderr }));
+  });
+}
+
+const directEnv = () => ({
+  INTERCOM_GITHUB_API_URL: gh.url, INTERCOM_GITHUB_BOT_TOKEN: gh.botToken,
+  INTERCOM_GITHUB_PROJECT_OWNER: 'acme', INTERCOM_GITHUB_PROJECT_NUMBER: '1',
+});
+
+test('check: run directly with no problems prints the lines and exits 0', async () => {
+  const r = await runCheck(directEnv());
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /identity: bot intercom-bot/);
+  assert.match(r.stdout, /status options: ok/);
+});
+
+test('check: run directly with a problem prints PROBLEM and exits 1', async () => {
+  gh.statusOptions = ['Backlog', 'Done'];
+  const r = await runCheck(directEnv());
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /PROBLEM Status option missing: Ready/);
+});
+
+test('check: run directly with an invalid configuration prints one line, no stack, exits 1', async () => {
+  const r = await runCheck({ ...directEnv(), INTERCOM_GITHUB_APP_ID: '1' });
+  assert.equal(r.status, 1);
+  const out = (r.stdout + r.stderr).trim();
+  assert.match(out, /INTERCOM_GITHUB_/);
+  assert.equal(out.split('\n').length, 1, out);
+  assert.doesNotMatch(out, /\bat .*\.ts|node:internal/);
 });

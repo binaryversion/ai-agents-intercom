@@ -87,12 +87,17 @@ export async function checkGithub(config: Config, fetchFn: typeof fetch, opts: {
 // direct run: node src/github-check.ts
 const self = fileURLToPath(import.meta.url);
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(self)) {
-  const config = loadConfig(process.env);
-  if (!config.sync) {
-    console.log('GitHub sync is not configured');
+  try {
+    const config = loadConfig(process.env);
+    if (!config.sync) {
+      console.log('GitHub sync is not configured');
+      process.exit(1);
+    }
+    const r = await checkGithub(config, fetch);
+    for (const l of r.lines) console.log(l);
+    process.exit(r.problems > 0 ? 1 : 0);
+  } catch (e) {
+    console.error(`github check failed: ${(e as Error).message}`);
     process.exit(1);
   }
-  const r = await checkGithub(config, fetch);
-  for (const l of r.lines) console.log(l);
-  process.exit(r.problems > 0 ? 1 : 0);
 }
