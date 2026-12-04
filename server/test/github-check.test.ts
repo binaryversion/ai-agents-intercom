@@ -104,6 +104,13 @@ test('check app: permission problems', async () => {
   assert.equal(r.problems, 3);
 });
 
+test('check app: admin access to organization projects is accepted', async () => {
+  gh.installations[0].permissions = { issues: 'write', metadata: 'read', organization_projects: 'admin' };
+  const r = await checkGithub(appConfig(), fetch);
+  assert.ok(!has(r.lines, 'organization_projects'));
+  assert.equal(r.problems, 0);
+});
+
 test('check app: a user account does not need organization_projects', async () => {
   gh.installations = [{ id: 5, account: 'acme', accountType: 'User', permissions: { issues: 'write', metadata: 'read' } }];
   const r = await checkGithub(appConfig(), fetch);

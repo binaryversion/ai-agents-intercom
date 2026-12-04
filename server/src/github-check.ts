@@ -52,7 +52,7 @@ export async function checkGithub(config: Config, fetchFn: typeof fetch, opts: {
       const inst = await tokens.installation!();
       say(`identity: app ${app.slug} (${app.name}), installation ${inst.id} on ${inst.account}`);
       const want: [string, string[]][] = [['issues', ['write']], ['metadata', ['read', 'write']]];
-      if (inst.accountType === 'Organization') want.push(['organization_projects', ['write']]);
+      if (inst.accountType === 'Organization') want.push(['organization_projects', ['write', 'admin']]);
       for (const [perm, ok] of want) {
         const got = inst.permissions[perm];
         if (!got || !ok.includes(got)) problem(`app permission ${perm} is ${got ?? 'missing'}, needs ${ok[0]}`);

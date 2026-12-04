@@ -111,10 +111,12 @@ Done once by an organization owner (called `acme` below; use your own names).
    anyone with it can act as the App.
 5. **Install App**, choose the organization, then select the repositories whose issues are in the project (or all
    repositories).
-6. On the server, from the `deploy/` directory:
+6. Copy the `.pem` to the server (for example `scp acme-intercom.*.private-key.pem server:`), then on the server,
+   from the `deploy/` directory:
    ```
-   cp ~/Downloads/acme-intercom.*.private-key.pem secrets/github-app.pem
-   sudo chown 1000 secrets/github-app.pem && chmod 600 secrets/github-app.pem
+   mv ~/acme-intercom.*.private-key.pem secrets/github-app.pem
+   chmod 600 secrets/github-app.pem
+   sudo chown 1000 secrets/github-app.pem
    ```
    The app container runs as the user `node` (uid 1000) and must be able to read the key; `deploy/secrets/` is mounted
    read-only at `/run/intercom-secrets/` and its contents are git-ignored. Then set in `deploy/.env`:
@@ -127,13 +129,16 @@ Done once by an organization owner (called `acme` below; use your own names).
    ```
    `INTERCOM_GITHUB_APP_INSTALLATION_ID` is optional; the server finds the installation of the project owner itself.
    Leave `INTERCOM_GITHUB_BOT_TOKEN` empty.
-7. `docker compose up -d`, then run the check (below). Each poll also logs `sync: N items`; errors show as
+7. `docker compose up -d`, then run the check (below).
+   After replacing the key file or changing the App ID later, run `docker compose restart app`: the server reads the
+   key only at start. Each poll also logs `sync: N items`; errors show as
    `github sync failed ...` or `outbox failed ...`.
 
 Developers still log in with their own GitHub token (`gh auth login`); the App is only the server's own identity.
 If the server's credential is broken (wrong key, App uninstalled), cards stay as they are and queued writes to GitHub
 wait and are retried with backoff, so nothing is lost while you fix it; no restart is needed after fixing the
-installation.
+installation. One exception: if the App's permissions are reduced, writes made before its current token expires (up to an
+hour) may fail with a warning on the card; restore the permission and start the card again if needed.
 
 ### Bot token (personal-account projects)
 
@@ -155,10 +160,11 @@ installation.
 ### Check the setup
 
 ```
-docker compose exec app node src/github-check.ts
+docker compose run --rm app node src/github-check.ts
 ```
 
-It prints what the server sees and exits 0 when there are no problems, 1 otherwise (also when sync is not configured or
+This starts a one-off container, so it works even when the server itself cannot start (for example a missing key
+makes the app container restart in a loop; `docker compose logs app` then shows the same one-line reason). It prints what the server sees and exits 0 when there are no problems, 1 otherwise (also when sync is not configured or
 the configuration is invalid). The server runs the same check once at start and logs it as `github check: ...` lines
 (problems as `github check: PROBLEM ...`); it never stops the server. Run it after every change to the App, the project or
 the `.env`.
@@ -183,7 +189,7 @@ status options: ok
 | `Status field missing` | The project has no single-select field named `Status`. Add it. |
 | `Status option missing: <name>` | The Status field lacks that option (exact spelling and case). See below. |
 
-If the check does not run at all, its one line says why (for example `cannot read /run/intercom-secrets/github-app.pem`:
+If the check stops at once, its one line says why (for example `cannot read /run/intercom-secrets/github-app.pem`:
 the file is missing from `deploy/secrets/`, or not readable by uid 1000).
 
 ### Rename the default Status options
