@@ -1,4 +1,4 @@
-import { generateKeyPairSync } from 'node:crypto';
+import { createPublicKey, generateKeyPairSync, verify } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { loadConfig, type Config } from '../src/config.ts';
@@ -76,6 +76,12 @@ export class FakeGithub {
   url = '';
   /** Project items whose content is not an Issue (DraftIssue, PullRequest, or null). */
   extraItems: { itemId: string; kind: 'DraftIssue' | 'PullRequest' | null; updatedAt: string }[] = [];
+  /** App mode: set by useApp(). */
+  app: { id: string; slug: string; name: string; publicKeyPem: string } | null = null;
+  installations: { id: number; account: string; accountType: 'Organization' | 'User'; permissions: Record<string, string> }[] = [];
+  tokenTtlMs = 3_600_000;
+  mints = 0;
+  private minted = new Map<string, number>();
   private gqlErrors: { errors: unknown[]; data: unknown }[] = [];
   private failures: { prefix: string; status: number; headers: Record<string, string>; message: string }[] = [];
   private lastTime = 0;
@@ -117,13 +123,60 @@ export class FakeGithub {
     const m2 = path.match(/^\/orgs\/([^/]+)\/members\/([^/]+)$/);
     if (m2) return u && u.login === m2[2] && u.member ? json(204) : json(404, { message: 'Not Found' });
 
+    if (path === '/app' || path.startsWith('/app/') || /^\/(orgs|users)\/[^/]+\/installation$/.test(path)) {
+      return this.appEndpoint(method, path, token, json);
+    }
+
     // bot endpoints
     if (path === '/graphql' || path.startsWith('/repos/')) {
-      if (token !== this.botToken) return json(401, { message: 'Bad credentials' });
+      const exp = this.minted.get(token);
+      if (token !== this.botToken && !(exp !== undefined && exp > Date.now())) return json(401, { message: 'Bad credentials' });
       let body: any = {};
       try { body = raw ? JSON.parse(raw) : {}; } catch { return json(400, { message: 'Problems parsing JSON' }); }
       if (path === '/graphql') return this.graphql(method, body, json);
       return this.rest(method, path, body, json);
+    }
+    json(404, { message: 'Not Found' });
+  }
+
+  useApp(publicKeyPem: string): void {
+    this.app = { id: '12345', slug: 'acme-intercom', name: 'Acme Intercom', publicKeyPem };
+  }
+
+  private jwtValid(token: string): boolean {
+    if (!this.app) return false;
+    const parts = token.split('.');
+    if (parts.length !== 3) return false;
+    try {
+      const ok = verify('sha256', Buffer.from(`${parts[0]}.${parts[1]}`), createPublicKey(this.app.publicKeyPem), Buffer.from(parts[2], 'base64url'));
+      if (!ok) return false;
+      const c = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+      const now = Math.floor(Date.now() / 1000);
+      return c.iss === this.app.id && c.iat <= now && c.exp > now && c.exp - c.iat <= 600;
+    } catch { return false; }
+  }
+
+  private appEndpoint(method: string, path: string, token: string, json: (s: number, b?: unknown, h?: Record<string, string>) => void): void {
+    if (!this.jwtValid(token)) return json(401, { message: 'A JSON web token could not be decoded' });
+    if (path === '/app' && method === 'GET') return json(200, { id: Number(this.app!.id), slug: this.app!.slug, name: this.app!.name });
+    let m = path.match(/^\/(orgs|users)\/([^/]+)\/installation$/);
+    if (m && method === 'GET') {
+      const inst = this.installations.find((i) => i.account === m![2] && (m![1] === 'users' || i.accountType === 'Organization'));
+      return inst ? json(200, { id: inst.id, account: { login: inst.account, type: inst.accountType }, permissions: inst.permissions }) : json(404, { message: 'Not Found' });
+    }
+    m = path.match(/^\/app\/installations\/(\d+)$/);
+    if (m && method === 'GET') {
+      const inst = this.installations.find((i) => i.id === Number(m![1]));
+      return inst ? json(200, { id: inst.id, account: { login: inst.account, type: inst.accountType }, permissions: inst.permissions }) : json(404, { message: 'Not Found' });
+    }
+    m = path.match(/^\/app\/installations\/(\d+)\/access_tokens$/);
+    if (m && method === 'POST') {
+      const inst = this.installations.find((i) => i.id === Number(m![1]));
+      if (!inst) return json(404, { message: 'Not Found' });
+      const t = `ghs_${++this.mints}`;
+      const expires = Date.now() + this.tokenTtlMs;
+      this.minted.set(t, expires);
+      return json(201, { token: t, expires_at: new Date(expires).toISOString(), permissions: inst.permissions });
     }
     json(404, { message: 'Not Found' });
   }

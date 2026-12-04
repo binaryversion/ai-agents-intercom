@@ -15,7 +15,7 @@ export type Github = {
   statusField(): Promise<{ projectId: string; fieldId: string; options: Record<string, string> }>;
 };
 
-function ghError(kind: 'retry' | 'fatal', status: number, message: string, retryAfterMs: number | null = null): GhError {
+export function ghError(kind: 'retry' | 'fatal', status: number, message: string, retryAfterMs: number | null = null): GhError {
   return Object.assign(new Error(message), { kind, status, retryAfterMs });
 }
 
@@ -29,7 +29,7 @@ function retryAfter(h: Headers): number | null {
   return null;
 }
 
-function classify(res: Response, what: string, detail: string): GhError {
+export function classify(res: Response, what: string, detail: string): GhError {
   const msg = `GitHub ${what}: HTTP ${res.status}${detail ? ` ${detail}` : ''}`;
   // secondary rate limits may come with neither header; their message says so
   const limited = res.headers.get('x-ratelimit-remaining') === '0' || res.headers.has('retry-after') || /rate limit/i.test(detail);
