@@ -81,8 +81,9 @@ A **token source** gives the GitHub client the bearer token for each request:
 - Mint errors use the existing error classes: network errors, 5xx and rate limits → `retry` (the poller and outbox
   back off as today); 401/403/404 (bad key, wrong App ID, App not installed on the owner, installation suspended)
   → `fatal`, with a message starting `GitHub App:` that says what to check. A fatal mint error in the poller is
-  logged and retried with backoff (an admin may fix the installation without restarting); in the outbox it follows
-  the existing fatal path.
+  logged and retried with backoff (an admin may fix the installation without restarting); in the outbox the row
+  stays pending and is retried with backoff (a credential problem is not a problem with that write, so no queued
+  write is lost while the admin fixes it). A 4xx on the API call itself keeps the existing fatal path.
 
 ### GitHub client
 
