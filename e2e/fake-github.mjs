@@ -1,11 +1,19 @@
-// Stand-in for the GitHub API used by the e2e stack. Token gh-<login> is <login>; BOT_TOKEN is the sync bot.
+// Stand-in for the GitHub API used by the e2e stack. Token gh-<login> is <login>; the sync credential is an App installation token.
 // Serves what the server's GitHub client uses (same shapes as server/test/helpers.ts FakeGithub): the project's
 // GraphQL ProjectItems and SetStatus, and the REST label, comment and issue routes. State is in memory.
+// App mode as in FakeGithub: GET /app, GET /orgs|users/:owner/installation, POST /app/installations/:id/access_tokens, with the
+// App JWT verified against the public key in /keys/public.pem; installation tokens (ghs_N, 1 h) are accepted on /graphql and /repos.
 // Control routes (no auth): POST /_test/issues, GET /_test/issues/:owner/:repo/:number.
 import http from 'node:http';
+import { readFileSync } from 'node:fs';
+import { createPublicKey, verify } from 'node:crypto';
 
 const USERS = { 'gh-ana': 'ana', 'gh-bob': 'bob' };
-const BOT_TOKEN = 'bot-token';
+const APP = { id: '12345', slug: 'acme-intercom', name: 'Acme Intercom' };
+const INSTALLATION = { id: 777, account: 'acme', type: 'Organization', permissions: { issues: 'write', metadata: 'read', organization_projects: 'write' } };
+const APP_PUBLIC_KEY = createPublicKey(readFileSync(process.env.APP_PUBLIC_KEY_FILE ?? '/keys/public.pem', 'utf8'));
+const minted = new Map(); // installation token -> expiry (ms)
+let mints = 0;
 const PROJECT_OWNER = 'acme';
 const PROJECT_NUMBER = 1;
 const PROJECT_ID = 'PVT_kwDOAbCdEf4AAWxy';
@@ -34,6 +42,36 @@ function itemNode(i) {
       assignees: { nodes: i.assignees.map((login) => ({ login })) },
     },
   };
+}
+
+function jwtValid(token) {
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  try {
+    if (!verify('sha256', Buffer.from(`${parts[0]}.${parts[1]}`), APP_PUBLIC_KEY, Buffer.from(parts[2], 'base64url'))) return false;
+    const c = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    const now = Math.floor(Date.now() / 1000);
+    return c.iss === APP.id && c.iat <= now && c.exp > now && c.exp - c.iat <= 600;
+  } catch { return false; }
+}
+
+function appEndpoint(method, path, token, json) {
+  if (!jwtValid(token)) return json(401, { message: 'A JSON web token could not be decoded' });
+  const inst = () => ({ id: INSTALLATION.id, account: { login: INSTALLATION.account, type: INSTALLATION.type }, permissions: INSTALLATION.permissions });
+  if (path === '/app' && method === 'GET') return json(200, { id: Number(APP.id), slug: APP.slug, name: APP.name });
+  let m = path.match(/^\/(orgs|users)\/([^/]+)\/installation$/);
+  if (m && method === 'GET') return m[2] === INSTALLATION.account && (m[1] === 'users' || INSTALLATION.type === 'Organization') ? json(200, inst()) : json(404, { message: 'Not Found' });
+  m = path.match(/^\/app\/installations\/(\d+)$/);
+  if (m && method === 'GET') return Number(m[1]) === INSTALLATION.id ? json(200, inst()) : json(404, { message: 'Not Found' });
+  m = path.match(/^\/app\/installations\/(\d+)\/access_tokens$/);
+  if (m && method === 'POST') {
+    if (Number(m[1]) !== INSTALLATION.id) return json(404, { message: 'Not Found' });
+    const t = `ghs_${++mints}`;
+    const expires = Date.now() + 3_600_000;
+    minted.set(t, expires);
+    return json(201, { token: t, expires_at: new Date(expires).toISOString(), permissions: INSTALLATION.permissions });
+  }
+  json(404, { message: 'Not Found' });
 }
 
 function graphql(body, json) {
@@ -154,9 +192,10 @@ http.createServer((req, res) => {
 
     const token = (req.headers.authorization ?? '').replace(/^(Bearer|token) /i, '');
     const login = USERS[token];
+    if (path === '/app' || path.startsWith('/app/') || /^\/(orgs|users)\/[^/]+\/installation$/.test(path)) return appEndpoint(method, path, token, json);
     if (path === '/user') return login ? json(200, { login }) : json(401, { message: 'Bad credentials' });
     if (path === '/graphql' || path.startsWith('/repos/')) {
-      if (token !== BOT_TOKEN) return json(401, { message: 'Bad credentials' });
+      if (!((minted.get(token) ?? 0) > Date.now())) return json(401, { message: 'Bad credentials' });
       return path === '/graphql' && method === 'POST' ? graphql(body, json) : rest(method, url, body, json);
     }
     json(404, { message: 'Not Found' });

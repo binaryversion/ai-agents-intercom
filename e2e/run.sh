@@ -80,16 +80,25 @@ term_state() { hc get "$TERM_ADDR" --json | jq -r '.status.state // "none"'; }
 term_ready() { case "$(term_state)" in idle|done) return 0 ;; *) return 1 ;; esac; }
 screen_has() { hc read "$TERM_ADDR" | grep -qF -- "$1"; }
 
-for bin in docker hc node jq curl; do command -v "$bin" >/dev/null || fail "$bin is not installed"; done
+for bin in docker hc node jq curl openssl; do command -v "$bin" >/dev/null || fail "$bin is not installed"; done
 
 # ---------- stack ----------
 
-step "start the stack (caddy, app, postgres, fake GitHub)"
+step "generate this run's GitHub App key pair (removed on exit with the temp dir)"
+KEYS="$WORK/keys"
+mkdir -p "$KEYS"
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$KEYS/github-app.pem" 2>/dev/null
+openssl pkey -in "$KEYS/github-app.pem" -pubout -out "$KEYS/public.pem"
+# the app container runs as uid 1000 (not this user): the bind-mounted files must be world-readable; they are throwaway
+chmod 755 "$KEYS"; chmod 644 "$KEYS"/*.pem
+
+step "start the stack (caddy, app, postgres, fake GitHub; sync as a GitHub App)"
 cat > "$WORK/env" <<EOF
 INTERCOM_DOMAIN=localhost
 POSTGRES_PASSWORD=e2e-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 INTERCOM_ALLOWED_USERS=ana,bob
 INTERCOM_GITHUB_API_URL=http://fake-github:8080
+E2E_KEYS=$KEYS
 EOF
 compose up -d --build --wait caddy app postgres fake-github >/dev/null 2>&1 || {
   compose logs --tail 50 >&2 || true
@@ -100,6 +109,12 @@ compose up -d --build --wait caddy app postgres fake-github >/dev/null 2>&1 || {
 until_ok 30 "Caddy's local root certificate" compose cp caddy:/data/caddy/pki/authorities/local/root.crt "$WORK/root.crt"
 export NODE_EXTRA_CA_CERTS="$WORK/root.crt"
 until_ok 60 "https://localhost/api/v1/health" curl -fsS --cacert "$WORK/root.crt" https://localhost/api/v1/health
+
+step "the manual GitHub check passes and the start check was logged (identity: app)"
+compose exec -T app node src/github-check.ts || fail "docker compose exec app node src/github-check.ts did not exit 0"
+app_log_has() { compose logs app 2>&1 | grep -qF -- "$1"; }
+until_ok 20 "'github check: identity: app' in the app log" app_log_has "github check: identity: app"
+app_log_has "github check: PROBLEM" && fail "the start check logged a PROBLEM"
 
 # ---------- two machines ----------
 
