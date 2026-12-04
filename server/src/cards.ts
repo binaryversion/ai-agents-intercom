@@ -130,7 +130,7 @@ export async function startCard(db: Db, auth: Auth, task: string, machineId: unk
     if ((await c.query("SELECT 1 FROM start_jobs WHERE task = $1 AND state IN ('pending','taken')", [task])).rowCount) {
       throw new HttpError(409, 'conflict', 'a start job is already open for this card');
     }
-    if (card.col !== 'ready') throw new HttpError(409, 'conflict', `card is ${card.col}, only a ready card can be started`);
+    if (card.col !== 'ready' && card.col !== 'needs_you') throw new HttpError(409, 'conflict', `card is ${card.col}, only a ready or needs-you card can be started`);
     if (!machine.online) throw new HttpError(400, 'bad_request', `machine ${machine.name} is offline`);
     if (!card.repo || !(await c.query('SELECT 1 FROM machine_repos WHERE machine_id = $1 AND repo = $2', [machine.id, card.repo])).rowCount) {
       throw new HttpError(400, 'bad_request', `machine ${machine.name} has no checkout of ${card.repo}`);
@@ -144,6 +144,7 @@ export async function startCard(db: Db, auth: Auth, task: string, machineId: unk
       [task, machine.id, `issue-${card.issue_number}`],
     );
     await setColumn(c, task, 'running', card.done_target);
+    if (card.col === 'needs_you') await enqueueLabel(c, task, LABEL, false);
     await setComment(c, task, `start:${task}`,
       `**${auth.login} (via intercom)**\nStarted on ${machine.name} with ${card.harness}, target ${card.done_target}.`);
     return loadCard(c, task, defaultRepo);
@@ -153,8 +154,9 @@ export async function startCard(db: Db, auth: Auth, task: string, machineId: unk
 export async function archiveCard(db: Db, auth: Auth, task: string, defaultRepo: string | null = null): Promise<Card> {
   return db.tx(async (c) => {
     const card = await lockCard(c, auth, task);
-    if (card.col === 'running' || card.col === 'needs_you') throw new HttpError(409, 'conflict', `card is ${card.col}; its agent has to finish first`);
+    if (card.col === 'running') throw new HttpError(409, 'conflict', 'card is running: stop the agent first');
     await setColumn(c, task, 'archived', card.done_target);
+    if (card.col === 'needs_you') await enqueueLabel(c, task, LABEL, false);
     return loadCard(c, task, defaultRepo);
   });
 }

@@ -159,6 +159,15 @@ test('archive moves a card to archived and refuses a live one', async () => {
   assert.equal((await post(`/cards/${enc(2)}/archive`, {}, ana)).status, 409);
 });
 
+test('archive: a needs_you card can be archived and loses the needs-you label', async () => {
+  await seed(); await approve(); await start();
+  await t.db.query("UPDATE cards SET col = 'needs_you' WHERE task = $1", [ID(1)]);
+  const mark = (await outbox()).length;
+  const c = (await (await post(`/cards/${enc(1)}/archive`, {}, ana)).json()) as any;
+  assert.equal(c.column, 'archived');
+  assert.deepEqual((await outbox()).slice(mark), [{ op: 'remove_label', args: { name: 'needs-you' } }]);
+});
+
 test('jobs: machine gets its pending job once; failed ack moves the card to needs_you', async () => {
   await seed(); await approve(1, { harness: 'codex' }); await start();
   const other = (await (await post('/machines', { name: 'o' }, ana)).json()) as any;
@@ -177,9 +186,11 @@ test('jobs: machine gets its pending job once; failed ack moves the card to need
   assert.equal((await rows('SELECT state, error FROM start_jobs'))[0].state, 'failed');
   assert.equal((await post(`/jobs/${job.id}/ack`, { ok: false, error: 'again' }, machineTok)).status, 204);
   assert.equal((await post(`/jobs/${job.id}/ack`, { ok: false, error: 'x' }, other.token)).status, 404);
-  // the card can be started again
-  await t.db.query("UPDATE cards SET col = 'ready' WHERE task = $1", [ID(1)]);
-  assert.equal((await start()).status, 200);
+  // the card can be started again straight from needs_you: label off, warning cleared
+  const mark = (await outbox()).length;
+  const again = (await (await start()).json()) as any;
+  assert.equal(again.column, 'running'); assert.equal(again.warning, null);
+  assert.deepEqual((await outbox()).slice(mark).map((o) => `${o.op}:${o.args.name ?? ''}`).sort(), ['comment_upsert:', 'remove_label:needs-you']);
 });
 
 test('jobs: ok ack records terminal and agent; a job taken over 10 minutes fails on the next call', async () => {
