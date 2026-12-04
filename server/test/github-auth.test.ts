@@ -18,7 +18,7 @@ beforeEach(() => {
 });
 
 
-function source(extra: Record<string, string> = {}, opts: { now?: () => number; privateKeyPem?: string; appId?: string; fetch?: typeof fetch } = {}) {
+function source(extra: Record<string, string> = {}, opts: { now?: () => number; privateKeyPem?: string; appId?: string; fetch?: typeof fetch; log?: (l: string) => void } = {}) {
   const config = loadConfig({
     DATABASE_URL: 'x', INTERCOM_ALLOWED_USERS: 'ana', INTERCOM_GITHUB_API_URL: gh.url,
     INTERCOM_GITHUB_BOT_TOKEN: gh.botToken, INTERCOM_GITHUB_PROJECT_OWNER: 'acme', INTERCOM_GITHUB_PROJECT_NUMBER: '1',
@@ -28,7 +28,7 @@ function source(extra: Record<string, string> = {}, opts: { now?: () => number; 
     kind: 'app', appId: opts.appId ?? '12345', privateKeyPem: opts.privateKeyPem ?? testKeyPair().privateKeyPem,
     installationId: extra.installationId ? Number(extra.installationId) : null,
   } };
-  return createTokenSource(config, opts.fetch ?? fetch, { now: opts.now });
+  return createTokenSource(config, opts.fetch ?? fetch, { now: opts.now, log: opts.log });
 }
 
 async function fails(p: Promise<unknown>): Promise<GhError> {
@@ -236,6 +236,37 @@ test('renewal inside the 5 minute window falls back to the cached token on a ret
   drift = 40_000;
   assert.notEqual(await ts.token(), a); // next call mints for real
   assert.equal(gh.mints, 2);
+});
+
+test('falling back to the cached token on a retryable mint failure is logged once, without the token', async () => {
+  gh.tokenTtlMs = 330_000;
+  let drift = 0;
+  const logged: string[] = [];
+  const ts = source({ installationId: '777' }, { now: () => Date.now() + drift, log: (l) => logged.push(l) });
+  const a = await ts.token();
+  drift = 40_000;
+  gh.failNext('/app/installations/', 500);
+  assert.equal(await ts.token(), a);
+  assert.equal(logged.length, 1);
+  assert.match(logged[0], /GitHub App: .*renew.*using the cached installation token/i);
+  assert.ok(!logged[0].includes(a));
+});
+
+test('fatal mint errors are credential errors; retry errors and API errors are not', async () => {
+  for (const status of [401, 403, 404]) {
+    const ts = source({ installationId: '777' });
+    gh.failNext('/app/installations/', status);
+    const e = await fails(ts.token());
+    assert.equal(e.kind, 'fatal');
+    assert.equal((e as GhError & { credential?: boolean }).credential, true, `status ${status}`);
+  }
+  gh.installations = [];
+  const none = await fails(source().token());
+  assert.equal((none as GhError & { credential?: boolean }).credential, true);
+  gh.installations = [{ id: 777, account: 'acme', accountType: 'Organization', permissions: {} }];
+  const ts = source({ installationId: '777' });
+  gh.failNext('/app/installations/', 500);
+  assert.equal((await fails(ts.token())as GhError & { credential?: boolean }).credential, undefined);
 });
 
 test('a retryable mint failure after the cached token expired still throws', async () => {

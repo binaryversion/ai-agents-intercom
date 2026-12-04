@@ -14,6 +14,9 @@ export type TokenSource = {
 
 const RENEW_BEFORE_MS = 5 * 60_000;
 
+/** A fatal GitHub App error: a bad key or App ID, App not installed, installation suspended. */
+const credentialError = (status: number, message: string): GhError => Object.assign(ghError('fatal', status, message), { credential: true as const });
+
 const b64 = (v: string | Buffer) => Buffer.from(v).toString('base64url');
 
 export function appJwt(appId: string, privateKeyPem: string, nowMs: number): string {
@@ -22,7 +25,7 @@ export function appJwt(appId: string, privateKeyPem: string, nowMs: number): str
   return `${data}.${b64(sign('sha256', Buffer.from(data), createPrivateKey(privateKeyPem)))}`;
 }
 
-export function createTokenSource(config: Config, fetchFn: typeof fetch, opts: { now?: () => number; timeoutMs?: number } = {}): TokenSource {
+export function createTokenSource(config: Config, fetchFn: typeof fetch, opts: { now?: () => number; timeoutMs?: number; log?: (line: string) => void } = {}): TokenSource {
   const sync = config.sync;
   if (!sync) throw new Error('createTokenSource requires GitHub sync to be configured');
   const auth = sync.auth;
@@ -33,6 +36,7 @@ export function createTokenSource(config: Config, fetchFn: typeof fetch, opts: {
 
   const now = opts.now ?? Date.now;
   const timeoutMs = opts.timeoutMs ?? 30_000;
+  const log = opts.log ?? ((l: string) => console.error(l));
   const owner = sync.projectOwner;
   const base = config.githubApiUrl;
   let install: { id: number; account: string; accountType: 'Organization' | 'User' } | null = null;
@@ -68,12 +72,12 @@ export function createTokenSource(config: Config, fetchFn: typeof fetch, opts: {
       const err = classify(res, what, typeof json?.message === 'string' ? json.message : '');
       if (err.kind === 'retry') throw err;
       if (res.status === 401) {
-        throw ghError('fatal', 401, `GitHub App: GitHub rejected the App credentials (${what}); check INTERCOM_GITHUB_APP_ID, that the private key belongs to that App, and that the server clock is correct`, null);
+        throw credentialError(401, `GitHub App: GitHub rejected the App credentials (${what}); check INTERCOM_GITHUB_APP_ID, that the private key belongs to that App, and that the server clock is correct`);
       }
-      if (res.status === 404) throw ghError('fatal', 404, notInstalled);
-      throw ghError('fatal', res.status, `GitHub App: ${what} was refused (HTTP ${res.status}); the installation may be suspended or lack permissions`);
+      if (res.status === 404) throw credentialError(404, notInstalled);
+      throw credentialError(res.status, `GitHub App: ${what} was refused (HTTP ${res.status}); the installation may be suspended or lack permissions`);
     }
-    if (text && json === undefined) throw ghError('fatal', res.status, `GitHub App: ${what}: response is not JSON`);
+    if (text && json === undefined) throw credentialError(res.status, `GitHub App: ${what}: response is not JSON`);
     return json;
   }
 
@@ -113,7 +117,7 @@ export function createTokenSource(config: Config, fetchFn: typeof fetch, opts: {
     }
     const expiresAt = Date.parse(body?.expires_at);
     if (typeof body?.token !== 'string' || !Number.isFinite(expiresAt)) {
-      throw ghError('fatal', 0, 'GitHub App: installation token response is malformed');
+      throw credentialError(0, 'GitHub App: installation token response is malformed');
     }
     permissions = body.permissions ?? {};
     cache = { token: body.token, expiresAt };
@@ -126,7 +130,10 @@ export function createTokenSource(config: Config, fetchFn: typeof fetch, opts: {
       if (cache && cache.expiresAt - now() > RENEW_BEFORE_MS) return cache.token;
       inflight ??= mint().catch((e: GhError) => {
         // inside the renewal window the old token still works until it really expires
-        if (e.kind === 'retry' && cache && now() < cache.expiresAt) return cache.token;
+        if (e.kind === 'retry' && cache && now() < cache.expiresAt) {
+          log(`GitHub App: could not renew the installation token (${e.message}); using the cached installation token until it expires`);
+          return cache.token;
+        }
         throw e;
       }).finally(() => { inflight = null; });
       return inflight;

@@ -1,7 +1,8 @@
 import type { Config } from './config.ts';
 import { createTokenSource, type TokenSource } from './github-auth.ts';
 
-export type GhError = Error & { kind: 'retry' | 'fatal'; status: number; retryAfterMs: number | null };
+/** `credential`: the GitHub App credential or installation is at fault (not the call), so queued work should wait, not fail. */
+export type GhError = Error & { kind: 'retry' | 'fatal'; status: number; retryAfterMs: number | null; credential?: true };
 
 export type ProjectItem = {
   itemId: string; projectId: string; issueNodeId: string; repo: string; number: number; title: string; body: string;

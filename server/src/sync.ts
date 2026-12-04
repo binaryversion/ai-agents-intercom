@@ -200,7 +200,11 @@ export function startSync(db: Db, gh: Github, config: Config): { stop(): void } 
     } catch (e) {
       attempts++;
       delay = backoffMs(e, attempts, config.sync?.pollSeconds ?? 30);
-      console.error('github sync failed', (e as Error).message);
+      if ((e as Partial<GhError>).credential) {
+        console.error(`github sync failed: GitHub App credential problem, retrying in ${Math.round(delay / 1000)}s:`, (e as Error).message);
+      } else {
+        console.error('github sync failed', (e as Error).message);
+      }
     }
     if (!stopped) { timer = setTimeout(tick, delay); timer.unref(); }
   };

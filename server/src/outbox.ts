@@ -166,13 +166,14 @@ export async function outboxOnce(db: Db, gh: Github): Promise<number> {
       n += alsoDone.length;
     } catch (e) {
       const err = e as Partial<GhError> & Error;
-      if (err.kind === 'fatal') {
+      if (err.kind === 'fatal' && !err.credential) {
         await db.tx(async (c) => {
           await c.query("UPDATE outbox SET state = 'failed', last_error = $2 WHERE id = $1", [row.id, err.message]);
           await c.query('UPDATE cards SET warning = $2, updated_at = now() WHERE task = $1', [row.task, `GitHub refused: ${err.message}`]);
         });
       } else {
-        // retry-kind errors, and anything unexpected, are retried with backoff
+        // retry-kind errors, GitHub App credential errors (not this write's fault: the admin may fix the installation) and anything unexpected are retried with backoff
+        if (err.credential) console.error(`outbox: GitHub App credential problem; ${row.op} for ${row.task} (row ${row.id}) stays pending and is retried: ${err.message}`);
         const delay = backoffMs(err.kind === 'retry' ? err : { kind: 'retry', retryAfterMs: null }, row.attempts, 30);
         await db.query(
           "UPDATE outbox SET attempts = attempts + 1, last_error = $2, next_at = now() + ($3 || ' milliseconds')::interval WHERE id = $1",
