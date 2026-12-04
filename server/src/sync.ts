@@ -5,7 +5,7 @@ import type { Github, GhError, ProjectItem } from './github.ts';
 import { columnFromGithub, type Column } from './mapping.ts';
 import { HttpError, type Auth } from './http.ts';
 import { sendMessage } from './messages.ts';
-import { normalizeTask } from './tasks.ts';
+import { normalizeTask, type Queryable } from './tasks.ts';
 
 const SYSTEM: Auth = { kind: 'person', login: 'intercom' };
 const LOCK_KEY = 727275;
@@ -15,15 +15,35 @@ type Notice = { to: string; task: string; key: string; body: string };
 
 // Server-originated notices go through sendMessage as sender `intercom`; the clientId is derived from the
 // change that caused the notice, so a repeated poll cannot send it twice.
-async function deliver(db: Db, notices: Notice[]): Promise<void> {
-  for (const n of notices) {
+// Notices are queued in sync_state in the same transaction as the change that causes them, then delivered;
+// one that fails stays queued and is retried on the next poll.
+async function queue(c: Queryable, notices: Notice[]): Promise<void> {
+  if (notices.length === 0) return;
+  await c.query(
+    `INSERT INTO sync_state(key, value) VALUES ('notices', $1::jsonb)
+     ON CONFLICT (key) DO UPDATE SET value = sync_state.value || EXCLUDED.value`,
+    [JSON.stringify(notices)],
+  );
+}
+
+async function drain(db: Db): Promise<void> {
+  const r = await db.query("SELECT value FROM sync_state WHERE key = 'notices'");
+  const pending: Notice[] = r.rows[0]?.value ?? [];
+  const sent = new Set<string>();
+  for (const n of pending) {
     try {
       await sendMessage(db, SYSTEM, { clientId: `sync:${n.key}`, to: n.to, kind: 'status', body: n.body, task: n.task });
+      sent.add(n.key);
     } catch (e) {
-      if (e instanceof HttpError && e.status === 404) continue; // the person is not registered here
-      throw e;
+      if (e instanceof HttpError && e.status === 404) sent.add(n.key); // the person is not registered here
+      else console.error('sync notice failed, will retry', (e as Error).message);
     }
   }
+  if (sent.size === 0) return;
+  await db.tx(async (c) => {
+    const cur = (await c.query("SELECT value FROM sync_state WHERE key = 'notices' FOR UPDATE")).rows[0]?.value ?? [];
+    await c.query("UPDATE sync_state SET value = $1::jsonb WHERE key = 'notices'", [JSON.stringify(cur.filter((n: Notice) => !sent.has(n.key)))]);
+  });
 }
 
 function lostAssignee(task: string, login: string, display: string, key: string): Notice[] {
@@ -33,21 +53,21 @@ function lostAssignee(task: string, login: string, display: string, key: string)
   ];
 }
 
-async function applyItem(db: Db, item: ProjectItem): Promise<{ changed: boolean; notices: Notice[] }> {
+async function applyItem(db: Db, item: ProjectItem): Promise<boolean> {
   const task = normalizeTask(`${item.repo}#${item.number}`, null);
   const display = `${item.repo}#${item.number}`;
   const at = new Date(item.updatedAt);
   return db.tx(async (c) => {
     await c.query('INSERT INTO tasks(id) VALUES ($1) ON CONFLICT DO NOTHING', [task]);
-    const t = (await c.query('SELECT gh_updated_at, issue_state, status, assignees FROM tasks WHERE id = $1 FOR UPDATE', [task])).rows[0];
+    const t = (await c.query('SELECT gh_updated_at, issue_state, status, assignees, in_project FROM tasks WHERE id = $1 FOR UPDATE', [task])).rows[0];
     const card = (await c.query(
       'SELECT c.col, c.agent_id, (a.state = \'active\') AS agent_active FROM cards c LEFT JOIN agents a ON a.id = c.agent_id WHERE c.task = $1 FOR UPDATE OF c',
       [task],
     )).rows[0];
-    const unchanged = t.gh_updated_at && new Date(t.gh_updated_at).getTime() === at.getTime();
+    const unchanged = t.gh_updated_at && new Date(t.gh_updated_at).getTime() === at.getTime() && t.in_project;
     if (unchanged && (card || item.state === 'closed' || item.assignees.length === 0)) {
       await c.query('UPDATE tasks SET in_project = true WHERE id = $1', [task]);
-      return { changed: false, notices: [] };
+      return false;
     }
     await c.query(
       `UPDATE tasks SET repo=$2, issue_number=$3, issue_node_id=$4, item_id=$5, title=$6, body=$7, assignees=$8, status=$9,
@@ -61,31 +81,40 @@ async function applyItem(db: Db, item: ProjectItem): Promise<{ changed: boolean;
         const { col } = columnFromGithub(null, { status: item.status, state: item.state }, (t.issue_state as 'open' | 'closed' | null) ?? null);
         await c.query('INSERT INTO cards(task, col) VALUES ($1, $2) ON CONFLICT DO NOTHING', [task, col]);
       }
-      return { changed: true, notices };
+      return true;
     }
     const cur = card.col as Column;
-    const next = columnFromGithub(cur, { status: item.status, state: item.state }, (t.issue_state as 'open' | 'closed' | null) ?? null);
+    const prevState = (t.issue_state as 'open' | 'closed' | null) ?? null;
+    // an archived card comes back when its issue is (again) assigned or (again) in the project
+    const restored = cur === 'archived' && item.state === 'open' && item.assignees.length > 0 && ((t.assignees as string[]).length === 0 || !t.in_project);
+    let next = columnFromGithub(restored ? null : cur, { status: item.status, state: item.state }, prevState);
+    // a board change not yet written to GitHub wins over the stale Status; closing and reopening still apply
+    const finished = item.state === 'closed' || item.status === 'Done';
+    const reopened = prevState === 'closed' && item.state === 'open';
+    if (!finished && !reopened && !restored && (await c.query("SELECT 1 FROM outbox WHERE task = $1 AND op = 'set_status' AND state = 'pending' LIMIT 1", [task])).rowCount) {
+      next = { col: cur, tellAgent: null };
+    }
     let col = next.col;
-    if (item.assignees.length === 0 && !LIVE.includes(cur)) col = 'archived';
+    if (item.assignees.length === 0 && !LIVE.includes(cur) && !restored) col = 'archived';
     const statusMoved = t.status !== item.status || t.issue_state !== item.state; // not for title/body/assignee edits
     if (next.tellAgent && statusMoved && card.agent_active) notices.push({ to: `task:${task}`, task, key: `${key}:gh`, body: next.tellAgent });
     if (LIVE.includes(cur)) {
       for (const login of (t.assignees as string[]).filter((l) => !item.assignees.includes(l))) notices.push(...lostAssignee(task, login, display, key));
     }
     if (col !== cur) await c.query('UPDATE cards SET col = $2, updated_at = now() WHERE task = $1', [task, col]);
-    return { changed: true, notices };
+    await queue(c, notices);
+    return true;
   });
 }
 
 export async function syncOnce(db: Db, gh: Github, _config?: Config): Promise<{ changed: number; removed: number }> {
+  await drain(db); // notices left over from an earlier poll
   const items = await gh.projectItems();
   let changed = 0;
   const seen: string[] = [];
   for (const item of items) {
-    const r = await applyItem(db, item);
     seen.push(normalizeTask(`${item.repo}#${item.number}`, null));
-    if (r.changed) changed++;
-    await deliver(db, r.notices);
+    if (await applyItem(db, item)) changed++;
   }
 
   const gone = await db.tx(async (c) => {
@@ -106,9 +135,10 @@ export async function syncOnce(db: Db, gh: Github, _config?: Config): Promise<{ 
         await c.query("UPDATE cards SET col = 'archived', updated_at = now() WHERE task = $1", [t.id]);
       }
     }
-    return { removed: rows.length, notices };
+    await queue(c, notices);
+    return { removed: rows.length };
   });
-  await deliver(db, gone.notices);
+  await drain(db);
   return { changed, removed: gone.removed };
 }
 

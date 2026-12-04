@@ -1,6 +1,7 @@
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import pg from 'pg';
 import { startTestApp, resetDb } from './helpers.ts';
 import { createGithub, type GhError } from '../src/github.ts';
 import { syncOnce, startSync, backoffMs } from '../src/sync.ts';
@@ -171,18 +172,96 @@ test('sync: rate-limited poll backs off and the next poll succeeds', async () =>
   assert.equal(backoffMs(new Error('x'), 1, 30), 30_000);
 });
 
-test('sync: startSync polls on a timer and stop ends it', async () => {
+test('sync: startSync polls on a timer, holds the lock, and releases it on stop', async () => {
   t.github.addIssue({ repo: REPO, number: 1, title: 'One', body: '', assignees: ['ana'] });
   const cfg = { ...t.config, sync: { ...t.config.sync!, pollSeconds: 0.05 } };
+  const probe = new pg.Client({ connectionString: t.config.databaseUrl });
+  await probe.connect();
+  const tryLock = async () => (await probe.query('SELECT pg_try_advisory_lock(727275) AS ok')).rows[0].ok as boolean;
   const s = startSync(t.db, gh, cfg);
   try {
     for (let i = 0; i < 100 && !(await card(1)); i++) await new Promise((r) => setTimeout(r, 50));
     assert.equal((await card(1)).col, 'todo');
-    // a second poller does not run while the first holds the lock
+    assert.equal(await tryLock(), false);
     const before = t.github.calls.length;
     const s2 = startSync(t.db, gh, cfg);
     await new Promise((r) => setTimeout(r, 300));
     s2.stop();
-    assert.ok(t.github.calls.length >= before);
+    // only the first poller polls: its calls alone, one ProjectItems request per ~50 ms, never doubled
+    const mine = t.github.calls.length - before;
+    assert.ok(mine <= 8, `expected one poller, saw ${mine} calls in 300 ms`);
   } finally { s.stop(); }
+  let free = false;
+  for (let i = 0; i < 40 && !free; i++) { free = await tryLock(); if (!free) await new Promise((r) => setTimeout(r, 25)); }
+  assert.equal(free, true);
+  await probe.query('SELECT pg_advisory_unlock(727275)');
+  await probe.end();
+});
+
+test('sync: reassigned card returns to the Status-mapped column', async () => {
+  t.github.addIssue({ repo: REPO, number: 1, title: 'One', body: '', assignees: ['ana'], status: 'Ready' });
+  await sync();
+  t.github.setIssue(REPO, 1, { assignees: [] });
+  await sync();
+  assert.equal((await card(1)).col, 'archived');
+  t.github.setIssue(REPO, 1, { assignees: ['bo'] });
+  await sync();
+  assert.equal((await card(1)).col, 'ready');
+});
+
+test('sync: removed then re-added item comes back', async () => {
+  const issue = t.github.addIssue({ repo: REPO, number: 1, title: 'One', body: '', assignees: ['ana'] });
+  await sync();
+  const itemId = issue.itemId;
+  t.github.removeFromProject(REPO, 1);
+  await sync();
+  assert.equal((await card(1)).col, 'archived');
+  issue.itemId = itemId; // re-added with the same updatedAt
+  await sync();
+  assert.equal((await card(1)).col, 'todo');
+});
+
+test('sync: a user-archived card is not revived by an unrelated GitHub edit', async () => {
+  t.github.addIssue({ repo: REPO, number: 1, title: 'One', body: '', assignees: ['ana'] });
+  await sync();
+  await t.db.query("UPDATE cards SET col = 'archived'");
+  t.github.setIssue(REPO, 1, { title: 'Renamed' });
+  await sync();
+  assert.equal((await card(1)).col, 'archived');
+});
+
+test('sync: a failed notice does not abort the poll and is delivered on a later poll', async () => {
+  await runningCard(1, ['ana', 'bo']);
+  t.github.addIssue({ repo: REPO, number: 2, title: 'Two', body: '', assignees: ['ana'] });
+  await t.db.query(`CREATE FUNCTION boom() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected'; END $$`);
+  await t.db.query("CREATE TRIGGER boom BEFORE INSERT ON messages FOR EACH ROW WHEN (NEW.to_addr = 'person:ana') EXECUTE FUNCTION boom()");
+  try {
+    t.github.setIssue(REPO, 1, { assignees: ['bo'] });
+    await sync(); // must not throw
+    assert.equal((await card(2)).col, 'todo');
+    assert.equal((await msgs('person:ana')).length, 0);
+  } finally {
+    await t.db.query('DROP TRIGGER boom ON messages');
+    await t.db.query('DROP FUNCTION boom()');
+  }
+  await sync();
+  const m = await msgs('person:ana');
+  assert.equal(m.length, 1);
+  assert.match(m[0].body, /unassigned/);
+  await sync();
+  assert.equal((await msgs('person:ana')).length, 1);
+});
+
+test('sync: a pending set_status row keeps the board column over a stale GitHub Status', async () => {
+  t.github.addIssue({ repo: REPO, number: 1, title: 'One', body: '', assignees: ['ana'], status: 'Backlog' });
+  await sync();
+  await t.db.query("UPDATE cards SET col = 'ready'");
+  await t.db.query("INSERT INTO outbox(task, op, args) VALUES ($1, 'set_status', '{}')", [ID(1)]);
+  t.github.setIssue(REPO, 1, { title: 'Renamed' });
+  await sync();
+  assert.equal((await card(1)).col, 'ready');
+  assert.equal((await t.db.query('SELECT title FROM tasks WHERE id = $1', [ID(1)])).rows[0].title, 'Renamed');
+  t.github.setIssue(REPO, 1, { state: 'closed' });
+  await sync();
+  assert.equal((await card(1)).col, 'done');
 });
