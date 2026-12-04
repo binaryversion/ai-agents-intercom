@@ -44,8 +44,8 @@ export async function resetDb(db: Db): Promise<void> {
  * Non-issue items: addExtraItem('DraftIssue'|'PullRequest'|null) adds items whose content is that type (content: { __typename } / null).
  * Item updatedAt may differ from content.updatedAt (FakeIssue.itemUpdatedAt).
  * GraphQL errors: failNextGraphql(errors) answers the next /graphql with 200 + errors; unresolved project returns NOT_FOUND errors with projectV2: null.
- * Errors: failNext(pathPrefix, status, headers) answers the next matching request with that status and
- * body { message }. Bad bot token: 401 { message: "Bad credentials" }.
+ * Errors: failNext(pathPrefix, status, headers, message?) answers the next matching request with that status and
+ * body { message } (default 'Injected failure'). Bad bot token: 401 { message: "Bad credentials" }.
  */
 export const STATUS_OPTIONS = ['Backlog', 'Ready', 'In progress', 'In review', 'Done'];
 
@@ -76,7 +76,7 @@ export class FakeGithub {
   /** Project items whose content is not an Issue (DraftIssue, PullRequest, or null). */
   extraItems: { itemId: string; kind: 'DraftIssue' | 'PullRequest' | null; updatedAt: string }[] = [];
   private gqlErrors: { errors: unknown[]; data: unknown }[] = [];
-  private failures: { prefix: string; status: number; headers: Record<string, string> }[] = [];
+  private failures: { prefix: string; status: number; headers: Record<string, string>; message: string }[] = [];
   private lastTime = 0;
   private lastUrl = '/';
   private nextCommentId = 1_700_000_001;
@@ -106,7 +106,7 @@ export class FakeGithub {
     const fi = this.failures.findIndex((f) => path.startsWith(f.prefix));
     if (fi >= 0) {
       const [f] = this.failures.splice(fi, 1);
-      return json(f.status, { message: 'Injected failure' }, f.headers);
+      return json(f.status, { message: f.message }, f.headers);
     }
     const token = (req.headers.authorization ?? '').replace(/^(Bearer|token) /i, '');
     const u = this.users.get(token);
@@ -290,8 +290,8 @@ export class FakeGithub {
     return this.issue(repo, number)?.labels ?? [];
   }
 
-  failNext(pathPrefix: string, status: number, headers: Record<string, string> = {}): void {
-    this.failures.push({ prefix: pathPrefix, status, headers });
+  failNext(pathPrefix: string, status: number, headers: Record<string, string> = {}, message = 'Injected failure'): void {
+    this.failures.push({ prefix: pathPrefix, status, headers, message });
   }
 
   /** Answer the next GraphQL request with HTTP 200 and this `errors` array (e.g. type RATE_LIMITED). */

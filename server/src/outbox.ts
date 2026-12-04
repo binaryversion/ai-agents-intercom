@@ -138,7 +138,8 @@ async function send(db: Db, gh: Github, row: Row, task: TaskRow): Promise<{ also
     }
     case 'set_body': {
       const res = await gh.rest<{ updated_at?: string }>('PATCH', issuePath(), { body: row.args.body });
-      if (res?.updated_at) await db.query('UPDATE tasks SET gh_updated_at = $2 WHERE id = $1', [row.task, res.updated_at]);
+      // the body goes with its updatedAt: a poll that applied the pre-save body would otherwise skip this item for good
+      if (res?.updated_at) await db.query('UPDATE tasks SET gh_updated_at = $2, body = $3 WHERE id = $1', [row.task, res.updated_at, row.args.body]);
       return {};
     }
     default:

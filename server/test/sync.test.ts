@@ -265,3 +265,50 @@ test('sync: a pending set_status row keeps the board column over a stale GitHub 
   await sync();
   assert.equal((await card(1)).col, 'done');
 });
+
+test('sync: backoff has a floor of one second (retry-after: 0, reset already passed)', () => {
+  assert.equal(backoffMs(Object.assign(new Error('x'), { kind: 'retry', retryAfterMs: 0 }), 1, 30), 1000);
+  assert.equal(backoffMs(Object.assign(new Error('x'), { kind: 'retry', retryAfterMs: 400 }), 1, 30), 1000);
+  assert.equal(backoffMs(Object.assign(new Error('x'), { kind: 'retry', retryAfterMs: 7000 }), 1, 30), 7000);
+});
+
+test('sync: GitHub moving a needs_you card out of needs_you removes the needs-you label', async () => {
+  await runningCard(1);
+  await t.db.query("UPDATE cards SET col = 'needs_you' WHERE task = $1", [ID(1)]);
+  t.github.setIssue(REPO, 1, { state: 'closed' });
+  await sync();
+  assert.equal((await card(1)).col, 'done');
+  const ob = (await t.db.query('SELECT op, args FROM outbox WHERE task = $1 ORDER BY id', [ID(1)])).rows;
+  assert.deepEqual(ob, [{ op: 'remove_label', args: { name: 'needs-you' } }]);
+});
+
+test('sync: a renamed repo moves the item to the new task id and archives the old card', async () => {
+  const issue = t.github.addIssue({ repo: REPO, number: 1, title: 'T', body: 'b', assignees: ['ana'], status: 'Ready' });
+  await sync();
+  t.github.setIssue(REPO, 1, { title: 'T again' });
+  issue.repo = 'acme/app2'; // same project item, new repository name
+  await sync();
+  const neu = (await t.db.query('SELECT item_id, title FROM tasks WHERE id = $1', ['acme/app2#1'])).rows[0];
+  assert.equal(neu.item_id, issue.itemId);
+  assert.equal(neu.title, 'T again');
+  assert.equal((await t.db.query('SELECT col FROM cards WHERE task = $1', ['acme/app2#1'])).rows[0].col, 'ready');
+  assert.equal((await t.db.query('SELECT item_id FROM tasks WHERE id = $1', [ID(1)])).rows[0].item_id, null);
+  assert.equal((await card(1)).col, 'archived');
+});
+
+test('sync: one item that cannot be stored does not stop the others', async () => {
+  t.github.addIssue({ repo: REPO, number: 1, title: 'bad\u0000title', body: '', assignees: ['ana'] });
+  t.github.addIssue({ repo: REPO, number: 2, title: 'fine', body: '', assignees: ['ana'] });
+  const errors: unknown[] = [];
+  const orig = console.error;
+  console.error = (...a: unknown[]) => { errors.push(a); };
+  try {
+    const r = await sync();
+    assert.equal(r.items, 2);
+  } finally { console.error = orig; }
+  assert.equal((await card(2)).col, 'todo');
+  assert.equal(errors.length, 1);
+  assert.match(String((errors[0] as unknown[])[0]), /acme\/app#1/);
+  // the failed item is still seen: it is not treated as removed from the project
+  assert.equal((await t.db.query('SELECT 1 FROM tasks WHERE id = $1 AND in_project = false', [ID(1)])).rowCount, 0);
+});

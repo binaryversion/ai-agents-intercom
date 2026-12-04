@@ -5,6 +5,7 @@ import type { Github, GhError, ProjectItem } from './github.ts';
 import { columnFromGithub, type Column } from './mapping.ts';
 import { HttpError, type Auth } from './http.ts';
 import { sendMessage } from './messages.ts';
+import { enqueueLabel } from './outbox.ts';
 import { normalizeTask, type Queryable } from './tasks.ts';
 
 const SYSTEM: Auth = { kind: 'person', login: 'intercom' };
@@ -69,6 +70,13 @@ async function applyItem(db: Db, item: ProjectItem): Promise<boolean> {
       await c.query('UPDATE tasks SET in_project = true WHERE id = $1', [task]);
       return false;
     }
+    // a renamed repo or transferred issue keeps its project item under a new task id: the old row lets go of it
+    const moved = (await c.query(
+      'UPDATE tasks SET item_id = NULL WHERE item_id = $1 AND id <> $2 RETURNING id', [item.itemId, task],
+    )).rows;
+    for (const m of moved) {
+      await c.query("UPDATE cards SET col = 'archived', updated_at = now() WHERE task = $1 AND col <> 'archived'", [m.id]);
+    }
     await c.query(
       `UPDATE tasks SET repo=$2, issue_number=$3, issue_node_id=$4, item_id=$5, title=$6, body=$7, assignees=$8, status=$9,
          priority=$10, size=$11, issue_state=$12, gh_updated_at=$13, in_project=true WHERE id=$1`,
@@ -102,6 +110,8 @@ async function applyItem(db: Db, item: ProjectItem): Promise<boolean> {
       for (const login of (t.assignees as string[]).filter((l) => !item.assignees.includes(l))) notices.push(...lostAssignee(task, login, display, key));
     }
     if (col !== cur) await c.query('UPDATE cards SET col = $2, updated_at = now() WHERE task = $1', [task, col]);
+    // the label is not a Status, so leaving needs_you from GitHub still has to take it off
+    if (cur === 'needs_you' && col !== 'needs_you') await enqueueLabel(c, task, 'needs-you', false);
     await queue(c, notices);
     return true;
   });
@@ -113,8 +123,14 @@ export async function syncOnce(db: Db, gh: Github, _config?: Config): Promise<{ 
   let changed = 0;
   const seen: string[] = [];
   for (const item of items) {
-    seen.push(normalizeTask(`${item.repo}#${item.number}`, null));
-    if (await applyItem(db, item)) changed++;
+    const task = normalizeTask(`${item.repo}#${item.number}`, null);
+    seen.push(task);
+    // one item that cannot be stored must not stop the others; it is tried again on the next poll
+    try {
+      if (await applyItem(db, item)) changed++;
+    } catch (e) {
+      console.error(`sync: item ${task} failed`, (e as Error).message);
+    }
   }
 
   const gone = await db.tx(async (c) => {
@@ -142,11 +158,11 @@ export async function syncOnce(db: Db, gh: Github, _config?: Config): Promise<{ 
   return { items: items.length, changed, removed: gone.removed };
 }
 
-/** Delay before the next poll after a failure: GitHub's retry-after, else min(2^attempts x 5 s, 300 s). */
+/** Delay before the next poll after a failure: GitHub's retry-after, else min(2^attempts x 5 s, 300 s); at least 1 s. */
 export function backoffMs(err: unknown, attempts: number, pollSeconds: number): number {
   const e = err as Partial<GhError>;
   if (e?.kind !== 'retry') return pollSeconds * 1000;
-  return e.retryAfterMs ?? Math.min(2 ** attempts * 5, 300) * 1000;
+  return Math.max(1000, e.retryAfterMs ?? Math.min(2 ** attempts * 5, 300) * 1000);
 }
 
 export function startSync(db: Db, gh: Github, config: Config): { stop(): void } {

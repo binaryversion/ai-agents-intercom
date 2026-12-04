@@ -175,3 +175,16 @@ test('github: a request that never answers is kind retry within the timeout', as
     assert.ok(Date.now() - started < 3000);
   } finally { hang.closeAllConnections(); hang.close(); }
 });
+
+test('github: a 403 secondary rate limit without headers is kind retry', async () => {
+  const c = client();
+  gh.failNext('/repos/', 403, {}, 'You have exceeded a secondary rate limit. Please wait a few minutes before you try again.');
+  let e = await fails(c.rest('GET', '/repos/acme/app/issues/1/comments'));
+  assert.equal(e.kind, 'retry'); assert.equal(e.status, 403); assert.equal(e.retryAfterMs, null);
+  gh.failNext('/graphql', 403, {}, 'API rate limit exceeded for installation ID 1.');
+  e = await fails(c.projectItems());
+  assert.equal(e.kind, 'retry');
+  gh.failNext('/repos/', 403, {}, 'Resource not accessible by integration');
+  e = await fails(c.rest('GET', '/repos/acme/app/issues/1/comments'));
+  assert.equal(e.kind, 'fatal');
+});

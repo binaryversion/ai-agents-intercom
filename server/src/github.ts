@@ -31,7 +31,8 @@ function retryAfter(h: Headers): number | null {
 
 function classify(res: Response, what: string, detail: string): GhError {
   const msg = `GitHub ${what}: HTTP ${res.status}${detail ? ` ${detail}` : ''}`;
-  const limited = res.headers.get('x-ratelimit-remaining') === '0' || res.headers.has('retry-after');
+  // secondary rate limits may come with neither header; their message says so
+  const limited = res.headers.get('x-ratelimit-remaining') === '0' || res.headers.has('retry-after') || /rate limit/i.test(detail);
   if (res.status >= 500) return ghError('retry', res.status, msg, retryAfter(res.headers));
   if (res.status === 429 || (res.status === 403 && limited)) return ghError('retry', res.status, msg, retryAfter(res.headers));
   return ghError('fatal', res.status, msg);

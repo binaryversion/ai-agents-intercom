@@ -138,13 +138,14 @@ test('outbox: 403 without rate-limit headers marks failed and sets the card warn
   assert.match((await t.db.query('SELECT warning FROM cards WHERE task = $1', [ID(1)])).rows[0].warning, /^GitHub refused: .*403/);
 });
 
-test("outbox: set_body stores GitHub's new updatedAt", async () => {
+test("outbox: set_body stores GitHub's new updatedAt and the sent body", async () => {
   const issue = await seed();
   await tx((c) => enqueueBody(c, ID(1), 'new body'));
   await outboxOnce(t.db, gh);
   assert.equal(issue.body, 'new body');
-  const at = (await t.db.query('SELECT gh_updated_at FROM tasks WHERE id = $1', [ID(1)])).rows[0].gh_updated_at;
-  assert.equal(new Date(at).toISOString(), issue.updatedAt);
+  const tr = (await t.db.query('SELECT gh_updated_at, body FROM tasks WHERE id = $1', [ID(1)])).rows[0];
+  assert.equal(new Date(tr.gh_updated_at).toISOString(), issue.updatedAt);
+  assert.equal(tr.body, 'new body', 'the sent body is stored with its updatedAt');
 });
 
 test('outbox: enqueueStatus compares against the newest pending set_status, not only tasks.status', async () => {
@@ -155,4 +156,15 @@ test('outbox: enqueueStatus compares against the newest pending set_status, not 
   assert.equal((await rows()).length, 2);
   while ((await outboxOnce(t.db, gh)) > 0);
   assert.equal(issue.status, 'Backlog');
+});
+
+test('outbox: a 403 secondary rate limit is retried, not failed', async () => {
+  await seed();
+  await tx((c) => enqueueLabel(c, ID(1), 'needs-you', false));
+  t.github.failNext(`/repos/${REPO}/issues`, 403, {}, 'You have exceeded a secondary rate limit.');
+  await outboxOnce(t.db, gh);
+  const [r] = await rows();
+  assert.equal(r.state, 'pending');
+  assert.equal(r.attempts, 1);
+  assert.equal((await t.db.query('SELECT warning FROM cards WHERE task = $1', [ID(1)])).rows[0].warning, null);
 });
