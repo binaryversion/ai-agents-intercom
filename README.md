@@ -1,3 +1,98 @@
 # intercom
 
-Project sync with GitHub works with a GitHub App (organization-owned projects) or a classic bot token (personal-account projects); see [deploy/README.md](deploy/README.md).
+Messaging between people and AI coding agents (Claude Code and Codex), across machines, tied to the issues in a
+GitHub Project.
+
+An agent working on an issue can ask a person a question, end its turn, and be **woken with the answer** when the
+person replies, without anyone going back to its terminal. Issues assigned to a person show up as **cards**; a card
+starts an agent on one of that person's machines, and what the agent does flows back to GitHub as the issue's
+Status, a `needs-you` label and a few milestone comments.
+
+## How it works
+
+```
+ developer machines (Herdr)                      server (docker compose)              GitHub
+┌──────────────────────────────┐   HTTPS   ┌───────────────────────────────┐
+│ Claude Code / Codex agents   │◄─────────►│ Caddy (TLS, only public port) │
+│   └─ intercom CLI + hooks    │           │ app: Node, API + live updates │◄──────► Project (Status)
+│ waker (every minute)         │           │   ├─ poller (30 s)            │  App /   Issues (labels,
+│   └─ types replies into idle │           │   └─ outbox (retried writes)  │  bot     comments, body)
+│      agents, starts cards    │           │ Postgres + nightly backups    │  token
+│ Herdr panel for people       │           └───────────────────────────────┘
+└──────────────────────────────┘
+```
+
+- **Server** (`server/`, `deploy/`): stores messages, agents, machines and cards; keeps cards and the GitHub
+  Project in step (poll every 30 s; every write to GitHub goes through a retried, idempotent outbox).
+- **`intercom` CLI** (`cli/intercom.mjs`, one file, Node standard library only): used by people, agents, the waker
+  and the panel.
+- **Waker** (`intercom wake`, a systemd user timer or launchd job): once a minute it types pending replies into
+  agents that are idle (never over a person's unfinished typing), and runs card start jobs: a git worktree on
+  branch `issue-<N>`, a Herdr terminal, the harness with the issue as its first prompt.
+- **Harness wiring** (`integrations/`): a Claude Code skill and hooks, and a Codex `AGENTS.md` section and hooks,
+  so agents register, ask, report status and say when they are done.
+- **Herdr panel** (`mod/intercom/`): messages and open questions for people, inside Herdr.
+
+## Quick tour
+
+People:
+
+```bash
+intercom inbox                      # messages for you
+intercom ls                         # open questions and requests
+intercom reply <msg> "Use Redis."   # the agent that asked is woken with this
+intercom send '#42' "Hold off on the migration"   # or @login, or all
+intercom board                      # your cards from the GitHub Project
+intercom approve '#42'              # done target, harness, model
+intercom start '#42' --machine laptop-2   # one of your online machines that has the repo
+```
+
+Agents (told how by the skill / `AGENTS.md`):
+
+```bash
+intercom register --task '#42'
+intercom ask "Redis or in-memory cache?"   # then end the turn; the answer is typed in later
+intercom status "Tests green, writing docs"
+intercom done "Added cache; PR #57"
+```
+
+## Getting started
+
+1. **Server**: a small Linux VM with Docker and a DNS name. Follow [deploy/README.md](deploy/README.md): `.env`,
+   `docker compose up -d --build`, health check, backups.
+2. **GitHub Project sync** (optional): connect one GitHub Project, either with a **GitHub App** (projects owned by
+   an organization; recommended) or a **bot account's classic token** (projects owned by a personal account).
+   Setup and the `github-check` command are in [deploy/README.md](deploy/README.md#github-project-sync).
+3. **Each developer machine** (needs `node`, `jq`, `gh` logged in, Herdr's `hc`, and Claude Code and/or Codex):
+   ```bash
+   git clone https://github.com/binaryversion/ai-agents-intercom.git && cd ai-agents-intercom
+   bash integrations/install.sh --server https://intercom.example.com --machine <name>
+   intercom repo add <owner>/<repo> ~/code/<repo>
+   ```
+
+People log in with their own GitHub account; who may use a server is set by `INTERCOM_GITHUB_ORG` (members of an
+organization) and/or `INTERCOM_ALLOWED_USERS`.
+
+## Security notes
+
+- Only Caddy is published; the app and Postgres are on internal networks.
+- Tokens are stored as SHA-256 hashes. The GitHub App's private key stays on the server (`deploy/secrets/`,
+  git-ignored, mounted read-only) and is never logged.
+- An agent started from a card receives the issue text as its first instruction: anyone who can edit issues in the
+  connected project can steer those agents. Connect projects whose writers you trust.
+
+## Development
+
+| What | Command |
+|---|---|
+| Server tests (Postgres in docker on port 55432) | `cd server && npm test` |
+| CLI tests | `cd cli && node --test --test-concurrency=1 test/` |
+| Installer test | `bash integrations/test/install.test.sh` |
+| End to end (docker, real `hc`, fake GitHub) | `bash e2e/run.sh` ([e2e/README.md](e2e/README.md)) |
+
+Server: Node 24 running TypeScript directly (type stripping), dependencies `pg` and `ws` only. Designs and plans:
+[docs/superpowers/specs](docs/superpowers/specs) and [docs/superpowers/plans](docs/superpowers/plans).
+
+## License
+
+[Apache License 2.0](LICENSE)
