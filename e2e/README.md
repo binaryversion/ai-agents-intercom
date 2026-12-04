@@ -39,7 +39,7 @@ them with `compose exec`). The waker's agent command is `INTERCOM_HARNESS_CMD_CL
 so no real Claude starts. Steps, on machine-a with a local git repo registered as `acme/widgets`:
 
 7. Issue #7 assigned to ana appears on her board as `todo` (not on bob's).
-8. `approve --target local` and `start --machine machine-a`, then `wake`: a second hc terminal runs in the
+8. `approve '#7' --target local` and `start --machine machine-a` (short form, the stack sets `INTERCOM_DEFAULT_REPO`), then `wake`: a second hc terminal runs in the
    `issue-7` worktree, labelled with the agent id; GitHub Status is `In progress` with a start comment.
 9. The agent asks: GitHub has the `needs-you` label and the question comment.
 10. ana replies: the comment holds the answer, the label is gone, the card is `running`.

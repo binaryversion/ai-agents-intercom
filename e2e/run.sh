@@ -26,8 +26,19 @@ compose() {
 cleanup() {
   local code=$?
   set +e
-  if [ -z "$ISSUE_TERM" ] && [ -d "$A" ]; then ISSUE_TERM=$(on_a board --json 2>/dev/null | jq -r '.cards[] | select(.number == 7) | .terminal // empty'); fi
-  if [ -n "$ISSUE_TERM" ]; then hc kill "$ISSUE_TERM" >/dev/null 2>&1; hc rm "$ISSUE_TERM" >/dev/null 2>&1; fi
+  # Issue #7's terminal: only killed when hc shows it labelled with the card's agent id (an address may be reused).
+  if [ -d "$A" ]; then
+    local card cterm cagent
+    card=$(on_a board --json 2>/dev/null | jq -r '.cards[] | select(.number == 7) | [.terminal // "", .agentId // ""] | @tsv')
+    IFS=$'\t' read -r cterm cagent <<<"$card"
+    if [ -n "$cterm" ] && [ -n "$cagent" ]; then
+      if [ "$(hc get "$cterm" --json 2>/dev/null | jq -r '.labels["intercom.agent"] // empty')" = "$cagent" ]; then
+        hc kill "$cterm" >/dev/null 2>&1; hc rm "$cterm" >/dev/null 2>&1
+      else
+        echo "cleanup: terminal $cterm is not labelled for #7's agent; leaving it alone" >&2
+      fi
+    fi
+  fi
   if [ -n "$TERM_ADDR" ]; then hc kill "$TERM_ADDR" >/dev/null 2>&1; hc rm "$TERM_ADDR" >/dev/null 2>&1; fi
   if [ -f "$WORK/env" ]; then compose down -v --remove-orphans >/dev/null 2>&1; fi
   rm -rf "$WORK"
@@ -179,8 +190,8 @@ until_ok 40 "#7 todo on ana's board" board_has_todo
 on_b board --json | jq -e 'any(.cards[]; .number == 7) | not' >/dev/null || fail "#7 is on bob's board"
 
 step "ana approves #7 (target local) and starts it on machine-a; the waker starts the agent"
-on_a approve acme/widgets#7 --target local >/dev/null
-on_a start acme/widgets#7 --machine machine-a >/dev/null
+on_a approve '#7' --target local >/dev/null
+on_a start '#7' --machine machine-a >/dev/null
 card7_is .column running || fail "#7 is not running after start"
 on_a wake
 ISSUE_TERM=$(card7 '.terminal // empty')
@@ -200,6 +211,8 @@ q7=$(agent7 ask --json "Redis or memcached?")
 Q7=$(jq -r .short <<<"$q7")
 until_ok 40 "needs-you label and question comment on #7" \
   issue_has '(.labels | index("needs-you")) != null and any(.comments[]; contains("Redis or memcached?"))'
+on_a ls --json | jq -e --arg id "$(jq -r .id <<<"$q7")" 'any(.needsYou[]; .id == $id and .task == "#7")' >/dev/null \
+  || fail "the agent's question is not in ana's needsYou on task #7"
 card7_is .column needs_you || fail "#7 is not needs_you after the question"
 
 step "ana replies; the comment holds the answer, the label is gone, the card is running"
