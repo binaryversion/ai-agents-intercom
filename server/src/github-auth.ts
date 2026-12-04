@@ -68,7 +68,7 @@ export function createTokenSource(config: Config, fetchFn: typeof fetch, opts: {
       const err = classify(res, what, typeof json?.message === 'string' ? json.message : '');
       if (err.kind === 'retry') throw err;
       if (res.status === 401) {
-        throw ghError('fatal', 401, `GitHub App: GitHub rejected the App credentials (${what}); check INTERCOM_GITHUB_APP_ID and that the private key belongs to that App`, null);
+        throw ghError('fatal', 401, `GitHub App: GitHub rejected the App credentials (${what}); check INTERCOM_GITHUB_APP_ID, that the private key belongs to that App, and that the server clock is correct`, null);
       }
       if (res.status === 404) throw ghError('fatal', 404, notInstalled);
       throw ghError('fatal', res.status, `GitHub App: ${what} was refused (HTTP ${res.status}); the installation may be suspended or lack permissions`);
@@ -93,7 +93,11 @@ export function createTokenSource(config: Config, fetchFn: typeof fetch, opts: {
         body = await api('installation discovery', 'GET', `/users/${o}/installation`, jwt());
       }
     }
-    install = { id: Number(body.id), account: String(body.account?.login ?? owner), accountType: body.account?.type === 'User' ? 'User' : 'Organization' };
+    const login = body?.account?.login;
+    if (!Number.isSafeInteger(body?.id) || body.id <= 0 || typeof login !== 'string' || login === '') {
+      throw ghError('retry', 0, 'GitHub App: installation response is malformed (no id or account login)');
+    }
+    install = { id: body.id, account: login, accountType: body.account.type === 'User' ? 'User' : 'Organization' };
     return install;
   }
 
@@ -120,7 +124,11 @@ export function createTokenSource(config: Config, fetchFn: typeof fetch, opts: {
     mode: 'app',
     async token() {
       if (cache && cache.expiresAt - now() > RENEW_BEFORE_MS) return cache.token;
-      inflight ??= mint().finally(() => { inflight = null; });
+      inflight ??= mint().catch((e: GhError) => {
+        // inside the renewal window the old token still works until it really expires
+        if (e.kind === 'retry' && cache && now() < cache.expiresAt) return cache.token;
+        throw e;
+      }).finally(() => { inflight = null; });
       return inflight;
     },
     invalidate(token) {
@@ -128,7 +136,8 @@ export function createTokenSource(config: Config, fetchFn: typeof fetch, opts: {
     },
     async app() {
       const body = await api('app lookup', 'GET', '/app', jwt());
-      return { slug: String(body.slug), name: String(body.name) };
+      if (typeof body?.slug !== 'string' || body.slug === '') throw ghError('retry', 0, 'GitHub App: app response is malformed (no slug)');
+      return { slug: body.slug, name: typeof body.name === 'string' ? body.name : body.slug };
     },
     async installation() {
       await this.token();

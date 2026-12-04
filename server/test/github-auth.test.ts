@@ -18,7 +18,7 @@ beforeEach(() => {
 });
 
 
-function source(extra: Record<string, string> = {}, opts: { now?: () => number; privateKeyPem?: string; appId?: string } = {}) {
+function source(extra: Record<string, string> = {}, opts: { now?: () => number; privateKeyPem?: string; appId?: string; fetch?: typeof fetch } = {}) {
   const config = loadConfig({
     DATABASE_URL: 'x', INTERCOM_ALLOWED_USERS: 'ana', INTERCOM_GITHUB_API_URL: gh.url,
     INTERCOM_GITHUB_BOT_TOKEN: gh.botToken, INTERCOM_GITHUB_PROJECT_OWNER: 'acme', INTERCOM_GITHUB_PROJECT_NUMBER: '1',
@@ -28,7 +28,7 @@ function source(extra: Record<string, string> = {}, opts: { now?: () => number; 
     kind: 'app', appId: opts.appId ?? '12345', privateKeyPem: opts.privateKeyPem ?? testKeyPair().privateKeyPem,
     installationId: extra.installationId ? Number(extra.installationId) : null,
   } };
-  return createTokenSource(config, fetch, { now: opts.now });
+  return createTokenSource(config, opts.fetch ?? fetch, { now: opts.now });
 }
 
 async function fails(p: Promise<unknown>): Promise<GhError> {
@@ -132,6 +132,7 @@ test('mint 401 (bad key) is fatal and says what to check', async () => {
   assert.match(e.message, /^GitHub App: /);
   assert.match(e.message, /INTERCOM_GITHUB_APP_ID/);
   assert.match(e.message, /private key/);
+  assert.match(e.message, /clock/);
 });
 
 test('mint 404 (App not installed) is fatal and names the owner', async () => {
@@ -193,4 +194,76 @@ test('installation() returns account, type and permissions from the last mint', 
 
 test('app() returns the slug and name', async () => {
   assert.deepEqual(await source().app!(), { slug: 'acme-intercom', name: 'Acme Intercom' });
+});
+
+/** fetch that answers requests whose path matches with a fixed 200 JSON body, and passes the rest to the fake. */
+const answering = (pathRe: RegExp, body: unknown): typeof fetch => async (url, init) =>
+  pathRe.test(new URL(String(url)).pathname) ? new Response(JSON.stringify(body), { status: 200 }) : fetch(url, init);
+
+function assertRetryApp(e: GhError) {
+  assert.equal(e.name, 'Error');
+  assert.equal(e.kind, 'retry');
+  assert.match(e.message, /^GitHub App: /);
+}
+
+test('malformed installation discovery bodies are retryable GitHub App errors', async () => {
+  const bad: unknown[] = [{}, { id: 'x', account: { login: 'acme' } }, { id: -3, account: { login: 'acme' } }, { id: 0, account: { login: 'acme' } }, { id: 7.5, account: { login: 'acme' } }, { id: 5 }, { id: 5, account: { login: '' } }, null, []];
+  for (const body of bad) {
+    assertRetryApp(await fails(source({}, { fetch: answering(/\/orgs\/acme\/installation$/, body) }).token()));
+  }
+});
+
+test('malformed configured-installation lookup is a retryable GitHub App error', async () => {
+  const ts = source({ installationId: '777' }, { fetch: answering(/^\/app\/installations\/777$/, { id: 'nope' }) });
+  assertRetryApp(await fails(ts.installation!()));
+});
+
+test('malformed GET /app body is a retryable GitHub App error', async () => {
+  for (const body of [{}, { slug: '' }, { slug: 5 }]) {
+    assertRetryApp(await fails(source({}, { fetch: answering(/^\/app$/, body) }).app!()));
+  }
+});
+
+test('renewal inside the 5 minute window falls back to the cached token on a retryable mint failure', async () => {
+  gh.tokenTtlMs = 330_000;
+  let drift = 0;
+  const ts = source({ installationId: '777' }, { now: () => Date.now() + drift });
+  const a = await ts.token();
+  drift = 40_000; // 290 s left, still valid
+  gh.failNext('/app/installations/', 500);
+  assert.equal(await ts.token(), a);
+  assert.equal(gh.mints, 1);
+  drift = 40_000;
+  assert.notEqual(await ts.token(), a); // next call mints for real
+  assert.equal(gh.mints, 2);
+});
+
+test('a retryable mint failure after the cached token expired still throws', async () => {
+  gh.tokenTtlMs = 330_000;
+  let drift = 0;
+  const ts = source({ installationId: '777' }, { now: () => Date.now() + drift });
+  await ts.token();
+  drift = 331_000;
+  gh.failNext('/app/installations/', 500);
+  assert.equal((await fails(ts.token())).kind, 'retry');
+});
+
+test('a fatal mint failure inside the renewal window throws even with a valid cached token', async () => {
+  gh.tokenTtlMs = 330_000;
+  let drift = 0;
+  const ts = source({ installationId: '777' }, { now: () => Date.now() + drift });
+  await ts.token();
+  drift = 40_000;
+  gh.failNext('/app/installations/', 403);
+  assert.equal((await fails(ts.token())).kind, 'fatal');
+});
+
+test('the installation id is discovered once across two mints', async () => {
+  gh.tokenTtlMs = 1000; // always inside the renewal window
+  const ts = source();
+  const a = await ts.token();
+  const b = await ts.token();
+  assert.notEqual(a, b);
+  assert.equal(gh.mints, 2);
+  assert.equal(gh.calls.filter((c) => c.path === '/orgs/acme/installation').length, 1);
 });
