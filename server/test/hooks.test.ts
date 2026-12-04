@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { startTestApp, resetDb } from './helpers.ts';
 import { createGithub } from '../src/github.ts';
 import { syncOnce } from '../src/sync.ts';
+import { sweepOnce } from '../src/sweep.ts';
 
 let t: Awaited<ReturnType<typeof startTestApp>>;
 let gh: ReturnType<typeof createGithub>;
@@ -158,4 +159,102 @@ test('assignee is a watcher and receives agent traffic on the task', async () =>
   const m = await send(ag.token, { to: `task:${ID(1)}`, kind: 'status', body: 'hello' });
   const d = await rows('SELECT recipient_login FROM deliveries WHERE message_id = $1 AND recipient_login IS NOT NULL', [m.id]);
   assert.deepEqual(d.map((x) => x.recipient_login).sort(), ['ana', 'bob']); // owner and assignee
+});
+
+test('agent on task A messaging task:B changes card A only', async () => {
+  await seed(1); await seed(2);
+  const ag = await regAgent(ana, ID(1));
+  await t.db.query('DELETE FROM outbox');
+  const q = await send(ag.token, { to: `task:${ID(2)}`, kind: 'question', body: 'other?' });
+  const st = await send(ag.token, { task: ID(2), to: 'person:ana', kind: 'status', body: 'w' });
+  const dn = await send(ag.token, { to: `task:${ID(2)}`, kind: 'status', subkind: 'done', body: 'd' });
+  assert.equal((await card(1)).col, 'done');
+  assert.equal((await card(2)).col, 'ready');
+  assert.equal((await outbox(2)).length, 0);
+  assert.equal(await comment(`q:${q.id}`), `**ana's agent (claude-code, laptop-2)** asks:\n\nother?`);
+  assert.equal((await rows('SELECT task FROM gh_comments WHERE key = $1', [`q:${q.id}`]))[0].task, ID(1));
+  assert.equal((await rows('SELECT 1 FROM gh_comments WHERE task = $1', [ID(2)])).length, 0);
+  assert.ok(st && dn);
+});
+
+test('reply to a leftover question while the agent is gone appends but keeps needs_you', async () => {
+  await seed();
+  const ag = await regAgent(ana, ID(1));
+  const q = await send(ag.token, { kind: 'question', body: 'which db?' });
+  await api(`/agents/${ag.id}`, { method: 'DELETE' }, ag.token);
+  await t.db.query("UPDATE cards SET warning = 'agent stopped before done' WHERE task = $1", [ID(1)]);
+  await t.db.query('DELETE FROM outbox');
+  await send(ana, { kind: 'reply', replyTo: q.id, body: 'postgres' });
+  const c = await card();
+  assert.equal(c.col, 'needs_you');
+  assert.equal(c.warning, 'agent stopped before done');
+  assert.match(await comment(`q:${q.id}`), /answered:\*\*\n\npostgres$/);
+  assert.deepEqual((await outbox()).map((o) => o.op), ['comment_upsert']);
+});
+
+test('server notices from person intercom do not drive cards', async () => {
+  await seed();
+  await regAgent(ana, ID(1));
+  const sys = await login('intercom');
+  await t.db.query('DELETE FROM outbox');
+  await send(sys, { to: `task:${ID(1)}`, kind: 'status', body: 'GitHub changed' });
+  await send(sys, { to: `task:${ID(1)}`, kind: 'question', body: '?' });
+  await send(sys, { to: `task:${ID(1)}`, kind: 'status', subkind: 'done', body: 'x' });
+  assert.equal((await card()).col, 'running');
+  assert.equal((await outbox()).length, 0);
+  assert.equal((await rows('SELECT 1 FROM gh_comments')).length, 0);
+});
+
+test('done while needs_you removes the label', async () => {
+  await seed();
+  const ag = await regAgent(ana, ID(1));
+  await send(ag.token, { kind: 'question', body: 'q?' });
+  await t.db.query('DELETE FROM outbox');
+  await send(ag.token, { kind: 'status', subkind: 'done', body: 'fin' });
+  assert.equal((await card()).col, 'done');
+  assert.ok((await outbox()).some((o) => o.op === 'remove_label' && o.args.name === 'needs-you'));
+});
+
+test('agent gone via sweep moves a running card to needs_you', async () => {
+  await seed();
+  const ag = await regAgent(ana, ID(1));
+  await t.db.query("UPDATE agents SET last_seen_at = now() - interval '1 day' WHERE id = $1", [ag.id]);
+  await sweepOnce(t.db, t.config);
+  const c = await card();
+  assert.equal(c.col, 'needs_you');
+  assert.equal(c.warning, 'agent stopped before done');
+});
+
+test('agent gone via machine report moves a running card to needs_you', async () => {
+  await seed();
+  const ag = await regAgent(ana, ID(1));
+  assert.equal((await post(`/machines/${machineId}/report`, { seen: [], gone: [ag.id] }, machineTok)).status, 200);
+  const c = await card();
+  assert.equal(c.col, 'needs_you');
+  assert.equal(c.warning, 'agent stopped before done');
+});
+
+test('replacement agent after a stop returns the card to running and clears the label', async () => {
+  await seed();
+  const ag = await regAgent(ana, ID(1), 't1');
+  await api(`/agents/${ag.id}`, { method: 'DELETE' }, ag.token);
+  assert.equal((await card()).col, 'needs_you');
+  await t.db.query('DELETE FROM outbox');
+  const ag2 = await regAgent(ana, ID(1), 't2');
+  const c = await card();
+  assert.equal(c.col, 'running');
+  assert.equal(c.warning, null);
+  assert.equal(c.agent_id, ag2.id);
+  assert.ok((await outbox()).some((o) => o.op === 'remove_label'));
+});
+
+test('reply to a question on a task without a card changes nothing', async () => {
+  await seed();
+  const ag = await regAgent(ana, '#77', 't5');
+  const q = await send(ag.token, { kind: 'question', body: 'hi?' });
+  await t.db.query('DELETE FROM outbox');
+  await send(ana, { kind: 'reply', replyTo: q.id, body: 'yo' });
+  assert.equal((await rows('SELECT 1 FROM outbox')).length, 0);
+  assert.equal((await rows('SELECT 1 FROM gh_comments')).length, 0);
+  assert.equal((await card()).col, 'ready');
 });

@@ -274,6 +274,9 @@ export async function onMessage(c: Queryable, msg: HookMsg): Promise<void> {
     if (!has.rowCount) return;
     await appendComment(c, task, `q:${msg.closedQuestionId}`, `\n\n**${msg.senderLabel} answered:**\n\n${msg.body}`);
     if (card.col !== 'needs_you') return;
+    // an answer for an agent that stopped leaves the card for the person (no agent to resume the work)
+    const live = await c.query("SELECT 1 FROM agents WHERE task = $1 AND state = 'active' LIMIT 1", [task]);
+    if (!live.rowCount) return;
     const open = await c.query(
       `SELECT 1 FROM messages WHERE task = $1 AND kind IN ('question','request') AND sender_agent_id IS NOT NULL AND closed_at IS NULL LIMIT 1`,
       [task],

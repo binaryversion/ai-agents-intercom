@@ -233,7 +233,7 @@ export async function sendMessage(
       if (closed.rowCount) closedQuestionId = orig.id;
     }
     await onMessage(c, {
-      id, kind, subkind, task, body, replyTo, closedQuestionId, fromAgent: !!agent,
+      id, kind, subkind, task: agent && kind !== 'reply' ? agent.task : task, body, replyTo, closedQuestionId, fromAgent: !!agent,
       senderLabel: agent ? `${agent.owner}'s agent (${agent.harness}, ${agent.machine})` : `${auth.login} (via intercom)`,
     });
     return { id, created: true, deliveries: created };
