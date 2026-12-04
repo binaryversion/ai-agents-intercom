@@ -1,0 +1,247 @@
+import { randomUUID } from 'node:crypto';
+import type { Db } from './db.ts';
+import type { Config } from './config.ts';
+import { HttpError, type Auth } from './http.ts';
+import { displayTask, type Queryable } from './tasks.ts';
+import { statusForCard, type Column } from './mapping.ts';
+import { enqueueStatus, enqueueLabel, enqueueBody, setComment } from './outbox.ts';
+
+export const ONLINE_MINUTES = 3;
+export const JOB_TIMEOUT_MINUTES = 10;
+const DONE_TARGETS = ['none', 'local', 'draft-pr', 'pr-ready', 'merged'];
+const HARNESSES = ['claude-code', 'codex'];
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const LABEL = 'needs-you';
+
+export type Card = {
+  task: string; repo: string | null; number: number | null; title: string | null; body: string | null; url: string | null;
+  assignees: string[]; status: string | null; priority: string | null; size: string | null; issueState: string | null; ghUpdatedAt: string | null;
+  column: Column; doneTarget: string; harness: string; model: string | null; effort: string | null;
+  machine: { id: string; name: string } | null; terminal: string | null; agentId: string | null;
+  branch: string | null; warning: string | null; job: { id: string; state: string } | null;
+};
+export type MachineInfo = { id: string; name: string; online: boolean; repos: string[] };
+
+const CARD_SELECT = `
+  SELECT c.*, t.id AS task_id, t.repo, t.issue_number, t.title, t.body, t.assignees, t.status, t.priority, t.size,
+         t.issue_state, t.gh_updated_at, m.name AS machine_name, j.id AS job_id, j.state AS job_state
+  FROM cards c
+  JOIN tasks t ON t.id = c.task
+  LEFT JOIN machines m ON m.id = c.machine_id
+  LEFT JOIN start_jobs j ON j.task = c.task AND j.state IN ('pending','taken')`;
+
+function toCard(x: any, defaultRepo: string | null): Card {
+  return {
+    task: displayTask(x.task, defaultRepo), repo: x.repo, number: x.issue_number, title: x.title, body: x.body,
+    url: x.repo && x.issue_number ? `https://github.com/${x.repo}/issues/${x.issue_number}` : null,
+    assignees: x.assignees, status: x.status, priority: x.priority, size: x.size, issueState: x.issue_state,
+    ghUpdatedAt: x.gh_updated_at ? new Date(x.gh_updated_at).toISOString() : null,
+    column: x.col, doneTarget: x.done_target, harness: x.harness, model: x.model, effort: x.effort,
+    machine: x.machine_id ? { id: x.machine_id, name: x.machine_name } : null,
+    terminal: x.terminal, agentId: x.agent_id, branch: x.branch, warning: x.warning,
+    job: x.job_id ? { id: x.job_id, state: x.job_state } : null,
+  };
+}
+
+async function loadCard(c: Queryable, task: string, defaultRepo: string | null): Promise<Card> {
+  const r = await c.query(`${CARD_SELECT} WHERE c.task = $1`, [task]);
+  return toCard(r.rows[0], defaultRepo);
+}
+
+export async function board(db: Db, login: string, config: Pick<Config, 'defaultRepo'>): Promise<{ cards: Card[]; machines: MachineInfo[] }> {
+  const cards = await db.query(
+    `${CARD_SELECT}
+     WHERE c.col <> 'archived' AND EXISTS (SELECT 1 FROM unnest(t.assignees) a WHERE lower(a) = lower($1))
+     ORDER BY t.repo, t.issue_number`,
+    [login],
+  );
+  const machines = await db.query(
+    `SELECT m.id, m.name, coalesce(m.last_report_at > now() - make_interval(mins => $2), false) AS online,
+            coalesce((SELECT array_agg(r.repo ORDER BY r.repo) FROM machine_repos r WHERE r.machine_id = m.id), '{}') AS repos
+     FROM machines m WHERE m.created_by = $1 ORDER BY m.created_at, m.id`,
+    [login, ONLINE_MINUTES],
+  );
+  return {
+    cards: cards.rows.map((x) => toCard(x, config.defaultRepo)),
+    machines: machines.rows.map((m) => ({ id: m.id, name: m.name, online: m.online, repos: m.repos })),
+  };
+}
+
+/** Locks the card row (serialises actions on one task) and checks the caller is an assignee. Call first in the transaction. */
+async function lockCard(c: Queryable, auth: Auth, task: string): Promise<any> {
+  if (auth.kind !== 'person') throw new HttpError(403, 'forbidden', 'only people can act on cards');
+  const row = (await c.query(
+    `SELECT c.*, t.repo, t.issue_number, t.assignees, t.body, t.gh_updated_at
+     FROM cards c JOIN tasks t ON t.id = c.task WHERE c.task = $1 FOR UPDATE OF c`,
+    [task],
+  )).rows[0];
+  if (!row) throw new HttpError(404, 'not_found', `no card for ${task}`);
+  if (!(row.assignees as string[]).some((a) => a.toLowerCase() === auth.login.toLowerCase())) {
+    throw new HttpError(403, 'forbidden', `${auth.login} is not assigned to ${task}`);
+  }
+  return row;
+}
+
+async function setColumn(c: Queryable, task: string, col: Column, doneTarget: string): Promise<void> {
+  await c.query('UPDATE cards SET col = $2, updated_at = now() WHERE task = $1', [task, col]);
+  const status = statusForCard(col, doneTarget);
+  if (status) await enqueueStatus(c, task, status);
+}
+
+function optString(v: unknown, name: string): string | null | undefined {
+  if (v === undefined) return undefined;
+  if (v === null) return null;
+  if (typeof v !== 'string') throw new HttpError(400, 'bad_request', `${name} must be a string`);
+  return v.trim() || null;
+}
+
+export async function approveCard(
+  db: Db, auth: Auth, task: string,
+  opts: { doneTarget?: unknown; harness?: unknown; model?: unknown; effort?: unknown } = {},
+  defaultRepo: string | null = null,
+): Promise<Card> {
+  if (opts.doneTarget !== undefined && !DONE_TARGETS.includes(opts.doneTarget as string)) throw new HttpError(400, 'bad_request', `doneTarget must be one of ${DONE_TARGETS.join(', ')}`);
+  if (opts.harness !== undefined && !HARNESSES.includes(opts.harness as string)) throw new HttpError(400, 'bad_request', `harness must be one of ${HARNESSES.join(', ')}`);
+  const model = optString(opts.model, 'model');
+  const effort = optString(opts.effort, 'effort');
+  return db.tx(async (c) => {
+    const card = await lockCard(c, auth, task);
+    if (card.col !== 'todo' && card.col !== 'ready') throw new HttpError(409, 'conflict', `card is ${card.col}, only a todo or ready card can be approved`);
+    const doneTarget = (opts.doneTarget as string | undefined) ?? card.done_target;
+    await c.query(
+      'UPDATE cards SET done_target = $2, harness = $3, model = $4, effort = $5, warning = NULL WHERE task = $1',
+      [task, doneTarget, (opts.harness as string | undefined) ?? card.harness, model === undefined ? card.model : model, effort === undefined ? card.effort : effort],
+    );
+    await setColumn(c, task, 'ready', doneTarget);
+    return loadCard(c, task, defaultRepo);
+  });
+}
+
+export async function startCard(db: Db, auth: Auth, task: string, machineId: unknown, defaultRepo: string | null = null): Promise<Card> {
+  if (typeof machineId !== 'string' || !UUID.test(machineId)) throw new HttpError(400, 'bad_request', 'machineId is required');
+  return db.tx(async (c) => {
+    const card = await lockCard(c, auth, task);
+    const machine = (await c.query(
+      `SELECT id, name, created_by, coalesce(last_report_at > now() - make_interval(mins => $2), false) AS online FROM machines WHERE id = $1`,
+      [machineId.toLowerCase(), ONLINE_MINUTES],
+    )).rows[0];
+    if (!machine) throw new HttpError(400, 'bad_request', 'unknown machine');
+    if (machine.created_by !== auth.login) throw new HttpError(403, 'forbidden', 'that machine belongs to someone else');
+    if ((await c.query("SELECT 1 FROM start_jobs WHERE task = $1 AND state IN ('pending','taken')", [task])).rowCount) {
+      throw new HttpError(409, 'conflict', 'a start job is already open for this card');
+    }
+    if (card.col !== 'ready') throw new HttpError(409, 'conflict', `card is ${card.col}, only a ready card can be started`);
+    if (!machine.online) throw new HttpError(400, 'bad_request', `machine ${machine.name} is offline`);
+    if (!card.repo || !(await c.query('SELECT 1 FROM machine_repos WHERE machine_id = $1 AND repo = $2', [machine.id, card.repo])).rowCount) {
+      throw new HttpError(400, 'bad_request', `machine ${machine.name} has no checkout of ${card.repo}`);
+    }
+    await c.query(
+      'INSERT INTO start_jobs(id, task, machine_id, requested_by) VALUES ($1, $2, $3, $4)',
+      [randomUUID(), task, machine.id, auth.login],
+    );
+    await c.query(
+      "UPDATE cards SET machine_id = $2, branch = $3, terminal = NULL, agent_id = NULL, warning = NULL WHERE task = $1",
+      [task, machine.id, `issue-${card.issue_number}`],
+    );
+    await setColumn(c, task, 'running', card.done_target);
+    await setComment(c, task, `start:${task}`,
+      `**${auth.login} (via intercom)**\nStarted on ${machine.name} with ${card.harness}, target ${card.done_target}.`);
+    return loadCard(c, task, defaultRepo);
+  });
+}
+
+export async function archiveCard(db: Db, auth: Auth, task: string, defaultRepo: string | null = null): Promise<Card> {
+  return db.tx(async (c) => {
+    const card = await lockCard(c, auth, task);
+    if (card.col === 'running' || card.col === 'needs_you') throw new HttpError(409, 'conflict', `card is ${card.col}; its agent has to finish first`);
+    await setColumn(c, task, 'archived', card.done_target);
+    return loadCard(c, task, defaultRepo);
+  });
+}
+
+export async function saveBody(db: Db, auth: Auth, task: string, body: unknown, baseUpdatedAt: unknown, defaultRepo: string | null = null): Promise<Card> {
+  if (typeof body !== 'string') throw new HttpError(400, 'bad_request', 'body must be a string');
+  const base = typeof baseUpdatedAt === 'string' ? Date.parse(baseUpdatedAt) : NaN;
+  if (Number.isNaN(base)) throw new HttpError(400, 'bad_request', 'baseUpdatedAt must be an ISO timestamp');
+  return db.tx(async (c) => {
+    const card = await lockCard(c, auth, task);
+    const cur = card.gh_updated_at ? new Date(card.gh_updated_at).getTime() : null;
+    if (cur !== null && cur !== base) {
+      throw new HttpError(409, 'conflict', 'the issue changed on GitHub since you opened it', {
+        current: { body: card.body, ghUpdatedAt: new Date(cur).toISOString() },
+      });
+    }
+    await c.query('UPDATE tasks SET body = $2 WHERE id = $1', [task, body]);
+    await enqueueBody(c, task, body);
+    return loadCard(c, task, defaultRepo);
+  });
+}
+
+// ---- start jobs ----
+
+export type JobInfo = { id: string; task: string; repo: string; number: number; title: string | null; body: string | null; doneTarget: string; harness: string; model: string | null; effort: string | null; owner: string };
+
+/** A job failed: the card needs the person, and GitHub learns it. The card row is locked by the caller. */
+async function failJob(c: Queryable, job: { id: string; task: string }, error: string): Promise<void> {
+  await c.query("UPDATE start_jobs SET state = 'failed', error = $2 WHERE id = $1", [job.id, error]);
+  const card = (await c.query('SELECT col, done_target FROM cards WHERE task = $1', [job.task])).rows[0];
+  if (!card) return;
+  await c.query('UPDATE cards SET warning = $2, updated_at = now() WHERE task = $1', [job.task, error]);
+  if (card.col === 'running') {
+    await setColumn(c, job.task, 'needs_you', card.done_target);
+    await enqueueLabel(c, job.task, LABEL, true);
+  }
+}
+
+export async function machineJobs(db: Db, machineId: string): Promise<JobInfo[]> {
+  const stale = (await db.query(
+    `SELECT id, task FROM start_jobs WHERE machine_id = $1 AND state = 'taken' AND taken_at < now() - make_interval(mins => $2)`,
+    [machineId, JOB_TIMEOUT_MINUTES],
+  )).rows;
+  for (const j of stale) {
+    await db.tx(async (c) => {
+      await c.query('SELECT 1 FROM cards WHERE task = $1 FOR UPDATE', [j.task]);
+      const still = await c.query("SELECT 1 FROM start_jobs WHERE id = $1 AND state = 'taken' AND taken_at < now() - make_interval(mins => $2)", [j.id, JOB_TIMEOUT_MINUTES]);
+      if (still.rowCount) await failJob(c, j, 'start timed out');
+    });
+  }
+  const r = await db.query(
+    `UPDATE start_jobs j SET state = 'taken', taken_at = now()
+     FROM cards c, tasks t
+     WHERE j.id IN (SELECT id FROM start_jobs WHERE machine_id = $1 AND state = 'pending' ORDER BY created_at, id FOR UPDATE SKIP LOCKED)
+       AND c.task = j.task AND t.id = j.task
+     RETURNING j.id, j.created_at, j.task, j.requested_by, t.repo, t.issue_number, t.title, t.body, c.done_target, c.harness, c.model, c.effort`,
+    [machineId],
+  );
+  return r.rows
+    .sort((a, b) => a.created_at - b.created_at)
+    .map((x) => ({
+      id: x.id, task: x.task, repo: x.repo, number: x.issue_number, title: x.title, body: x.body,
+      doneTarget: x.done_target, harness: x.harness, model: x.model, effort: x.effort, owner: x.requested_by,
+    }));
+}
+
+export async function ackJob(db: Db, machineId: string, jobId: string, result: { ok?: unknown; terminal?: unknown; agentId?: unknown; error?: unknown }): Promise<void> {
+  if (!UUID.test(jobId)) throw new HttpError(404, 'not_found', 'no such job');
+  const ok = result.ok === true;
+  if (!ok && result.ok !== false) throw new HttpError(400, 'bad_request', 'ok must be true or false');
+  if (ok && (typeof result.terminal !== 'string' || !result.terminal || typeof result.agentId !== 'string' || !UUID.test(result.agentId))) {
+    throw new HttpError(400, 'bad_request', 'terminal and agentId are required');
+  }
+  const error = typeof result.error === 'string' && result.error ? result.error : 'start failed';
+  const job = (await db.query('SELECT id, task FROM start_jobs WHERE id = $1 AND machine_id = $2', [jobId, machineId])).rows[0];
+  if (!job) throw new HttpError(404, 'not_found', 'no such job');
+  await db.tx(async (c) => {
+    await c.query('SELECT 1 FROM cards WHERE task = $1 FOR UPDATE', [job.task]);
+    const cur = (await c.query('SELECT state FROM start_jobs WHERE id = $1 FOR UPDATE', [jobId])).rows[0];
+    if (cur.state === 'done' || cur.state === 'failed') return; // a retried ack
+    if (ok) {
+      const agent = (await c.query('SELECT 1 FROM agents WHERE id = $1 AND machine_id = $2', [result.agentId, machineId])).rowCount;
+      if (!agent) throw new HttpError(400, 'bad_request', 'agentId is not registered on this machine');
+      await c.query("UPDATE start_jobs SET state = 'done', terminal = $2 WHERE id = $1", [jobId, result.terminal]);
+      await c.query('UPDATE cards SET terminal = $2, agent_id = $3, updated_at = now() WHERE task = $1', [job.task, result.terminal, result.agentId]);
+    } else {
+      await failJob(c, job, error);
+    }
+  });
+}

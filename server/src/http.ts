@@ -21,10 +21,12 @@ export type Handler = (req: Req) => Promise<Res>;
 export class HttpError extends Error {
   status: number;
   code: string;
-  constructor(status: number, code: string, message: string) {
+  extra: Record<string, unknown>;
+  constructor(status: number, code: string, message: string, extra: Record<string, unknown> = {}) {
     super(message);
     this.status = status;
     this.code = code;
+    this.extra = extra;
   }
 }
 
@@ -78,7 +80,7 @@ export class Router {
       send(res, out.status, out.body);
     } catch (e) {
       if (e instanceof HttpError) {
-        send(res, e.status, { error: { code: e.code, message: e.message } });
+        send(res, e.status, { error: { code: e.code, message: e.message }, ...e.extra });
       } else {
         console.error(e);
         send(res, 500, { error: { code: 'internal', message: 'internal error' } });
