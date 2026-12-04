@@ -23,7 +23,7 @@ Status, a `needs-you` label and a few milestone comments.
 ```
 
 - **Server** (`server/`, `deploy/`): stores messages, agents, machines and cards; keeps cards and the GitHub
-  Project in step (poll every 30 s; every write to GitHub goes through a retried, idempotent outbox).
+  Project in step (polls every 30 s by default; every write to GitHub goes through a retried, idempotent outbox).
 - **`intercom` CLI** (`cli/intercom.mjs`, one file, Node standard library only): used by people, agents, the waker
   and the panel.
 - **Waker** (`intercom wake`, a systemd user timer or launchd job): once a minute it types pending replies into
@@ -63,7 +63,8 @@ intercom done "Added cache; PR #57"
 2. **GitHub Project sync** (optional): connect one GitHub Project, either with a **GitHub App** (projects owned by
    an organization; recommended) or a **bot account's classic token** (projects owned by a personal account).
    Setup and the `github-check` command are in [deploy/README.md](deploy/README.md#github-project-sync).
-3. **Each developer machine** (needs `node`, `jq`, `gh` logged in, Herdr's `hc`, and Claude Code and/or Codex):
+3. **Each developer machine** (needs `node`, `jq`, Herdr's `hc`, and Claude Code and/or Codex; `gh` logged in as
+   yourself, or pass `--token` with a GitHub token):
    ```bash
    git clone https://github.com/binaryversion/ai-agents-intercom.git && cd ai-agents-intercom
    bash integrations/install.sh --server https://intercom.example.com --machine <name>
@@ -85,7 +86,8 @@ organization) and/or `INTERCOM_ALLOWED_USERS`.
 
 | What | Command |
 |---|---|
-| Server tests (Postgres in docker on port 55432) | `cd server && npm test` |
+| Test database (once; reused by server and CLI tests) | `docker run -d --name intercom-testdb -e POSTGRES_PASSWORD=test -p 55432:5432 postgres:17-alpine` |
+| Server tests | `cd server && npm test` |
 | CLI tests | `cd cli && node --test --test-concurrency=1 test/` |
 | Installer test | `bash integrations/test/install.test.sh` |
 | End to end (docker, real `hc`, fake GitHub) | `bash e2e/run.sh` ([e2e/README.md](e2e/README.md)) |
