@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Fake `hc` for tests. State lives in the JSON file named by FAKE_HC_STATE:
 // { terminals: [{ address, agent, status, labels, sendFails? }], sends: [{ terminal, text, if }] }
-// Supports: ls --json, get <t> --json, label <t> k=v..., send [--if idle] [--json] <t> <text>.
+// Supports: run --bg --json (records runs, adds a terminal; runFails), kill, rm, ls --json, get <t> --json, label <t> k=v..., send [--if idle] [--json] <t> <text>.
 // Statuses as real hc: idle, working, done (turn ended, waiting for input), blocked, error; plain send refuses blocked.
 import fs from 'node:fs';
 
@@ -16,7 +16,17 @@ const fail = (code, kind, message) => {
 const [cmd, ...rest] = process.argv.slice(2);
 const opts = {};
 const pos = [];
+let runCmd = [];
 for (let i = 0; i < rest.length; i++) {
+  if (cmd === 'run') {
+    // run [--bg] [--json] [--no-parent] [--no-notify] [--name X] [--cwd D] <cmd...>: the command starts at the first other word
+    if (['--bg', '--no-parent', '--no-notify'].includes(rest[i])) continue;
+    if (rest[i] === '--json') { opts.json = true; continue; }
+    if (rest[i] === '--name') { opts.name = rest[++i]; continue; }
+    if (rest[i] === '--cwd') { opts.cwd = rest[++i]; continue; }
+    runCmd = rest.slice(i);
+    break;
+  }
   if (rest[i] === '--json') opts.json = true;
   else if (rest[i] === '--if') opts.if = rest[++i];
   else pos.push(rest[i]);
@@ -55,6 +65,21 @@ if (cmd === 'ls') {
   state.sends.push({ terminal: address, text, if: opts.if ?? null });
   save(state);
   process.stdout.write(JSON.stringify({ started: null, status: t.status ?? null, turn: 0 }) + '\n');
+} else if (cmd === 'run') {
+  if (state.runFails) fail(1, 'failed', 'run failed');
+  state.runs ??= [];
+  state.runs.push({ cwd: opts.cwd ?? null, name: opts.name ?? null, cmd: runCmd });
+  const n = state.terminals.reduce((m, t) => Math.max(m, Number(t.address.slice(1)) || 0), 100) + 1;
+  const program = runCmd[0]?.split('/').pop();
+  state.terminals.push({ address: `t${n}`, agent: program === 'claude' ? 'claude-code' : program, status: 'idle', labels: {} });
+  save(state);
+  process.stdout.write(JSON.stringify({ address: `t${n}` }) + '\n');
+} else if (cmd === 'kill' || cmd === 'rm') {
+  if (!find(pos[0])) fail(1, 'not_found', `no terminal ${pos[0]}`);
+  (state[cmd === 'kill' ? 'kills' : 'rms'] ??= []).push(pos[0]);
+  if (cmd === 'rm') state.terminals = state.terminals.filter((x) => x.address !== pos[0]);
+  save(state);
+  process.stdout.write('{}\n');
 } else {
   process.stderr.write(`fake hc: unsupported command ${cmd}\n`);
   process.exit(2);

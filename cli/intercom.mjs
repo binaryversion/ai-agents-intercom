@@ -438,6 +438,81 @@ cmd('done', async ({ pos, flags }) => {
   await postMessage(flags, agentIdentity(), { kind: 'status', subkind: 'done', body });
 });
 
+// ---------- repos (which GitHub repos have a checkout on this machine) ----------
+
+const reposFile = () => path.join(home(), 'repos.json');
+const readRepos = () => readJson(reposFile()) ?? {};
+const isGitWorkTree = (dir) => {
+  const r = spawnSync('git', ['-C', dir, 'rev-parse', '--is-inside-work-tree'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  return r.status === 0 && r.stdout.trim() === 'true';
+};
+
+cmd('repo', async ({ pos, flags }) => {
+  const usage = 'intercom repo add <owner/repo> <path> | rm <owner/repo> | ls [--json]';
+  const [sub, repo, dir] = pos;
+  const repos = readRepos();
+  if (sub === 'add') {
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? '') || !dir) throw new CliError(`usage: ${usage}`);
+    const abs = path.resolve(dir);
+    if (!isGitWorkTree(abs)) throw new CliError(`${abs} is not a git work tree`);
+    repos[repo] = abs;
+    writeJson(reposFile(), repos);
+    out(`${repo} -> ${abs}`);
+  } else if (sub === 'rm') {
+    if (!repo) throw new CliError(`usage: ${usage}`);
+    if (!(repo in repos)) throw new CliError(`${repo} is not in the repo list`);
+    delete repos[repo];
+    writeJson(reposFile(), repos);
+    out(`removed ${repo}`);
+  } else if (sub === 'ls') {
+    if (flags.json) printJson(repos);
+    else for (const [r, d] of Object.entries(repos)) out(`${r}  ${d}`);
+  } else throw new CliError(`usage: ${usage}`);
+});
+
+// ---------- board ----------
+
+const COLUMNS = ['todo', 'ready', 'running', 'needs_you', 'done'];
+const taskPath = (task) => encodeURIComponent(task);
+
+cmd('board', async ({ flags }) => {
+  const who = personIdentity(flags);
+  const b = await api('GET', '/board', undefined, who.token);
+  if (flags.json) return printJson(b);
+  const rank = (c) => { const i = COLUMNS.indexOf(c.column); return i < 0 ? COLUMNS.length : i; };
+  const multi = new Set(b.cards.map((c) => c.repo)).size > 1;
+  for (const c of [...b.cards].sort((x, y) => rank(x) - rank(y) || x.number - y.number)) {
+    const where = c.machine ? `  [${c.machine.name}${c.terminal ? `/${c.terminal}` : ''}]` : '';
+    out(`${multi ? c.task : `#${c.number}`}  ${c.column}  ${c.title}${where}`);
+  }
+});
+
+const printCard = (flags, c) => (flags.json ? printJson(c) : out(`${c.task}  ${c.column}  ${c.title}`));
+
+cmd('approve', async ({ pos, flags }) => {
+  if (pos.length !== 1) throw new CliError('usage: intercom approve <task> [--target T] [--harness H] [--model M] [--effort E]');
+  const who = personIdentity(flags);
+  const body = {};
+  if (flags.target) body.doneTarget = flags.target;
+  for (const k of ['harness', 'model', 'effort']) if (flags[k]) body[k] = flags[k];
+  printCard(flags, await api('POST', `/cards/${taskPath(pos[0])}/approve`, body, who.token));
+});
+
+cmd('start', async ({ pos, flags }) => {
+  if (pos.length !== 1 || !flags.machine) throw new CliError('usage: intercom start <task> --machine <name|id>');
+  const who = personIdentity(flags);
+  const { machines } = await api('GET', '/board', undefined, who.token);
+  const m = machines.find((x) => x.id === flags.machine) ?? machines.find((x) => x.name === flags.machine);
+  if (!m) throw new CliError(`no machine ${flags.machine} of yours (have: ${machines.map((x) => x.name).join(', ') || 'none'})`);
+  printCard(flags, await api('POST', `/cards/${taskPath(pos[0])}/start`, { machineId: m.id }, who.token));
+});
+
+cmd('archive', async ({ pos, flags }) => {
+  if (pos.length !== 1) throw new CliError('usage: intercom archive <task>');
+  const who = personIdentity(flags);
+  printCard(flags, await api('POST', `/cards/${taskPath(pos[0])}/archive`, {}, who.token));
+});
+
 // ---------- waker ----------
 
 const log = (s) => process.stderr.write(s + '\n');
@@ -576,14 +651,98 @@ async function revive(machine, { terminal, reg }, live) {
   return true;
 }
 
+
+// ---------- start jobs ----------
+
+const HARNESS_BIN = { 'claude-code': ['claude', 'INTERCOM_HARNESS_CMD_CLAUDE_CODE'], codex: ['codex', 'INTERCOM_HARNESS_CMD_CODEX'] };
+
+const git = (dir, args) => spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+
+/** The worktree for issue-<N>: reused when present, else created (reusing the branch when it exists). */
+function ensureWorktree(repoDir, number) {
+  const branch = `issue-${number}`;
+  const wt = path.join(path.dirname(repoDir), `${path.basename(repoDir)}-worktrees`, branch);
+  if (fs.existsSync(wt)) return wt;
+  fs.mkdirSync(path.dirname(wt), { recursive: true });
+  const exists = git(repoDir, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).status === 0;
+  const r = git(repoDir, exists ? ['worktree', 'add', wt, branch] : ['worktree', 'add', '-B', branch, wt]);
+  if (r.status !== 0) throw new CliError(`git worktree add failed: ${(r.stderr || r.stdout).trim()}`);
+  return wt;
+}
+
+const firstPrompt = (job) => `Work on GitHub issue ${job.task}: ${job.title}.\n\n${job.body ?? ''}\n\nDone target: ${job.doneTarget}. `
+  + `You are registered with intercom on ${job.task}; use intercom status for progress, intercom ask when you need a person, `
+  + 'intercom done when the target is reached.';
+
+/** Runs one start job: worktree, `hc run`, register, label. Throws on failure after cleaning up its terminal. */
+async function runJob(machine, job) {
+  const repoDir = readRepos()[job.repo];
+  if (!repoDir) throw new CliError(`no checkout of ${job.repo} on this machine (intercom repo add)`);
+  if (!isGitWorkTree(repoDir)) throw new CliError(`${repoDir} is not a git work tree`);
+  const bin = HARNESS_BIN[job.harness];
+  if (!bin) throw new CliError(`unknown harness ${job.harness}`);
+  const wt = ensureWorktree(repoDir, job.number);
+  const base = (process.env[bin[1]] || bin[0]).split(/\s+/).filter(Boolean);
+  const name = `${job.task} ${(job.title ?? '').slice(0, 40)}`.trim();
+  const run = hc(['run', '--bg', '--json', '--no-parent', '--no-notify', '--name', name, '--cwd', wt,
+    ...base, ...(job.model ? ['--model', job.model] : []), firstPrompt(job)], 60000);
+  const terminal = run.json?.address;
+  if (run.code !== 0 || !terminal) throw new CliError(`hc run failed: ${run.detail}`);
+  let agentId = null, token = null;
+  try {
+    const cred = listLogins().find((l) => l.login === job.owner);
+    if (!cred) throw new CliError(`${job.owner} is not logged in here`);
+    const r = await api('POST', '/agents', { task: job.task, machineId: machine.id, terminal, harness: job.harness }, cred.token);
+    agentId = r.id; token = r.token;
+    writeJson(agentFile(terminal), { agentId, token, task: r.task, owner: job.owner, harness: job.harness });
+    const l = hc(['label', terminal, `intercom.agent=${agentId}`]);
+    if (l.code !== 0) throw new CliError(`could not label terminal ${terminal}: ${l.detail}`);
+    return { terminal, agentId };
+  } catch (e) {
+    if (agentId) await api('DELETE', `/agents/${agentId}`, undefined, token).catch(() => {});
+    fs.rmSync(agentFile(terminal), { force: true });
+    hc(['kill', terminal]);
+    hc(['rm', terminal]);
+    throw e;
+  }
+}
+
+async function startJobs(machine) {
+  const tok = machine.token;
+  let jobs;
+  try { jobs = (await api('GET', `/machines/${machine.id}/jobs`, undefined, tok)).jobs ?? []; } catch (e) {
+    if (e.exitCode === 2) throw e;
+    if (e.status !== 409) log(`wake: could not fetch start jobs: ${e.message}`); // 409: sync is off on this server
+    return;
+  }
+  for (const job of jobs) {
+    refreshLock();
+    let result;
+    try {
+      const r = await runJob(machine, job);
+      log(`wake: started ${job.task} in ${r.terminal}`);
+      result = { ok: true, ...r };
+    } catch (e) {
+      log(`wake: start ${job.task} failed: ${e.message}`);
+      result = { ok: false, error: e.message };
+    }
+    await api('POST', `/jobs/${job.id}/ack`, result, tok);
+  }
+}
+
 async function wakePass(machine) {
   const tok = machine.token;
   await flushUnacked(tok);
+  await startJobs(machine);
   const listAgents = async () => (await api('GET', `/machines/${machine.id}/agents`, undefined, tok)).agents;
   let agents = await listAgents();
   const active = new Set(agents.map((a) => a.id));
   const stale = localAgents().filter((x) => !active.has(x.reg.agentId));
-  if (agents.length === 0 && stale.length === 0) return;
+  if (agents.length === 0 && stale.length === 0) {
+    // still report: the server derives "online" and the repo list from reports
+    await api('POST', `/machines/${machine.id}/report`, { seen: [], gone: [], repos: Object.keys(readRepos()) }, tok);
+    return;
+  }
   const ls = hc(['ls', '--json']);
   if (ls.code !== 0 || !Array.isArray(ls.json?.terminals)) throw new CliError(`hc ls failed: ${ls.detail}`);
   const live = new Map(ls.json.terminals.filter((t) => !t.state || t.state === 'live').map((t) => [t.address, t]));
@@ -622,7 +781,7 @@ async function wakePass(machine) {
     else log(`${tag(a)}: ${state}, nothing typed`);
   }
 
-  const report = await api('POST', `/machines/${machine.id}/report`, { seen, gone }, tok);
+  const report = await api('POST', `/machines/${machine.id}/report`, { seen, gone, repos: Object.keys(readRepos()) }, tok);
   // Only after the report succeeded: forget the agents so a later pass cannot revive a different session in the terminal.
   for (const a of goneAgents) {
     const file = agentFile(a.terminal);
