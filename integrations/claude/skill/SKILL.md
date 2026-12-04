@@ -19,3 +19,17 @@ intercom instead of AskUserQuestion, and report when done.
 - Never act twice on the same `[msg <short>]`.
 - When the text may start with `-`, put `--` before it so it is not read as an option:
   `intercom ask -- "--force or not?"`, `intercom reply <short> -- "-1 is fine"`.
+
+## Cards started by intercom
+
+If your first prompt names a task and a done target, you were started from a board card and are already registered
+(`intercom me` shows it). Then:
+
+- Keep `intercom status "<text>"` short, three lines: goal, done so far, next.
+- Put all open questions in one `intercom ask`, then end your turn.
+- When the done target is reached, run `intercom done "<what changed> <PR link>"`.
+- Done targets: `none` = nothing to deliver (answer or analysis only); `local` = changes committed on the branch
+  `issue-<N>` in the worktree, not pushed; `draft-pr` = pushed and a draft pull request opened; `pr-ready` = pushed
+  and a pull request ready for review (default); `merged` = the pull request is merged.
+- Card commands for people: `intercom board`, `intercom approve|start|archive <task>`; `intercom repo add|rm|ls`
+  maps `owner/repo` to a local folder on this machine.

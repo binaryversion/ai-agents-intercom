@@ -1,14 +1,14 @@
 import { loadConfig } from './config.ts';
 import { buildApp } from './app.ts';
-import { startSweep } from './sweep.ts';
+import { startBackground } from './background.ts';
 
 const config = loadConfig(process.env);
 const app = await buildApp(config);
 app.server.listen(config.port, () => console.log(`intercom listening on :${config.port}`));
-const sweep = startSweep(app.db, config);
+const background = startBackground(app, config);
 
 async function shutdown() {
-  sweep.stop();
+  background.stop();
   await app.close();
   process.exit(0);
 }

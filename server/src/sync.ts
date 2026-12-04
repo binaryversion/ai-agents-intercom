@@ -107,7 +107,7 @@ async function applyItem(db: Db, item: ProjectItem): Promise<boolean> {
   });
 }
 
-export async function syncOnce(db: Db, gh: Github, _config?: Config): Promise<{ changed: number; removed: number }> {
+export async function syncOnce(db: Db, gh: Github, _config?: Config): Promise<{ items: number; changed: number; removed: number }> {
   await drain(db); // notices left over from an earlier poll
   const items = await gh.projectItems();
   let changed = 0;
@@ -139,7 +139,7 @@ export async function syncOnce(db: Db, gh: Github, _config?: Config): Promise<{ 
     return { removed: rows.length };
   });
   await drain(db);
-  return { changed, removed: gone.removed };
+  return { items: items.length, changed, removed: gone.removed };
 }
 
 /** Delay before the next poll after a failure: GitHub's retry-after, else min(2^attempts x 5 s, 300 s). */
@@ -177,7 +177,8 @@ export function startSync(db: Db, gh: Github, config: Config): { stop(): void } 
     let delay = pollMs;
     try {
       if (await hasLock()) {
-        await syncOnce(db, gh, config);
+        const r = await syncOnce(db, gh, config);
+        console.log(`sync: ${r.items} items`);
         attempts = 0;
       }
     } catch (e) {
