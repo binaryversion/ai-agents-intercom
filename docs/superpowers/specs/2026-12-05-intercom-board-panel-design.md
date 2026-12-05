@@ -1,6 +1,6 @@
 # Intercom — Board in the Herdr panel
 
-Date: 2026-12-05 · Status: draft · Builds on phase 2 (`2026-12-04-intercom-github-sync-design.md`, "Board panel
+Date: 2026-12-05 · Status: approved · Builds on phase 2 (`2026-12-04-intercom-github-sync-design.md`, "Board panel
 (on hold)") and the phase-1 panel (`mod/intercom/`)
 
 ## Why
