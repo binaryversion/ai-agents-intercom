@@ -2,21 +2,13 @@
 // which supplies the CLI runner, the error bar, the shared reply box and the button builder.
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { decideToasts } from "./seen.js";
+import { decideToasts, loadSeen, saveSeen, oneLine } from "./seen.js";
 import { groupCards, questionFor, cardLine, cardActions, boardToastItems } from "./board.js";
 import { run, theme, notify } from "herdr";
 
 const SEEN_BOARD_KEY = "seenBoard";
-const SEEN_MAX = 500;
 const MAX_TOASTS = 3;
 
-const oneLine = (t, n = 200) => String(t ?? "").replace(/\s+/g, " ").trim().slice(0, n);
-function loadSeen(key) {
-  try { const v = JSON.parse(localStorage.getItem(key) ?? "null"); return Array.isArray(v) ? v : null; } catch { return null; }
-}
-function saveSeen(key, list) {
-  try { localStorage.setItem(key, JSON.stringify(list.slice(-SEEN_MAX))); } catch { /* per-viewer nicety only */ }
-}
 
 export class BoardView {
   constructor(panel) {
@@ -25,6 +17,7 @@ export class BoardView {
     this.machines = [];
     this.filterInput = null; // made when first needed (fonts)
     this.busy = false;
+    this.boardError = null; // own error line: the Messages poll clears the panel's every 5 s
     let open = false;
     try { open = localStorage.getItem("todoOpen") === "1"; } catch { /* ignore */ }
     this.todoOpen = open;
@@ -41,9 +34,10 @@ export class BoardView {
   async refresh() {
     const p = this.panel;
     const r = await p.cli(["board", "--json", ...p.asArgs()]);
-    if (!r.ok) { p.error = `board: ${r.err}`; return; } // keep the last good data
+    if (!r.ok) { this.boardError = `board: ${r.err}`; return; } // keep the last good data
     let data;
-    try { data = JSON.parse(r.out); } catch { p.error = "board: unreadable output"; return; }
+    try { data = JSON.parse(r.out); } catch { this.boardError = "board: unreadable output"; return; }
+    this.boardError = null;
     this.cards = data.cards ?? [];
     this.machines = data.machines ?? [];
     this.toast();
@@ -73,7 +67,7 @@ export class BoardView {
     const p = this.panel;
     cx.spawn(async (cx) => {
       const r = await p.cli(args);
-      p.error = r.ok ? null : `${what} failed: ${r.err}`;
+      this.boardError = r.ok ? null : `${what} failed: ${r.err}`;
       cx.notify();
       this.poll(cx);
       p.poll(cx);
@@ -81,8 +75,11 @@ export class BoardView {
   }
 
   openAgent(card) {
-    try { run("agent.focus", { terminal: card.terminal }); } catch (e) { this.panel.error = `open agent: ${oneLine(e?.message ?? e)}`; }
+    try { run("agent.focus", { terminal: card.terminal }); } catch (e) { this.boardError = `open agent: ${oneLine(e?.message ?? e)}`; }
   }
+
+  // forms that Task 3 adds close here too
+  closeForms() {}
 
   setTodoOpen(open, cx) {
     this.todoOpen = open;

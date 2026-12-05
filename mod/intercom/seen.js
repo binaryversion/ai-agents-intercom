@@ -15,3 +15,13 @@ export function forYouItems(needsYou, inboxItems) {
   const listed = new Set(needsYou.map((m) => m.id));
   return inboxItems.filter((i) => !listed.has(i.msg.id) && !((i.msg.kind === "question" || i.msg.kind === "request") && i.msg.closedAt));
 }
+
+// Saved lists in localStorage (per viewer); failures to read or write are ignored.
+const SEEN_MAX = 500;
+export function loadSeen(key) {
+  try { const v = JSON.parse(localStorage.getItem(key) ?? "null"); return Array.isArray(v) ? v : null; } catch { return null; }
+}
+export function saveSeen(key, list) {
+  try { localStorage.setItem(key, JSON.stringify(list.slice(-SEEN_MAX))); } catch { /* per-viewer nicety only */ }
+}
+export const oneLine = (t, n = 200) => String(t ?? "").replace(/\s+/g, " ").trim().slice(0, n);

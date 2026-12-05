@@ -3,7 +3,7 @@
 // marking read go through it too.
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { decideToasts, forYouItems } from "./seen.js";
+import { decideToasts, forYouItems, loadSeen, saveSeen, oneLine } from "./seen.js";
 import { BoardView } from "./board-view.js";
 import { exec, run, theme, notify, checking } from "herdr";
 
@@ -11,7 +11,6 @@ const POLL_MS = 5000;
 const BOARD_POLL_MS = 10000;
 const SEEN_KEY = "seen";            // ids toasted from needsYou / waiting
 const SEEN_INBOX_KEY = "seenInbox"; // inbox delivery ids toasted (own key: the first run seeds it quietly)
-const SEEN_MAX = 500;
 const MAX_TOASTS = 3;      // per poll; the rest are folded into one toast
 const KIND_MARK = { question: "?", request: "⚑", reply: "↩", status: "·", note: "·" };
 
@@ -24,16 +23,9 @@ function ago(iso) {
   return `${Math.floor(s / 86400)}d ago`;
 }
 const firstLine = (t) => String(t ?? "").split("\n").find((l) => l.trim()) ?? "";
-const oneLine = (t, n = 200) => String(t ?? "").replace(/\s+/g, " ").trim().slice(0, n);
 const mark = (m) => (m.subkind === "done" ? "✓" : KIND_MARK[m.kind] ?? "·");
 const who = (m) => `${m.from?.label ?? "?"}${m.from?.machine ? ` (${m.from.machine})` : ""}`;
 
-function loadSeen(key) {
-  try { const v = JSON.parse(localStorage.getItem(key) ?? "null"); return Array.isArray(v) ? v : null; } catch { return null; }
-}
-function saveSeen(key, list) {
-  try { localStorage.setItem(key, JSON.stringify(list.slice(-SEEN_MAX))); } catch { /* per-viewer nicety only */ }
-}
 
 const PRESSED = {};
 function button(id, text, action, { primary = false, tip = null } = {}) {
@@ -81,6 +73,8 @@ export default class Intercom extends View {
 
   setView(view, cx) {
     this.view = view;
+    this.replyTo = null;
+    this.board.closeForms();
     try { localStorage.setItem("view", view); } catch { /* ignore */ }
     cx.notify();
   }
@@ -192,6 +186,7 @@ export default class Intercom extends View {
       this.error = r.ok ? null : `reply failed: ${r.err}`;
       cx.notify();
       this.poll(cx);
+      this.board.poll(cx);
     });
     cx.notify();
   }
@@ -267,6 +262,7 @@ export default class Intercom extends View {
         }, { tip: "Act as the next logged-in person" })))
         .child(div().text_size(11.5).text_color(n ? t.blocked : t.dim).child(`● ${n} need you`)))
       .when(Boolean(this.error), (el) => el.child(div().px(10).py(5).text_size(11.5).text_color(t.blocked).bg(t.raised).child(`intercom: ${this.error}`)))
+      .when(Boolean(this.board.boardError), (el) => el.child(div().px(10).py(5).text_size(11.5).text_color(t.blocked).bg(t.raised).child(`intercom: ${this.board.boardError}`)))
       .child(v_flex().id("intercom-scroll").flex_1().min_h(0).overflow_y_scrollbar().pb(8)
         .when(this.view === "board", (el) => el.child(this.board.render(cx)))
         .when(this.view !== "board", (el) => el
