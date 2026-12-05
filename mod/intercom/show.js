@@ -15,13 +15,28 @@ async function settle(find, cx) {
 }
 
 const inflight = new Set(); // addresses being shown, across both views
+let running = 0;    // showAgent runs past the wait below
+let bgRunning = 0;  // of those, background ones (they move the screen and put it back)
+
+// A background run waits for every other run, and a foreground run waits for background ones.
+async function waitTurn(background, cx) {
+  for (let i = 0; i < 150; i++) {
+    if (background ? running === 0 : bgRunning === 0) return true;
+    await cx.sleep(200);
+  }
+  return false;
+}
 
 // Returns null on success, else an error string.
 // space: the saved { id, name } to open in (falls back to "intercom"); background: leave the screen where it is.
 export async function showAgent(target, name, cx, { space = null, background = false } = {}) {
   if (inflight.has(target.address)) return null;
   inflight.add(target.address);
+  let counted = false;
   try {
+    if (!(await waitTurn(background, cx))) return "Herdr is busy with another tab";
+    running++; counted = true;
+    if (background) bgRunning++;
     const known = machines();
     if (!herdrKnows(target, known)) {
       return `Herdr does not know machine ${target.herdrMachine}: hc machine add ${target.herdrMachine}`;
@@ -57,6 +72,8 @@ export async function showAgent(target, name, cx, { space = null, background = f
         try {
           run("space.select", { id: back.space });
           run("tab.select", { id: back.tab });
+          const focus = back.pane ? { pane: back.pane } : back.terminal ? { terminal: back.terminal } : null;
+          if (focus) run("pane.focus", focus);
         } catch { /* best effort */ }
       }
     }
@@ -65,6 +82,7 @@ export async function showAgent(target, name, cx, { space = null, background = f
   } catch (e) {
     return oneLine(e?.message ?? e);
   } finally {
+    if (counted) { running--; if (background) bgRunning--; }
     inflight.delete(target.address);
   }
 }

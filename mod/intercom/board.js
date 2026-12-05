@@ -165,3 +165,8 @@ const AUTO_OPEN_MS = 30 * 60 * 1000;
 export function shouldAutoOpen(card, saved, opened, now) {
   return card.column === "running" && !!card.terminal && !!saved && saved.machineId === card.machine?.id && now - saved.at <= AUTO_OPEN_MS && !opened;
 }
+
+// The space saved at Start, only when it was chosen on this card's machine (ids and names are per machine).
+export function spaceForCard(saved, card) {
+  return saved && saved.machineId === card.machine?.id ? saved : null;
+}

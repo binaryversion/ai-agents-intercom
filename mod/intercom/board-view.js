@@ -3,7 +3,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { loadSeen, oneLine } from "./seen.js";
-import { groupCards, questionFor, cardLine, cardActions, boardToastItems, machineChoices, nextBoardSeen, agentTarget, herdrKnows, tabName, spaceChoices, shouldAutoOpen } from "./board.js";
+import { groupCards, questionFor, cardLine, cardActions, boardToastItems, machineChoices, nextBoardSeen, agentTarget, herdrKnows, tabName, spaceChoices, shouldAutoOpen, spaceForCard } from "./board.js";
 import { showAgent } from "./show.js";
 import { theme, notify, checking, machines, spaces } from "herdr";
 
@@ -33,6 +33,7 @@ export class BoardView {
     this.model = null;      // approve inputs, made by makeInputs()
     this.effort = null;
     this.actionError = null; // a failed action: stays until the next action, a view switch or ✕
+    this.opened = new Set(); // opened:<task>:<terminal> keys, so a failing localStorage cannot repeat an open
     this.inflight = new Set(); // task ids with an action running
     this.boardError = null; // own error line: the Messages poll clears the panel's every 5 s
     this.quietOnce = false; // after a Switch: seed the new person's seen ids without toasting
@@ -70,26 +71,38 @@ export class BoardView {
   }
 
   // Open the tab of each freshly started agent in the space chosen at Start, once, without moving the screen.
+  // One after another: each run moves the screen and puts it back.
   autoOpen(cx) {
     const now = Date.now();
+    const jobs = [];
     for (const card of this.cards) {
       if (!card.terminal) continue;
-      const saved = this.savedSpace(card.task);
+      const saved = this.savedSpace(card.task, card);
       const okey = `opened:${card.task}:${card.terminal}`;
-      if (!shouldAutoOpen(card, saved, store(okey), now)) continue;
+      if (!shouldAutoOpen(card, saved, this.opened.has(okey) ? "1" : store(okey), now)) continue;
       const target = agentTarget(card.machine, card.terminal, this.panel.me);
       if (!target || !herdrKnows(target, machines())) continue;
+      // a remote machine whose layout is still loading: try again on a later poll
+      if (target.herdrMachine !== null && machines().find((m) => m.name === target.herdrMachine)?.layout !== "ready") continue;
+      this.opened.add(okey); // in memory too, in case localStorage refuses
       store(okey, "1"); // before the attempt: never a second try
-      cx.spawn(async (cx) => {
+      jobs.push({ card, target, saved });
+    }
+    if (!jobs.length) return;
+    cx.spawn(async (cx) => {
+      for (const { card, target, saved } of jobs) {
         const err = await showAgent(target, tabName(card), cx, { space: saved, background: true });
         if (err) this.actionError = `auto-open failed: ${err}`;
-        try { cx.notify(); } catch { /* the view was reloaded meanwhile */ }
-      });
-    }
+      }
+      try { cx.notify(); } catch { /* the view was reloaded meanwhile */ }
+    });
   }
 
-  savedSpace(task) {
-    try { return JSON.parse(localStorage.getItem(`space:${task}`)); } catch { return null; }
+  // The space saved at Start for this card, only when chosen on the card's current machine.
+  savedSpace(task, card) {
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem(`space:${task}`)); } catch { /* ignore */ }
+    return card ? spaceForCard(saved, card) : saved;
   }
 
   // Close the open form when its card is gone or no longer offers that action, and a card's reply box when
@@ -155,7 +168,7 @@ export class BoardView {
     this.actionError = null;
     cx.spawn(async (cx) => {
       try {
-        const err = await showAgent(target, tabName(card), cx, { space: this.savedSpace(card.task) });
+        const err = await showAgent(target, tabName(card), cx, { space: this.savedSpace(card.task, card) });
         if (err) this.actionError = `show failed: ${err}`;
       } finally { this.inflight.delete(card.task); }
       try { cx.notify(); } catch { /* the view was reloaded meanwhile */ }
@@ -206,7 +219,7 @@ export class BoardView {
     // never start on a machine that is offline or lacks the repo
     const c = machineChoices(card, this.machines, null).choices.find((x) => x.id === sel);
     if (!c?.ok) return;
-    const space = f.space ?? { id: null, name: "intercom" };
+    const space = f.space && f.spaceOf === sel ? f.space : { id: null, name: "intercom" };
     this.form = null;
     store(`space:${card.task}`, JSON.stringify({ machineId: sel, id: space.id, name: space.name, at: Date.now() }));
     this.act("start", ["start", ...this.panel.asArgs(), "--machine", sel, "--", card.task], card.task, cx, () => {
@@ -266,15 +279,17 @@ export class BoardView {
     if (!ready) {
       f.space = { id: null, name: "intercom" };
       f.spaceOf = f.sel;
+      f.loaded = false;
       return div().px(4).text_size(11.5).text_color(t.dim).child("spaces not loaded: the tab opens in intercom");
     }
     let last = null;
     try { last = JSON.parse(localStorage.getItem(`lastSpace:${card.repo}:${f.sel}`)); } catch { /* ignore */ }
     const { choices, preselect } = spaceChoices(spaces(), hm, last);
-    if (f.spaceOf !== f.sel || !choices.some((c) => c.id === f.space?.id && c.name === f.space?.name)) {
+    if (f.spaceOf !== f.sel || !f.loaded || !choices.some((c) => c.id === f.space?.id && c.name === f.space?.name)) {
       f.space = preselect;
       f.spaceOf = f.sel;
     }
+    f.loaded = true;
     return v_flex().gap(2).pt(2)
       .child(div().px(4).text_size(11).font_semibold().text_color(t.dim).child("Space"))
       .children(choices.map((c) => h_flex().id(`space-${card.task}-${c.id ?? "new"}`).gap(6).px(4).py(2).rounded(4)

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor, spaceChoices, resolveSpace, shouldAutoOpen } from "../board.js";
+import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor, spaceChoices, resolveSpace, shouldAutoOpen, spaceForCard } from "../board.js";
 
 const card = (o = {}) => ({ task: `#${o.number ?? 1}`, repo: "o/r", number: 1, title: "A title", url: "https://github.com/o/r/issues/1", column: "todo", doneTarget: "pr", harness: "claude", model: null, machine: null, terminal: null, warning: null, job: null, ghUpdatedAt: null, ...o });
 
@@ -259,5 +259,12 @@ assert.equal(shouldAutoOpen(aoCard, { ...aoSaved, machineId: "m2" }, null, aoNow
 assert.equal(shouldAutoOpen(aoCard, { ...aoSaved, at: aoNow - 31 * 60_000 }, null, aoNow), false);
 assert.equal(shouldAutoOpen(aoCard, { ...aoSaved, at: aoNow - 30 * 60_000 }, null, aoNow), true);
 assert.equal(shouldAutoOpen(aoCard, aoSaved, "1", aoNow), false);
+
+// spaceForCard
+const sfc = { machineId: "m1", id: "s1", name: "work", at: 1 };
+assert.equal(spaceForCard(sfc, card({ machine: { id: "m1", name: "mac" } })), sfc);
+assert.equal(spaceForCard(sfc, card({ machine: { id: "m2", name: "mac2" } })), null);
+assert.equal(spaceForCard(sfc, card({ machine: null })), null);
+assert.equal(spaceForCard(null, card({ machine: { id: "m1", name: "mac" } })), null);
 
 console.log("PASS");
