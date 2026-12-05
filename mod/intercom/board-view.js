@@ -16,11 +16,11 @@ export class BoardView {
     this.panel = panel;
     this.cards = [];
     this.machines = [];
-    this.filterInput = null; // made when first needed (fonts)
+    this.filterInput = null; // made by makeInputs() from the panel's init
     this.busy = false;
     this.again = false;     // a poll was asked for while one ran
     this.form = null;       // the one open form: { type: "start"|"approve", key, card, ... }
-    this.model = null;      // approve inputs, made when first needed
+    this.model = null;      // approve inputs, made by makeInputs()
     this.effort = null;
     this.actionError = null; // a failed action: stays until the next action, a view switch or ✕
     this.inflight = new Set(); // task ids with an action running
@@ -30,6 +30,9 @@ export class BoardView {
     try { open = localStorage.getItem("todoOpen") === "1"; } catch { /* ignore */ }
     this.todoOpen = open;
   }
+
+  // called from the panel's init (InputState.new is refused during render)
+  makeInputs() { this.filterState(); this.approveInputs(); }
 
   filterState() {
     if (!this.filterInput) {
