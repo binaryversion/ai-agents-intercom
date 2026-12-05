@@ -2,9 +2,9 @@
 // which supplies the CLI runner, the error bar, the shared reply box and the button builder.
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { decideToasts, loadSeen, saveSeen, oneLine } from "./seen.js";
-import { groupCards, questionFor, cardLine, cardActions, boardToastItems, machineChoices } from "./board.js";
-import { run, theme, notify } from "herdr";
+import { loadSeen, oneLine } from "./seen.js";
+import { groupCards, questionFor, cardLine, cardActions, boardToastItems, machineChoices, nextBoardSeen } from "./board.js";
+import { run, theme, notify, checking } from "herdr";
 
 const SEEN_BOARD_KEY = "seenBoard";
 const MAX_TOASTS = 3;
@@ -22,6 +22,8 @@ export class BoardView {
     this.form = null;       // the one open form: { type: "start"|"approve", key, card, ... }
     this.model = null;      // approve inputs, made when first needed
     this.effort = null;
+    this.actionError = null; // a failed action: stays until the next action, a view switch or ✕
+    this.inflight = new Set(); // task ids with an action running
     this.boardError = null; // own error line: the Messages poll clears the panel's every 5 s
     let open = false;
     try { open = localStorage.getItem("todoOpen") === "1"; } catch { /* ignore */ }
@@ -38,6 +40,7 @@ export class BoardView {
 
   async refresh() {
     const p = this.panel;
+    if (!p.me) return; // the panel loads who I am first (it polls the board once it has)
     const r = await p.cli(["board", "--json", ...p.asArgs()]);
     if (!r.ok) { this.boardError = `board: ${r.err}`; return; } // keep the last good data
     let data;
@@ -45,15 +48,25 @@ export class BoardView {
     this.boardError = null;
     this.cards = data.cards ?? [];
     this.machines = data.machines ?? [];
+    this.pruneForm();
     this.toast();
+  }
+
+  // Close the open form when its card is gone or no longer offers that action.
+  pruneForm() {
+    const f = this.form;
+    if (!f) return;
+    const card = this.cards.find((c) => c.task === f.card.task);
+    if (!card || !cardActions(card, questionFor(card, this.panel.data.needsYou)).includes(f.type)) this.form = null;
+    else f.card = card;
   }
 
   // A needs-you card with an open question toasts from the Messages poll, so it is left out here.
   toast() {
     const needsYou = this.panel.data.needsYou;
     const cards = this.cards.filter((c) => questionFor(c, needsYou) === null);
-    const r = decideToasts(loadSeen(SEEN_BOARD_KEY), boardToastItems(cards), MAX_TOASTS);
-    saveSeen(SEEN_BOARD_KEY, r.seen);
+    const r = nextBoardSeen(loadSeen(SEEN_BOARD_KEY), boardToastItems(cards), MAX_TOASTS);
+    try { localStorage.setItem(SEEN_BOARD_KEY, JSON.stringify(r.seen)); } catch { /* per-viewer nicety only */ }
     r.toasts.forEach((i) => notify({ title: i.title, body: oneLine(i.body, 160), level: i.level }));
     if (r.extra) notify({ title: `${r.extra} more cards`, level: "info" });
   }
@@ -69,12 +82,18 @@ export class BoardView {
     });
   }
 
-  // Runs a CLI action; then polls both views at once (nothing is updated optimistically).
-  act(what, args, cx) {
+  // Runs a CLI action for a card (one at a time per card); then polls both views at once (nothing is
+  // updated optimistically). onOk runs after a successful action.
+  act(what, args, task, cx, onOk) {
     const p = this.panel;
+    if (this.inflight.has(task)) return;
+    this.inflight.add(task);
+    this.actionError = null;
     cx.spawn(async (cx) => {
-      const r = await p.cli(args);
-      this.boardError = r.ok ? null : `${what} failed: ${r.err}`;
+      try {
+        const r = await p.cli(args);
+        if (r.ok) onOk?.(); else this.actionError = `${what} failed: ${r.err}`;
+      } finally { this.inflight.delete(task); }
       cx.notify();
       this.poll(cx);
       p.poll(cx);
@@ -82,7 +101,7 @@ export class BoardView {
   }
 
   openAgent(card) {
-    try { run("agent.focus", { terminal: card.terminal }); } catch (e) { this.boardError = `open agent: ${oneLine(e?.message ?? e)}`; }
+    try { run("agent.focus", { terminal: card.terminal }); } catch (e) { this.actionError = `open agent: ${oneLine(e?.message ?? e)}`; }
   }
 
   closeForms() { this.form = null; }
@@ -97,6 +116,7 @@ export class BoardView {
   }
 
   openStart(card, cx) {
+    if (this.inflight.has(card.task)) return;
     const key = `start-${card.task}`;
     if (this.form?.key === key) this.form = null;
     else {
@@ -107,6 +127,7 @@ export class BoardView {
   }
 
   openApprove(card, cx) {
+    if (this.inflight.has(card.task)) return;
     const key = `approve-${card.task}`;
     if (this.form?.key === key) this.form = null;
     else {
@@ -126,9 +147,10 @@ export class BoardView {
     // never start on a machine that is offline or lacks the repo
     const c = machineChoices(card, this.machines, null).choices.find((x) => x.id === sel);
     if (!c?.ok) return;
-    try { localStorage.setItem(`lastMachine:${card.repo}`, sel); } catch { /* ignore */ }
     this.form = null;
-    this.act("start", ["start", ...this.panel.asArgs(), "--machine", sel, "--", card.task], cx);
+    this.act("start", ["start", ...this.panel.asArgs(), "--machine", sel, "--", card.task], card.task, cx, () => {
+      try { localStorage.setItem(`lastMachine:${card.repo}`, sel); } catch { /* ignore */ }
+    });
     cx.notify();
   }
 
@@ -139,20 +161,26 @@ export class BoardView {
     const model = i.model.value().trim();
     const effort = i.effort.value().trim();
     this.form = null;
+    // a changed value is sent even when empty: that clears it on the card
     this.act("approve", ["approve", ...this.panel.asArgs(), "--target", f.target, "--harness", f.harness,
-      ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), "--", f.card.task], cx);
+      ...(model !== (f.card.model ?? "") ? ["--model", model] : []), ...(effort !== (f.card.effort ?? "") ? ["--effort", effort] : []),
+      "--", f.card.task], f.card.task, cx);
     cx.notify();
   }
 
   startForm(card) {
     const t = theme();
     const f = this.form;
-    const { choices } = machineChoices(card, this.machines, this.lastMachine(card.repo));
+    const { choices, preselect } = machineChoices(card, this.machines, this.lastMachine(card.repo));
+    if (!choices.some((c) => c.ok && c.id === f.sel)) f.sel = preselect;
     const anyOk = choices.some((c) => c.ok);
     const cancel = this.panel.button(`start-cancel-${card.task}`, "Cancel", (cx) => { this.form = null; cx.notify(); });
     if (!anyOk) {
+      const msg = this.machines.length === 0
+        ? "No machines registered. Run integrations/install.sh on a machine that has the repo."
+        : `No machine can run this card. On a machine with the repo: intercom repo add ${card.repo} <path>`;
       return v_flex().gap(4).pt(4)
-        .child(div().text_size(11.5).text_color(t.dim).child(`No machine can run this card. On a machine with the repo: intercom repo add ${card.repo} <path>`))
+        .child(div().text_size(11.5).text_color(t.dim).child(msg))
         .child(h_flex().child(cancel));
     }
     return v_flex().gap(2).pt(4)
@@ -198,7 +226,7 @@ export class BoardView {
     const buttons = cardActions(card, q).map((a) => {
       if (a === "reply") return btn("reply", "Reply…", (cx) => { this.form = null; p.replyTo = replyOpen ? null : { key, short: q.short }; p.replyInput().set_value(""); cx.notify(); });
       if (a === "agent" && card.terminal && card.machine?.id === p.me?.machine?.id) return btn("agent", "Open agent", () => this.openAgent(card));
-      if (a === "archive") return btn("archive", "Archive", (cx) => this.act("archive", ["archive", ...p.asArgs(), "--", card.task], cx));
+      if (a === "archive") return btn("archive", "Archive", (cx) => this.act("archive", ["archive", ...p.asArgs(), "--", card.task], card.task, cx));
       if (a === "open" && /^https?:\/\//.test(card.url ?? "")) return btn("open", "↗", (cx) => cx.open_url(card.url), { tip: "Open on GitHub" });
       if (a === "start") return btn("start", "Start…", (cx) => this.openStart(card, cx));
       if (a === "approve") return btn("approve", "Approve…", (cx) => this.openApprove(card, cx));
@@ -230,13 +258,17 @@ export class BoardView {
     return v_flex().gap(0).pt(8).child(head).children(rows);
   }
 
-  render(_cx) {
+  // Filter box: above the scroll area. Not made while `herdr-app check` runs (no fonts there).
+  filterRow() {
     const t = theme();
+    if (checking()) return div().px(10).pt(8).text_size(11.5).text_color(t.dim).child("Filter by # or title");
+    return h_flex().px(10).py(6).flex_shrink_0()
+      .child(div().flex_1().child(Input.new(this.filterState()).h(28).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground)));
+  }
+
+  render(_cx) {
     const filter = this.filterInput?.value() ?? "";
     const groups = groupCards(this.cards, { filter, todoOpen: this.todoOpen });
-    return v_flex().gap(0)
-      .child(h_flex().px(10).pt(8)
-        .child(div().flex_1().child(Input.new(this.filterState()).h(28).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground))))
-      .children(groups.map((g) => this.section(g)));
+    return v_flex().gap(0).children(groups.map((g) => this.section(g)));
   }
 }

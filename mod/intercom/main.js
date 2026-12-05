@@ -53,7 +53,7 @@ export default class Intercom extends View {
     this.replyTo = null;      // { key: row key, short: message short id } of the reply box that is open
     this.composing = false;
     this.view = "messages";   // "messages" | "board"
-    try { if (localStorage.getItem("view") === "board") this.view = "board"; } catch { /* ignore */ }
+    if (!checking()) { try { if (localStorage.getItem("view") === "board") this.view = "board"; } catch { /* ignore */ } }
     this.board = new BoardView(this);
     this.kind = "status";
     // text inputs are made when first needed (they load fonts, which a font-less `herdr-app check` host lacks)
@@ -74,6 +74,7 @@ export default class Intercom extends View {
     this.view = view;
     this.replyTo = null;
     this.board.closeForms();
+    this.board.actionError = null;
     try { localStorage.setItem("view", view); } catch { /* ignore */ }
     cx.notify();
   }
@@ -96,7 +97,9 @@ export default class Intercom extends View {
     if (this.busy) return;
     this.busy = true;
     cx.spawn(async (cx) => {
+      const hadMe = Boolean(this.me);
       try { await this.refresh(); } finally { this.busy = false; }
+      if (!hadMe && this.me) this.board.poll(cx); // the board needs to know who I am
       cx.notify();
     });
   }
@@ -257,11 +260,15 @@ export default class Intercom extends View {
         .when(people.length > 1, (el) => el.child(button("who", "Switch", (cx) => {
           this.login = people[(people.indexOf(this.login) + 1) % people.length];
           try { localStorage.setItem("login", this.login); } catch { /* ignore */ }
-          this.poll(cx); cx.notify();
+          this.poll(cx); this.board.poll(cx); cx.notify();
         }, { tip: "Act as the next logged-in person" })))
-        .child(div().text_size(11.5).text_color(n ? t.blocked : t.dim).child(`● ${n} need you`)))
+        .child(div().flex_shrink_0().text_size(11.5).text_color(n ? t.blocked : t.dim).child(`● ${n} need you`)))
       .when(Boolean(this.error), (el) => el.child(div().px(10).py(5).text_size(11.5).text_color(t.blocked).bg(t.raised).child(`intercom: ${this.error}`)))
+      .when(Boolean(this.board.actionError), (el) => el.child(h_flex().gap(6).px(10).py(5).items_center().bg(t.raised)
+        .child(div().flex_1().text_size(11.5).text_color(t.blocked).child(`intercom: ${this.board.actionError}`))
+        .child(button("dismiss-action", "✕", (cx) => { this.board.actionError = null; cx.notify(); }, { tip: "Dismiss" }))))
       .when(Boolean(this.board.boardError), (el) => el.child(div().px(10).py(5).text_size(11.5).text_color(t.blocked).bg(t.raised).child(`intercom: ${this.board.boardError}`)))
+      .when(this.view === "board", (el) => el.child(this.board.filterRow()))
       .child(v_flex().id("intercom-scroll").flex_1().min_h(0).overflow_y_scrollbar().pb(8)
         .when(this.view === "board", (el) => el.child(this.board.render(cx)))
         .when(this.view !== "board", (el) => el

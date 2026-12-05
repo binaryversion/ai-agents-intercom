@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems } from "../board.js";
+import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen } from "../board.js";
 
 const card = (o = {}) => ({ task: `#${o.number ?? 1}`, repo: "o/r", number: 1, title: "A title", url: "https://github.com/o/r/issues/1", column: "todo", doneTarget: "pr", harness: "claude", model: null, machine: null, terminal: null, warning: null, job: null, ghUpdatedAt: null, ...o });
 
@@ -127,5 +127,29 @@ assert.deepEqual(items, [
   { id: "warn:#1:agent died", title: "#1 needs you", body: "agent died", level: "warning" },
   { id: "done:o/r#3", title: "o/r#3 done", body: "Ship it", level: "info" },
 ]);
+
+// needs_you with both a question and a warning
+const qw = { body: "Which db?" };
+assert.equal(cardLine(card({ column: "needs_you", warning: "agent died" }), qw), "Which db? · ⚠ agent died");
+assert.deepEqual(cardActions(card({ column: "needs_you", warning: "agent died" }), qw), ["reply", "start", "open"]);
+assert.deepEqual(cardActions(card({ column: "needs_you", warning: "agent died" }), null), ["start", "open"]);
+
+// nextBoardSeen: a snapshot of the current ids, not a growing set
+const it = (id) => ({ id });
+let r = nextBoardSeen(null, [it("a"), it("b")]);
+assert.deepEqual(r, { seen: ["a", "b"], toasts: [], extra: 0 });
+r = nextBoardSeen(["a"], [it("a"), it("b")]);
+assert.deepEqual(r.toasts, [it("b")]); assert.deepEqual(r.seen, ["a", "b"]);
+r = nextBoardSeen(["a", "b"], [it("b")]);
+assert.deepEqual(r.seen, ["b"]);
+r = nextBoardSeen(r.seen, [it("a"), it("b")]); // a left and came back
+assert.deepEqual(r.toasts, [it("a")]);
+const many = Array.from({ length: 600 }, (_, i) => it(`x${i}`));
+r = nextBoardSeen(null, many);
+assert.equal(r.seen.length, 600);
+r = nextBoardSeen(r.seen, many);
+assert.deepEqual(r.toasts, []); assert.equal(r.extra, 0);
+r = nextBoardSeen([], [it("1"), it("2"), it("3"), it("4"), it("5")], 3);
+assert.equal(r.toasts.length, 3); assert.equal(r.extra, 2);
 
 console.log("PASS");

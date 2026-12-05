@@ -44,7 +44,9 @@ export function cardLine(card, question) {
   switch (card.column) {
     case "needs_you": {
       const first = question ? String(question.body ?? "").split("\n").find((l) => l.trim() !== "") : undefined;
-      return first?.trim() || card.warning || "needs you";
+      const line = first?.trim();
+      if (line) return card.warning ? `${line} · ⚠ ${card.warning}` : line;
+      return card.warning || "needs you";
     }
     case "running":
       if (card.job && (card.job.state === "pending" || card.job.state === "taken")) return machine ? `starting on ${machine}…` : "starting…";
@@ -64,7 +66,7 @@ export function cardActions(card, question) {
   const a = [];
   if (card.column === "todo") a.push("approve");
   else if (card.column === "ready") a.push("start", "approve");
-  else if (card.column === "needs_you") a.push(question ? "reply" : "start");
+  else if (card.column === "needs_you") { if (question) a.push("reply"); if (!question || card.warning) a.push("start"); }
   else if (card.column === "running") a.push("agent");
   else if (card.column === "done") a.push("archive");
   if (card.url) a.push("open");
@@ -92,4 +94,12 @@ export function boardToastItems(cards) {
     else if (c.column === "done") items.push({ id: `done:${c.task}`, title: `${c.task} done`, body: c.title, level: "info" });
   }
   return items;
+}
+
+// Toast bookkeeping for the board: `seen` is exactly the ids present now (a card that leaves and comes back
+// toasts again; the list cannot grow). stored === null is the first run: seed quietly.
+export function nextBoardSeen(stored, items, max = 3) {
+  const old = new Set(stored ?? []);
+  const fresh = stored === null ? [] : items.filter((i) => !old.has(i.id));
+  return { seen: items.map((i) => i.id), toasts: fresh.slice(0, max), extra: Math.max(0, fresh.length - max) };
 }

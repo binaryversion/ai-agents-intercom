@@ -494,7 +494,7 @@ cmd('approve', async ({ pos, flags }) => {
   const who = personIdentity(flags);
   const body = {};
   if (flags.target) body.doneTarget = flags.target;
-  for (const k of ['harness', 'model', 'effort']) if (flags[k]) body[k] = flags[k];
+  for (const k of ['harness', 'model', 'effort']) if (flags[k] !== undefined) body[k] = flags[k]; // "" clears model/effort
   printCard(flags, await api('POST', `/cards/${taskPath(pos[0])}/approve`, body, who.token));
 });
 

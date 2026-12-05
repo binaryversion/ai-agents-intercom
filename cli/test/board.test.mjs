@@ -47,6 +47,15 @@ test('board prints cards grouped by column', async () => {
   assert.equal(j.machines[0].name, 'laptop-2');
 });
 
+test('approve with an empty --model clears the model', async () => {
+  await seed(1, 'First', 'Backlog');
+  const a = await cli(['approve', '#1', '--model', 'm1', '--json']);
+  assert.equal(a.json().model, 'm1');
+  const b = await cli(['approve', '#1', '--model', '', '--json']);
+  assert.equal(b.code, 0, b.stderr);
+  assert.equal(b.json().model, null);
+});
+
 test('approve and start call the server', async () => {
   await seed(1, 'First', 'Backlog');
   const a = await cli(['approve', '#1', '--target', 'draft-pr', '--harness', 'codex', '--model', 'm1', '--json']);
