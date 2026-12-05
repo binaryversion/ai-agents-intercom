@@ -6,7 +6,7 @@ import { loadSeen, oneLine } from "./seen.js";
 import { groupCards, questionFor, cardLine, cardActions, boardToastItems, machineChoices, nextBoardSeen } from "./board.js";
 import { run, theme, notify, checking } from "herdr";
 
-const SEEN_BOARD_KEY = "seenBoard";
+const SEEN_BOARD_KEY = "seenBoard"; // per login: seenBoard:<login>
 const MAX_TOASTS = 3;
 const TARGETS = ["none", "local", "draft-pr", "pr-ready", "merged"];
 const HARNESSES = ["claude-code", "codex"];
@@ -25,6 +25,7 @@ export class BoardView {
     this.actionError = null; // a failed action: stays until the next action, a view switch or ✕
     this.inflight = new Set(); // task ids with an action running
     this.boardError = null; // own error line: the Messages poll clears the panel's every 5 s
+    this.quietOnce = false; // after a Switch: seed the new person's seen ids without toasting
     let open = false;
     try { open = localStorage.getItem("todoOpen") === "1"; } catch { /* ignore */ }
     this.todoOpen = open;
@@ -41,7 +42,9 @@ export class BoardView {
   async refresh() {
     const p = this.panel;
     if (!p.me) return; // the panel loads who I am first (it polls the board once it has)
+    const login = p.login;
     const r = await p.cli(["board", "--json", ...p.asArgs()]);
+    if (p.login !== login) return; // switched person meanwhile: the queued poll fetches the new one's board
     if (!r.ok) { this.boardError = `board: ${r.err}`; return; } // keep the last good data
     let data;
     try { data = JSON.parse(r.out); } catch { this.boardError = "board: unreadable output"; return; }
@@ -52,8 +55,15 @@ export class BoardView {
     this.toast();
   }
 
-  // Close the open form when its card is gone or no longer offers that action.
+  // Close the open form when its card is gone or no longer offers that action, and a card's reply box when
+  // its question was answered elsewhere.
   pruneForm() {
+    const p = this.panel;
+    const rt = p.replyTo;
+    if (rt?.key?.startsWith("b-")) {
+      const card = this.cards.find((c) => `b-${c.task}` === rt.key);
+      if (!card || questionFor(card, p.data.needsYou)?.short !== rt.short) p.replyTo = null;
+    }
     const f = this.form;
     if (!f) return;
     const card = this.cards.find((c) => c.task === f.card.task);
@@ -65,8 +75,10 @@ export class BoardView {
   toast() {
     const needsYou = this.panel.data.needsYou;
     const cards = this.cards.filter((c) => questionFor(c, needsYou) === null);
-    const r = nextBoardSeen(loadSeen(SEEN_BOARD_KEY), boardToastItems(cards), MAX_TOASTS);
-    try { localStorage.setItem(SEEN_BOARD_KEY, JSON.stringify(r.seen)); } catch { /* per-viewer nicety only */ }
+    const key = `${SEEN_BOARD_KEY}:${this.panel.login ?? ""}`;
+    const r = nextBoardSeen(this.quietOnce ? null : loadSeen(key), boardToastItems(cards), MAX_TOASTS);
+    this.quietOnce = false;
+    try { localStorage.setItem(key, JSON.stringify(r.seen)); } catch { /* per-viewer nicety only */ }
     r.toasts.forEach((i) => notify({ title: i.title, body: oneLine(i.body, 160), level: i.level }));
     if (r.extra) notify({ title: `${r.extra} more cards`, level: "info" });
   }
@@ -135,7 +147,8 @@ export class BoardView {
       const i = this.approveInputs();
       i.model.set_value(card.model ?? "");
       i.effort.set_value(card.effort ?? "");
-      this.form = { type: "approve", key, card, target: card.doneTarget ?? "none", harness: card.harness ?? "claude-code" };
+      this.form = { type: "approve", key, card, target: card.doneTarget ?? "none", harness: card.harness ?? "claude-code",
+        model0: card.model ?? "", effort0: card.effort ?? "" };
     }
     cx.notify();
   }
@@ -163,7 +176,7 @@ export class BoardView {
     this.form = null;
     // a changed value is sent even when empty: that clears it on the card
     this.act("approve", ["approve", ...this.panel.asArgs(), "--target", f.target, "--harness", f.harness,
-      ...(model !== (f.card.model ?? "") ? ["--model", model] : []), ...(effort !== (f.card.effort ?? "") ? ["--effort", effort] : []),
+      ...(model !== f.model0 ? ["--model", model] : []), ...(effort !== f.effort0 ? ["--effort", effort] : []),
       "--", f.card.task], f.card.task, cx);
     cx.notify();
   }

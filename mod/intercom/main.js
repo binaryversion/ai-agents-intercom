@@ -260,6 +260,9 @@ export default class Intercom extends View {
         .when(people.length > 1, (el) => el.child(button("who", "Switch", (cx) => {
           this.login = people[(people.indexOf(this.login) + 1) % people.length];
           try { localStorage.setItem("login", this.login); } catch { /* ignore */ }
+          // the board is not the previous person's any more; its first refresh for the new person is quiet
+          this.board.cards = []; this.board.machines = []; this.board.closeForms(); this.replyTo = null;
+          this.board.quietOnce = true;
           this.poll(cx); this.board.poll(cx); cx.notify();
         }, { tip: "Act as the next logged-in person" })))
         .child(div().flex_shrink_0().text_size(11.5).text_color(n ? t.blocked : t.dim).child(`● ${n} need you`)))
