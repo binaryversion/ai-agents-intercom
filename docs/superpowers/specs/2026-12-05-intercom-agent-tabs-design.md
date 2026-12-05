@@ -1,6 +1,6 @@
 # Intercom — Card agents in a Herdr tab
 
-Date: 2026-12-05 · Status: draft · Issue #69 · Builds on the board panel (`2026-12-05-intercom-board-panel-design.md`)
+Date: 2026-12-05 · Status: approved · Issue #69 · Builds on the board panel (`2026-12-05-intercom-board-panel-design.md`)
 
 ## Why
 
