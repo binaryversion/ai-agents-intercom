@@ -3,8 +3,9 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { loadSeen, oneLine } from "./seen.js";
-import { groupCards, questionFor, cardLine, cardActions, boardToastItems, machineChoices, nextBoardSeen } from "./board.js";
-import { run, theme, notify, checking } from "herdr";
+import { groupCards, questionFor, cardLine, cardActions, boardToastItems, machineChoices, nextBoardSeen, agentTarget, herdrKnows, tabName } from "./board.js";
+import { showAgent } from "./show.js";
+import { theme, notify, checking, machines } from "herdr";
 
 const SEEN_BOARD_KEY = "seenBoard"; // per login: seenBoard:<login>
 const MAX_TOASTS = 3;
@@ -115,8 +116,17 @@ export class BoardView {
     });
   }
 
-  openAgent(card) {
-    try { run("agent.focus", { terminal: card.terminal }); } catch (e) { this.actionError = `open agent: ${oneLine(e?.message ?? e)}`; }
+  show(card, target, cx) {
+    if (this.inflight.has(card.task)) return;
+    this.inflight.add(card.task);
+    this.actionError = null;
+    cx.spawn(async (cx) => {
+      try {
+        const err = await showAgent(target, tabName(card), cx);
+        if (err) this.actionError = `show failed: ${err}`;
+      } finally { this.inflight.delete(card.task); }
+      try { cx.notify(); } catch { /* the view was reloaded meanwhile */ }
+    });
   }
 
   closeForms() { this.form = null; }
@@ -239,9 +249,11 @@ export class BoardView {
     const blocked = card.column === "needs_you" && !q;
     const meta = [card.priority, card.size].filter(Boolean).join(" · ");
     const btn = (id, text, action, opts) => p.button(`${id}-${key}`, text, action, opts);
+    const target = agentTarget(card.machine, card.terminal, p.me);
+    const known = target ? herdrKnows(target, machines()) : true;
     const buttons = cardActions(card, q).map((a) => {
       if (a === "reply") return btn("reply", "Reply…", (cx) => { this.form = null; p.replyTo = replyOpen ? null : { key, short: q.short }; p.replyInput().set_value(""); cx.notify(); });
-      if (a === "agent" && card.terminal && card.machine?.id === p.me?.machine?.id) return btn("agent", "Open agent", () => this.openAgent(card));
+      if (a === "show" && target && known) return btn("show", "Show", (cx) => this.show(card, target, cx), { tip: "Show the agent in Herdr" });
       if (a === "archive") return btn("archive", "Archive", (cx) => this.act("archive", ["archive", ...p.asArgs(), "--", card.task], card.task, cx));
       if (a === "open" && /^https?:\/\//.test(card.url ?? "")) return btn("open", "↗", (cx) => cx.open_url(card.url), { tip: "Open on GitHub" });
       if (a === "start") return btn("start", "Start…", (cx) => this.openStart(card, cx));
@@ -253,7 +265,7 @@ export class BoardView {
         .child(div().text_color(t.dim).text_size(11).flex_shrink_0().child(card.task))
         .child(div().flex_1().truncate().text_size(12).font_medium().child(card.title ?? ""))
         .when(Boolean(meta), (el) => el.child(div().text_size(11).text_color(t.dim).flex_shrink_0().child(meta))))
-      .child(div().text_size(12).text_color(blocked ? t.blocked : t.muted).child(oneLine(cardLine(card, q))))
+      .child(div().text_size(12).text_color(blocked ? t.blocked : t.muted).child(oneLine(cardLine(card, q, known))))
       .when(buttons.length > 0, (el) => el.child(h_flex().gap(6).pt(2).children(buttons)))
       .when(this.form?.card?.task === card.task && this.form.type === "start", (el) => el.child(this.startForm(card)))
       .when(this.form?.card?.task === card.task && this.form.type === "approve", (el) => el.child(this.approveForm(card)))

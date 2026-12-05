@@ -39,7 +39,13 @@ export function questionFor(card, needsYou) {
   return best;
 }
 
-export function cardLine(card, question) {
+export function cardLine(card, question, known = true) {
+  const line = baseLine(card, question);
+  const live = card.column === "running" || card.column === "needs_you";
+  return !known && live && card.terminal && card.machine ? `${line} · not in Herdr: hc machine add ${card.machine.name}` : line;
+}
+
+function baseLine(card, question) {
   const machine = card.machine?.name;
   switch (card.column) {
     case "needs_you": {
@@ -61,13 +67,13 @@ export function cardLine(card, question) {
   }
 }
 
-// "agent" is only an offer: the view shows it when the terminal is on this machine.
+// "show" is only an offer: the view enables it when Herdr knows the agent's machine.
 export function cardActions(card, question) {
   const a = [];
   if (card.column === "todo") a.push("approve");
   else if (card.column === "ready") a.push("start", "approve");
-  else if (card.column === "needs_you") { if (question) a.push("reply"); if (!question || card.warning) a.push("start"); }
-  else if (card.column === "running") a.push("agent");
+  else if (card.column === "needs_you") { if (question) a.push("reply"); if (!question || card.warning) a.push("start"); if (card.terminal) a.push("show"); }
+  else if (card.column === "running") a.push("show");
   else if (card.column === "done") a.push("archive");
   if (card.url) a.push("open");
   return a;
@@ -102,4 +108,36 @@ export function nextBoardSeen(stored, items, max = 3) {
   const old = new Set(stored ?? []);
   const fresh = stored === null ? [] : items.filter((i) => !old.has(i.id));
   return { seen: items.map((i) => i.id), toasts: fresh.slice(0, max), extra: Math.max(0, fresh.length - max) };
+}
+
+// Where an agent's terminal lives in Herdr. `machine` is { id, name }; Herdr calls this computer null.
+export function agentTarget(machine, terminal, me) {
+  if (!terminal || !machine) return null;
+  const herdrMachine = machine.id === me?.machine?.id ? null : machine.name;
+  return { address: herdrMachine ? `${herdrMachine}/${terminal}` : terminal, herdrMachine, terminal };
+}
+
+export function herdrKnows(target, herdrMachines) {
+  return target.herdrMachine === null || herdrMachines.some((m) => m.name === target.herdrMachine);
+}
+
+export function tabName(card) {
+  const prefix = card.number != null ? `#${card.number}` : card.task;
+  const name = card.title ? `${prefix} ${card.title}` : prefix;
+  return name.length > 40 ? `${name.slice(0, 39)}…` : name;
+}
+
+export function paneFor(panes, target) {
+  const prefix = target.herdrMachine ? `${target.herdrMachine}/` : null;
+  return panes.find((p) => p.terminal === target.address || (prefix && p.terminal === target.terminal && String(p.tab).startsWith(prefix))) ?? null;
+}
+
+export function spaceFor(spaces, herdrMachine) {
+  return spaces.find((s) => s.name === "intercom" && (s.machine ?? null) === herdrMachine) ?? null;
+}
+
+// The tab (from spaces()) with this id, or null.
+export function tabFor(spaces, tabId) {
+  for (const s of spaces) for (const t of s.tabs ?? []) if (t.id === tabId) return t;
+  return null;
 }
