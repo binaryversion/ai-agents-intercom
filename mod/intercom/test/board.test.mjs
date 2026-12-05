@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor } from "../board.js";
+import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor, spaceChoices, resolveSpace, shouldAutoOpen } from "../board.js";
 
 const card = (o = {}) => ({ task: `#${o.number ?? 1}`, repo: "o/r", number: 1, title: "A title", url: "https://github.com/o/r/issues/1", column: "todo", doneTarget: "pr", harness: "claude", model: null, machine: null, terminal: null, warning: null, job: null, ghUpdatedAt: null, ...o });
 
@@ -223,4 +223,41 @@ const tabSpaces = [{ id: "s1", tabs: [{ id: "w1/tab1", named: true }] }, { id: "
 assert.equal(tabFor(tabSpaces, "laptop/w1/tab2").named, false);
 assert.equal(tabFor(tabSpaces, "nope"), null);
 assert.equal(tabFor([], "w1/tab1"), null);
+// spaceChoices
+const sp = (id, name, machine) => ({ id, name, ...(machine === undefined ? {} : { machine }) });
+assert.deepEqual(spaceChoices([], null, null), { choices: [{ id: null, name: "intercom", isNew: true }], preselect: { id: null, name: "intercom", isNew: true } });
+const scSpaces = [sp("s1", "work", null), sp("s2", "intercom", null), sp("m/s1", "intercom", "mac"), sp("m/s2", "docs", "mac"), sp("s3", "play")];
+const scLocal = spaceChoices(scSpaces, null, null);
+assert.deepEqual(scLocal.choices, [{ id: "s2", name: "intercom", isNew: false }, { id: "s1", name: "work", isNew: false }, { id: "s3", name: "play", isNew: false }]);
+assert.equal(scLocal.preselect, scLocal.choices[0]);
+const scMac = spaceChoices(scSpaces, "mac", null);
+assert.deepEqual(scMac.choices.map((c) => c.id), ["m/s1", "m/s2"]);
+assert.deepEqual(spaceChoices([sp("m/s2", "docs", "mac")], "mac", null).choices[0], { id: null, name: "intercom", isNew: true });
+assert.equal(spaceChoices(scSpaces, null, { id: "s1", name: "x" }).preselect.id, "s1");
+assert.equal(spaceChoices(scSpaces, null, { id: "gone", name: "play" }).preselect.id, "s3");
+assert.equal(spaceChoices(scSpaces, null, { id: "gone", name: "gone" }).preselect.id, "s2");
+
+// resolveSpace
+assert.equal(resolveSpace(scSpaces, null, { id: "s1", name: "x" }).id, "s1");
+assert.equal(resolveSpace(scSpaces, null, { id: "gone", name: "play" }).id, "s3");
+assert.equal(resolveSpace(scSpaces, null, { id: "gone", name: "gone" }).id, "s2");
+assert.equal(resolveSpace(scSpaces, null, null).id, "s2");
+assert.equal(resolveSpace(scSpaces, "mac", { id: "s1", name: "work" }).id, "m/s1");
+assert.equal(resolveSpace(scSpaces, "mac", { id: "m/s2", name: "docs" }).id, "m/s2");
+assert.equal(resolveSpace([sp("s1", "work", null)], null, null), null);
+assert.equal(resolveSpace([], "mac", { id: "a", name: "b" }), null);
+
+// shouldAutoOpen
+const aoNow = 1_000_000_000;
+const aoCard = card({ column: "running", machine: { id: "m1", name: "mac" }, terminal: "t1" });
+const aoSaved = { machineId: "m1", id: "s1", name: "work", at: aoNow - 60_000 };
+assert.equal(shouldAutoOpen(aoCard, aoSaved, null, aoNow), true);
+assert.equal(shouldAutoOpen(card({ ...aoCard, column: "ready" }), aoSaved, null, aoNow), false);
+assert.equal(shouldAutoOpen(card({ ...aoCard, terminal: null }), aoSaved, null, aoNow), false);
+assert.equal(shouldAutoOpen(aoCard, null, null, aoNow), false);
+assert.equal(shouldAutoOpen(aoCard, { ...aoSaved, machineId: "m2" }, null, aoNow), false);
+assert.equal(shouldAutoOpen(aoCard, { ...aoSaved, at: aoNow - 31 * 60_000 }, null, aoNow), false);
+assert.equal(shouldAutoOpen(aoCard, { ...aoSaved, at: aoNow - 30 * 60_000 }, null, aoNow), true);
+assert.equal(shouldAutoOpen(aoCard, aoSaved, "1", aoNow), false);
+
 console.log("PASS");
