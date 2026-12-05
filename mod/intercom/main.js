@@ -56,11 +56,15 @@ export default class Intercom extends View {
     if (!checking()) { try { if (localStorage.getItem("view") === "board") this.view = "board"; } catch { /* ignore */ } }
     this.board = new BoardView(this);
     this.kind = "status";
-    // text inputs are made when first needed (they load fonts, which a font-less `herdr-app check` host lacks)
+    // text inputs: Herdr refuses InputState.new during render, and a font-less `herdr-app check` host cannot make
+    // them at all, so they are made here, once, only outside the check
     this.reply = null;
     this.to = null;
     this.text = null;
     if (checking()) return;
+    this.replyInput();
+    this.newInputs();
+    this.board.makeInputs();
     cx.timer.every(POLL_MS, (cx) => this.poll(cx));
     cx.timer.every(BOARD_POLL_MS, (cx) => this.board.poll(cx));
     this.poll(cx);
