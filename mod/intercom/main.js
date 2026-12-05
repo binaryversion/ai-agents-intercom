@@ -4,9 +4,11 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { decideToasts, forYouItems } from "./seen.js";
+import { BoardView } from "./board-view.js";
 import { exec, run, theme, notify, checking } from "herdr";
 
 const POLL_MS = 5000;
+const BOARD_POLL_MS = 10000;
 const SEEN_KEY = "seen";            // ids toasted from needsYou / waiting
 const SEEN_INBOX_KEY = "seenInbox"; // inbox delivery ids toasted (own key: the first run seeds it quietly)
 const SEEN_MAX = 500;
@@ -59,6 +61,9 @@ export default class Intercom extends View {
     this.busy = false;
     this.replyTo = null;      // { key: row key, short: message short id } of the reply box that is open
     this.composing = false;
+    this.view = "messages";   // "messages" | "board"
+    try { if (localStorage.getItem("view") === "board") this.view = "board"; } catch { /* ignore */ }
+    this.board = new BoardView(this);
     this.kind = "status";
     // text inputs are made when first needed (they load fonts, which a font-less `herdr-app check` host lacks)
     this.reply = null;
@@ -66,7 +71,18 @@ export default class Intercom extends View {
     this.text = null;
     if (checking()) return;
     cx.timer.every(POLL_MS, (cx) => this.poll(cx));
+    cx.timer.every(BOARD_POLL_MS, (cx) => this.board.poll(cx));
     this.poll(cx);
+    this.board.poll(cx);
+  }
+
+  // for BoardView, which cannot import this file
+  button(id, text, action, opts) { return button(id, text, action, opts); }
+
+  setView(view, cx) {
+    this.view = view;
+    try { localStorage.setItem("view", view); } catch { /* ignore */ }
+    cx.notify();
   }
 
   // Runs the intercom CLI. Resolves {ok, out, err}; never rejects.
@@ -241,6 +257,8 @@ export default class Intercom extends View {
     return v_flex().id("intercom").size_full().bg(t.surface).text_color(t.foreground).text_size(12)
       .child(h_flex().h(34).px(10).gap(8).items_center().flex_shrink_0().border_b_1().border_color(t.border)
         .child(div().font_semibold().child("Intercom"))
+        .child(button("view-messages", "Messages", (cx) => this.setView("messages", cx), { primary: this.view === "messages" }))
+        .child(button("view-board", "Board", (cx) => this.setView("board", cx), { primary: this.view === "board" }))
         .child(div().flex_1().truncate().text_size(11).text_color(t.dim).child(this.login ? `as ${this.login}` : ""))
         .when(people.length > 1, (el) => el.child(button("who", "Switch", (cx) => {
           this.login = people[(people.indexOf(this.login) + 1) % people.length];
@@ -250,13 +268,15 @@ export default class Intercom extends View {
         .child(div().text_size(11.5).text_color(n ? t.blocked : t.dim).child(`● ${n} need you`)))
       .when(Boolean(this.error), (el) => el.child(div().px(10).py(5).text_size(11.5).text_color(t.blocked).bg(t.raised).child(`intercom: ${this.error}`)))
       .child(v_flex().id("intercom-scroll").flex_1().min_h(0).overflow_y_scrollbar().pb(8)
-        .child(this.section("NEEDS YOU", n, d.needsYou.map((m) => this.row(m, "n", { actions: true }))))
-        .child(this.section("FOR YOU", forYou.length, forYou.map((i) =>
-          this.row(i.msg, "f", { actions: true, onDismiss: (cx) => this.dismiss(i, cx) }))))
-        .child(this.section("WAITING TOO LONG", d.waiting.length, d.waiting.map((w) =>
-          this.row(w.msg, "w", { note: `${w.msg.to ? `to ${w.msg.to} ` : ""}${w.reason}` }))))
-        .child(this.section("RECENT", 0, d.recent.map((m) => this.row(m, "r")))))
-      .child(this.composer(cx));
+        .when(this.view === "board", (el) => el.child(this.board.render(cx)))
+        .when(this.view !== "board", (el) => el
+          .child(this.section("NEEDS YOU", n, d.needsYou.map((m) => this.row(m, "n", { actions: true }))))
+          .child(this.section("FOR YOU", forYou.length, forYou.map((i) =>
+            this.row(i.msg, "f", { actions: true, onDismiss: (cx) => this.dismiss(i, cx) }))))
+          .child(this.section("WAITING TOO LONG", d.waiting.length, d.waiting.map((w) =>
+            this.row(w.msg, "w", { note: `${w.msg.to ? `to ${w.msg.to} ` : ""}${w.reason}` }))))
+          .child(this.section("RECENT", 0, d.recent.map((m) => this.row(m, "r"))))))
+      .when(this.view !== "board", (el) => el.child(this.composer(cx)));
   }
 
   composer(cx) {

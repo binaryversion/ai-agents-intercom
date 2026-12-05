@@ -72,6 +72,7 @@ assert.equal(cardLine(card({ column: "needs_you", warning: "agent died" }), null
 assert.equal(cardLine(card({ column: "needs_you" }), null), "needs you");
 assert.equal(cardLine(card({ column: "running", machine: mach, job: { id: "j", state: "pending" } })), "starting on mac…");
 assert.equal(cardLine(card({ column: "running", machine: mach, job: { id: "j", state: "taken" } })), "starting on mac…");
+assert.equal(cardLine(card({ column: "running", machine: null, job: { id: "j", state: "pending" } })), "starting…");
 assert.equal(cardLine(card({ column: "running", machine: mach, terminal: "t1", job: { id: "j", state: "running" } })), "on mac/t1");
 assert.equal(cardLine(card({ column: "running", machine: mach })), "on mac");
 assert.equal(cardLine(card({ column: "running" })), "running");

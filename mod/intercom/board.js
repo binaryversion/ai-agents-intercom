@@ -47,7 +47,7 @@ export function cardLine(card, question) {
       return first?.trim() || card.warning || "needs you";
     }
     case "running":
-      if (card.job && (card.job.state === "pending" || card.job.state === "taken")) return `starting on ${machine}…`;
+      if (card.job && (card.job.state === "pending" || card.job.state === "taken")) return machine ? `starting on ${machine}…` : "starting…";
       if (!machine) return "running";
       return card.terminal ? `on ${machine}/${card.terminal}` : `on ${machine}`;
     case "ready":
