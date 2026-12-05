@@ -1,0 +1,155 @@
+import assert from "node:assert/strict";
+import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen } from "../board.js";
+
+const card = (o = {}) => ({ task: `#${o.number ?? 1}`, repo: "o/r", number: 1, title: "A title", url: "https://github.com/o/r/issues/1", column: "todo", doneTarget: "pr", harness: "claude", model: null, machine: null, terminal: null, warning: null, job: null, ghUpdatedAt: null, ...o });
+
+// sections
+assert.deepEqual(SECTIONS.map((s) => s[0]), ["needs_you", "running", "ready", "done", "todo"]);
+assert.deepEqual(SECTIONS.map((s) => s[1]), ["NEEDS YOU", "RUNNING", "READY", "DONE", "TO DO"]);
+
+// filter
+const c2410 = card({ number: 2410, title: "Fix Login bug" });
+assert.ok(matchesFilter(c2410, ""));
+assert.ok(matchesFilter(c2410, "  "));
+assert.ok(matchesFilter(c2410, "#2410"));
+assert.ok(matchesFilter(c2410, "2410"));
+assert.ok(matchesFilter(c2410, "241"));
+assert.ok(matchesFilter(c2410, "login"));
+assert.ok(matchesFilter(c2410, " LOGIN B "));
+assert.ok(!matchesFilter(c2410, "nope"));
+assert.ok(!matchesFilter(c2410, "#9"));
+
+// grouping: needs_you always present, empty others dropped
+let g = groupCards([]);
+assert.deepEqual(g.map((s) => s.key), ["needs_you"]);
+assert.equal(g[0].title, "NEEDS YOU");
+assert.equal(g[0].count, 0);
+
+// order and number sort, unknown column ignored
+g = groupCards([
+  card({ number: 5, column: "ready" }), card({ number: 3, column: "ready" }),
+  card({ number: 9, column: "running" }), card({ number: 7, column: "weird" }),
+  card({ number: 2, column: "todo" }), card({ number: 4, column: "needs_you" }),
+], { todoOpen: true });
+assert.deepEqual(g.map((s) => s.key), ["needs_you", "running", "ready", "todo"]);
+assert.deepEqual(g[2].cards.map((c) => c.number), [3, 5]);
+assert.equal(g[2].count, 2);
+assert.equal(g[2].folded, false);
+
+// done: ghUpdatedAt desc, nulls last, cut with more
+const dones = [card({ number: 1, column: "done", ghUpdatedAt: null }), card({ number: 2, column: "done", ghUpdatedAt: "2026-01-02" }), card({ number: 3, column: "done", ghUpdatedAt: "2026-01-03" })];
+g = groupCards(dones);
+const done = g.find((s) => s.key === "done");
+assert.deepEqual(done.cards.map((c) => c.number), [3, 2, 1]);
+assert.equal(done.more, 0);
+const cut = groupCards(dones, { doneLimit: 2 }).find((s) => s.key === "done");
+assert.deepEqual(cut.cards.map((c) => c.number), [3, 2]);
+assert.equal(cut.more, 1);
+assert.equal(cut.count, 3);
+
+// todo folded
+const todos = [card({ number: 1, title: "alpha" }), card({ number: 2, title: "beta" })];
+let t = groupCards(todos).find((s) => s.key === "todo");
+assert.equal(t.folded, true); assert.deepEqual(t.cards, []); assert.equal(t.count, 2);
+t = groupCards(todos, { todoOpen: true }).find((s) => s.key === "todo");
+assert.equal(t.folded, false); assert.equal(t.cards.length, 2);
+t = groupCards(todos, { filter: "alp" }).find((s) => s.key === "todo");
+assert.equal(t.folded, false); assert.equal(t.cards.length, 1); assert.equal(t.count, 1);
+assert.equal(groupCards(todos, { filter: "zzz" }).find((s) => s.key === "todo"), undefined);
+assert.equal(groupCards(todos, { filter: "zzz" })[0].key, "needs_you");
+
+// questionFor
+const m = (id, kind, task, createdAt) => ({ id, kind, task, createdAt });
+const msgs = [m("a", "question", "#1", "2026-01-01"), m("b", "request", "#1", "2026-01-03"), m("c", "status", "#1", "2026-01-05"), m("d", "question", "#2", "2026-01-09"), m("e", "question", "#1", "2026-01-02")];
+assert.equal(questionFor(card({ task: "#1" }), msgs).id, "b");
+assert.equal(questionFor(card({ task: "#3" }), msgs), null);
+assert.equal(questionFor(card({ task: "#1" }), []), null);
+
+// cardLine
+const mach = { id: "m1", name: "mac" };
+assert.equal(cardLine(card({ column: "needs_you" }), { body: "\n  \nWhich db?\nmore" }), "Which db?");
+assert.equal(cardLine(card({ column: "needs_you", warning: "agent died" }), null), "agent died");
+assert.equal(cardLine(card({ column: "needs_you" }), null), "needs you");
+assert.equal(cardLine(card({ column: "running", machine: mach, job: { id: "j", state: "pending" } })), "starting on mac…");
+assert.equal(cardLine(card({ column: "running", machine: mach, job: { id: "j", state: "taken" } })), "starting on mac…");
+assert.equal(cardLine(card({ column: "running", machine: null, job: { id: "j", state: "pending" } })), "starting…");
+assert.equal(cardLine(card({ column: "running", machine: mach, terminal: "t1", job: { id: "j", state: "running" } })), "on mac/t1");
+assert.equal(cardLine(card({ column: "running", machine: mach })), "on mac");
+assert.equal(cardLine(card({ column: "running" })), "running");
+assert.equal(cardLine(card({ column: "ready" })), "claude · pr");
+assert.equal(cardLine(card({ column: "ready", model: "opus" })), "claude · pr · opus");
+assert.equal(cardLine(card({ column: "done", machine: mach })), "done on mac");
+assert.equal(cardLine(card({ column: "done" })), "done");
+assert.equal(cardLine(card({ column: "todo" })), "claude · pr");
+
+// cardActions
+const q = { body: "?" };
+assert.deepEqual(cardActions(card({ column: "todo" }), null), ["approve", "open"]);
+assert.deepEqual(cardActions(card({ column: "ready" }), null), ["start", "approve", "open"]);
+assert.deepEqual(cardActions(card({ column: "needs_you" }), q), ["reply", "open"]);
+assert.deepEqual(cardActions(card({ column: "needs_you" }), null), ["start", "open"]);
+assert.deepEqual(cardActions(card({ column: "running" }), null), ["agent", "open"]);
+assert.deepEqual(cardActions(card({ column: "done" }), null), ["archive", "open"]);
+assert.deepEqual(cardActions(card({ column: "todo", url: null }), null), ["approve"]);
+assert.deepEqual(cardActions(card({ column: "done", url: "" }), null), ["archive"]);
+
+// machineChoices
+const machines = [
+  { id: "z", name: "zed", online: true, repos: ["o/r"] },
+  { id: "a", name: "alpha", online: true, repos: ["o/r"] },
+  { id: "off", name: "bravo", online: false, repos: ["o/r"] },
+  { id: "norepo", name: "aaa", online: true, repos: ["x/y"] },
+];
+let mc = machineChoices(card(), machines, null);
+assert.deepEqual(mc.choices.map((c) => c.id), ["a", "z", "norepo", "off"]);
+assert.deepEqual(mc.choices.map((c) => c.reason), [null, null, "no o/r", "offline"]);
+assert.deepEqual(mc.choices.map((c) => c.ok), [true, true, false, false]);
+assert.deepEqual(mc.choices[0], { id: "a", name: "alpha", online: true, ok: true, reason: null });
+assert.equal(mc.preselect, "a");
+mc = machineChoices(card(), machines, "z");
+assert.deepEqual(mc.choices.map((c) => c.id), ["z", "a", "norepo", "off"]);
+assert.equal(mc.preselect, "z");
+mc = machineChoices(card(), machines, "off");
+assert.equal(mc.preselect, "a");
+assert.equal(machineChoices(card(), machines, "norepo").preselect, "a");
+mc = machineChoices(card(), [machines[2], machines[3]], "off");
+assert.equal(mc.preselect, null);
+assert.equal(machineChoices(card(), [], null).preselect, null);
+
+// boardToastItems
+const items = boardToastItems([
+  card({ column: "needs_you", task: "#1", warning: "agent died" }),
+  card({ column: "needs_you", task: "#2" }),
+  card({ column: "done", task: "o/r#3", title: "Ship it" }),
+  card({ column: "running", task: "#4", warning: "ignored" }),
+]);
+assert.deepEqual(items, [
+  { id: "warn:#1:agent died", title: "#1 needs you", body: "agent died", level: "warning" },
+  { id: "done:o/r#3", title: "o/r#3 done", body: "Ship it", level: "info" },
+]);
+
+// needs_you with both a question and a warning
+const qw = { body: "Which db?" };
+assert.equal(cardLine(card({ column: "needs_you", warning: "agent died" }), qw), "Which db? · ⚠ agent died");
+assert.deepEqual(cardActions(card({ column: "needs_you", warning: "agent died" }), qw), ["reply", "start", "open"]);
+assert.deepEqual(cardActions(card({ column: "needs_you", warning: "agent died" }), null), ["start", "open"]);
+
+// nextBoardSeen: a snapshot of the current ids, not a growing set
+const it = (id) => ({ id });
+let r = nextBoardSeen(null, [it("a"), it("b")]);
+assert.deepEqual(r, { seen: ["a", "b"], toasts: [], extra: 0 });
+r = nextBoardSeen(["a"], [it("a"), it("b")]);
+assert.deepEqual(r.toasts, [it("b")]); assert.deepEqual(r.seen, ["a", "b"]);
+r = nextBoardSeen(["a", "b"], [it("b")]);
+assert.deepEqual(r.seen, ["b"]);
+r = nextBoardSeen(r.seen, [it("a"), it("b")]); // a left and came back
+assert.deepEqual(r.toasts, [it("a")]);
+const many = Array.from({ length: 600 }, (_, i) => it(`x${i}`));
+r = nextBoardSeen(null, many);
+assert.equal(r.seen.length, 600);
+r = nextBoardSeen(r.seen, many);
+assert.deepEqual(r.toasts, []); assert.equal(r.extra, 0);
+r = nextBoardSeen([], [it("1"), it("2"), it("3"), it("4"), it("5")], 3);
+assert.equal(r.toasts.length, 3); assert.equal(r.extra, 2);
+
+console.log("PASS");

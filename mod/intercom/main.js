@@ -3,13 +3,14 @@
 // marking read go through it too.
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { decideToasts, forYouItems } from "./seen.js";
+import { decideToasts, forYouItems, loadSeen, saveSeen, oneLine } from "./seen.js";
+import { BoardView } from "./board-view.js";
 import { exec, run, theme, notify, checking } from "herdr";
 
 const POLL_MS = 5000;
+const BOARD_POLL_MS = 10000;
 const SEEN_KEY = "seen";            // ids toasted from needsYou / waiting
 const SEEN_INBOX_KEY = "seenInbox"; // inbox delivery ids toasted (own key: the first run seeds it quietly)
-const SEEN_MAX = 500;
 const MAX_TOASTS = 3;      // per poll; the rest are folded into one toast
 const KIND_MARK = { question: "?", request: "⚑", reply: "↩", status: "·", note: "·" };
 
@@ -22,16 +23,8 @@ function ago(iso) {
   return `${Math.floor(s / 86400)}d ago`;
 }
 const firstLine = (t) => String(t ?? "").split("\n").find((l) => l.trim()) ?? "";
-const oneLine = (t, n = 200) => String(t ?? "").replace(/\s+/g, " ").trim().slice(0, n);
 const mark = (m) => (m.subkind === "done" ? "✓" : KIND_MARK[m.kind] ?? "·");
 const who = (m) => `${m.from?.label ?? "?"}${m.from?.machine ? ` (${m.from.machine})` : ""}`;
-
-function loadSeen(key) {
-  try { const v = JSON.parse(localStorage.getItem(key) ?? "null"); return Array.isArray(v) ? v : null; } catch { return null; }
-}
-function saveSeen(key, list) {
-  try { localStorage.setItem(key, JSON.stringify(list.slice(-SEEN_MAX))); } catch { /* per-viewer nicety only */ }
-}
 
 const PRESSED = {};
 function button(id, text, action, { primary = false, tip = null } = {}) {
@@ -59,6 +52,9 @@ export default class Intercom extends View {
     this.busy = false;
     this.replyTo = null;      // { key: row key, short: message short id } of the reply box that is open
     this.composing = false;
+    this.view = "messages";   // "messages" | "board"
+    if (!checking()) { try { if (localStorage.getItem("view") === "board") this.view = "board"; } catch { /* ignore */ } }
+    this.board = new BoardView(this);
     this.kind = "status";
     // text inputs are made when first needed (they load fonts, which a font-less `herdr-app check` host lacks)
     this.reply = null;
@@ -66,7 +62,21 @@ export default class Intercom extends View {
     this.text = null;
     if (checking()) return;
     cx.timer.every(POLL_MS, (cx) => this.poll(cx));
+    cx.timer.every(BOARD_POLL_MS, (cx) => this.board.poll(cx));
     this.poll(cx);
+    this.board.poll(cx);
+  }
+
+  // for BoardView, which cannot import this file
+  button(id, text, action, opts) { return button(id, text, action, opts); }
+
+  setView(view, cx) {
+    this.view = view;
+    this.replyTo = null;
+    this.board.closeForms();
+    this.board.actionError = null;
+    try { localStorage.setItem("view", view); } catch { /* ignore */ }
+    cx.notify();
   }
 
   // Runs the intercom CLI. Resolves {ok, out, err}; never rejects.
@@ -87,7 +97,9 @@ export default class Intercom extends View {
     if (this.busy) return;
     this.busy = true;
     cx.spawn(async (cx) => {
+      const hadMe = Boolean(this.me);
       try { await this.refresh(); } finally { this.busy = false; }
+      if (!hadMe && this.me) this.board.poll(cx); // the board needs to know who I am
       cx.notify();
     });
   }
@@ -176,6 +188,7 @@ export default class Intercom extends View {
       this.error = r.ok ? null : `reply failed: ${r.err}`;
       cx.notify();
       this.poll(cx);
+      this.board.poll(cx);
     });
     cx.notify();
   }
@@ -241,22 +254,34 @@ export default class Intercom extends View {
     return v_flex().id("intercom").size_full().bg(t.surface).text_color(t.foreground).text_size(12)
       .child(h_flex().h(34).px(10).gap(8).items_center().flex_shrink_0().border_b_1().border_color(t.border)
         .child(div().font_semibold().child("Intercom"))
+        .child(button("view-messages", "Messages", (cx) => this.setView("messages", cx), { primary: this.view === "messages" }))
+        .child(button("view-board", "Board", (cx) => this.setView("board", cx), { primary: this.view === "board" }))
         .child(div().flex_1().truncate().text_size(11).text_color(t.dim).child(this.login ? `as ${this.login}` : ""))
         .when(people.length > 1, (el) => el.child(button("who", "Switch", (cx) => {
           this.login = people[(people.indexOf(this.login) + 1) % people.length];
           try { localStorage.setItem("login", this.login); } catch { /* ignore */ }
-          this.poll(cx); cx.notify();
+          // the board is not the previous person's any more; its first refresh for the new person is quiet
+          this.board.cards = []; this.board.machines = []; this.board.closeForms(); this.replyTo = null;
+          this.board.quietOnce = true;
+          this.poll(cx); this.board.poll(cx); cx.notify();
         }, { tip: "Act as the next logged-in person" })))
-        .child(div().text_size(11.5).text_color(n ? t.blocked : t.dim).child(`● ${n} need you`)))
+        .child(div().flex_shrink_0().text_size(11.5).text_color(n ? t.blocked : t.dim).child(`● ${n} need you`)))
       .when(Boolean(this.error), (el) => el.child(div().px(10).py(5).text_size(11.5).text_color(t.blocked).bg(t.raised).child(`intercom: ${this.error}`)))
+      .when(Boolean(this.board.actionError), (el) => el.child(h_flex().gap(6).px(10).py(5).items_center().bg(t.raised)
+        .child(div().flex_1().text_size(11.5).text_color(t.blocked).child(`intercom: ${this.board.actionError}`))
+        .child(button("dismiss-action", "✕", (cx) => { this.board.actionError = null; cx.notify(); }, { tip: "Dismiss" }))))
+      .when(Boolean(this.board.boardError), (el) => el.child(div().px(10).py(5).text_size(11.5).text_color(t.blocked).bg(t.raised).child(`intercom: ${this.board.boardError}`)))
+      .when(this.view === "board", (el) => el.child(this.board.filterRow()))
       .child(v_flex().id("intercom-scroll").flex_1().min_h(0).overflow_y_scrollbar().pb(8)
-        .child(this.section("NEEDS YOU", n, d.needsYou.map((m) => this.row(m, "n", { actions: true }))))
-        .child(this.section("FOR YOU", forYou.length, forYou.map((i) =>
-          this.row(i.msg, "f", { actions: true, onDismiss: (cx) => this.dismiss(i, cx) }))))
-        .child(this.section("WAITING TOO LONG", d.waiting.length, d.waiting.map((w) =>
-          this.row(w.msg, "w", { note: `${w.msg.to ? `to ${w.msg.to} ` : ""}${w.reason}` }))))
-        .child(this.section("RECENT", 0, d.recent.map((m) => this.row(m, "r")))))
-      .child(this.composer(cx));
+        .when(this.view === "board", (el) => el.child(this.board.render(cx)))
+        .when(this.view !== "board", (el) => el
+          .child(this.section("NEEDS YOU", n, d.needsYou.map((m) => this.row(m, "n", { actions: true }))))
+          .child(this.section("FOR YOU", forYou.length, forYou.map((i) =>
+            this.row(i.msg, "f", { actions: true, onDismiss: (cx) => this.dismiss(i, cx) }))))
+          .child(this.section("WAITING TOO LONG", d.waiting.length, d.waiting.map((w) =>
+            this.row(w.msg, "w", { note: `${w.msg.to ? `to ${w.msg.to} ` : ""}${w.reason}` }))))
+          .child(this.section("RECENT", 0, d.recent.map((m) => this.row(m, "r"))))))
+      .when(this.view !== "board", (el) => el.child(this.composer(cx)));
   }
 
   composer(cx) {
