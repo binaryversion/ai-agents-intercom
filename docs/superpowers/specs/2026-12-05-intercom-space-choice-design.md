@@ -1,6 +1,6 @@
 # Intercom — Choose the Herdr space for a card's agent
 
-Date: 2026-12-05 · Status: draft · Issue #87 · Builds on agent tabs (`2026-12-05-intercom-agent-tabs-design.md`, PR #86)
+Date: 2026-12-05 · Status: approved · Issue #87 · Builds on agent tabs (`2026-12-05-intercom-agent-tabs-design.md`, PR #86)
 
 ## Why
 
