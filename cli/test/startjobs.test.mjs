@@ -7,7 +7,7 @@ import { startTestApp, resetDb, tempHome, run, fakeHc, makeRepo, startFaultProxy
 import { createGithub } from '../../server/src/github.ts';
 import { syncOnce } from '../../server/src/sync.ts';
 
-let app, gh, h, hc, repo, agentFileOf;
+let app, gh, h, hc, repo, agentBin, userHome;
 const REPO = 'acme/api';
 const TASK = `${REPO}#142`;
 before(async () => {
@@ -22,6 +22,10 @@ beforeEach(async () => {
   app.github.issues = []; app.github.calls = []; app.github.repoLabels.clear();
   h = tempHome();
   hc = fakeHc(h.dir, []);
+  userHome = path.join(h.dir, 'userhome'); // the real ~/.local/bin may hold a real claude
+  agentBin = path.join(h.dir, 'agent-bin');
+  fs.mkdirSync(agentBin, { recursive: true });
+  fs.writeFileSync(path.join(agentBin, 'claude'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   repo = makeRepo(h.dir);
   for (const a of [['setup', app.url], ['login', '--token', 'gh-ana'], ['machine', 'add', 'laptop-2'], ['repo', 'add', REPO, repo]]) {
     assert.equal((await cli(a)).code, 0);
@@ -31,7 +35,7 @@ beforeEach(async () => {
   await syncOnce(app.db, gh, app.config);
 });
 afterEach(() => h.cleanup());
-const cli = (args, env = {}) => run(args, { home: h.dir, env: { HC_TERMINAL_ID: null, INTERCOM_HARNESS_CMD_CLAUDE_CODE: 'claude --stand-in', ...hc?.env, ...env } });
+const cli = (args, env = {}) => run(args, { home: h.dir, env: { HC_TERMINAL_ID: null, INTERCOM_HARNESS_CMD_CLAUDE_CODE: 'claude --stand-in', INTERCOM_AGENT_PATH: agentBin, INTERCOM_START_CHECK_MS: '0', HOME: userHome, ...hc?.env, ...env } });
 const startCard = async () => {
   assert.equal((await cli(['approve', '#142'])).code, 0);
   const s = await cli(['start', '#142', '--machine', 'laptop-2']);
@@ -51,10 +55,11 @@ test('start job creates the worktree, runs the harness in it, registers and labe
   assert.equal(r.name, 'issue-142');
   assert.match(r.name, /^[a-z0-9_-]{1,32}$/);
   // the hooks (SessionStart after /clear) re-register from INTERCOM_TASK as INTERCOM_USER
-  assert.deepEqual(r.cmd.slice(0, 5), ['env', `INTERCOM_TASK=${TASK}`, 'INTERCOM_USER=ana', 'claude', '--stand-in']);
-  assert.equal(r.cmd.length, 6);
+  const local = path.join(userHome, '.local', 'bin');
+  assert.deepEqual(r.cmd.slice(0, 6), ['env', `PATH=${agentBin}:${local}`, `INTERCOM_TASK=${TASK}`, 'INTERCOM_USER=ana', path.join(agentBin, 'claude'), '--stand-in']);
+  assert.equal(r.cmd.length, 7);
   assert.equal(hc.terminal((await card()).terminal).agent, 'claude-code');
-  assert.equal(r.cmd[5], `Work on GitHub issue ${TASK}: Add the thing.\n\nMake it so.\n\nDone target: pr-ready. You are registered with intercom on ${TASK}; use intercom status for progress, intercom ask when you need a person, intercom done when the target is reached.`);
+  assert.equal(r.cmd[6], `Work on GitHub issue ${TASK}: Add the thing.\n\nMake it so.\n\nDone target: pr-ready. You are registered with intercom on ${TASK}; use intercom status for progress, intercom ask when you need a person, intercom done when the target is reached.`);
   assert.equal(execFileSync('git', ['-C', wt(), 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).trim(), 'issue-142');
   const c = await card();
   assert.equal(c.col, 'running');
@@ -149,4 +154,41 @@ test('fake hc rejects run names real hc would refuse', async () => {
   assert.equal(go('issue-142').status, 0);
   assert.equal(go('#142 Add the thing').status, 1);
   assert.equal(go('a'.repeat(33)).status, 1);
+});
+
+test('start job fails before hc run when the harness is not on the agent PATH', async () => {
+  await startCard();
+  fs.rmSync(path.join(agentBin, 'claude'));
+  assert.equal((await cli(['wake'])).code, 0);
+  assert.equal(hc.state().runs?.length ?? 0, 0);
+  const j = await job();
+  assert.equal(j.state, 'failed');
+  assert.equal(j.error, 'claude not found on PATH (re-run integrations/install.sh, or set INTERCOM_HARNESS_CMD_CLAUDE_CODE)');
+  assert.match((await card()).warning, /claude not found on PATH/);
+});
+
+test('start job uses an absolute harness command as is', async () => {
+  await startCard();
+  fs.rmSync(path.join(agentBin, 'claude'));
+  assert.equal((await cli(['wake'], { INTERCOM_HARNESS_CMD_CLAUDE_CODE: '/opt/x/claude --stand-in' })).code, 0);
+  assert.deepEqual(hc.state().runs[0].cmd.slice(4, 6), ['/opt/x/claude', '--stand-in']);
+  assert.equal((await job()).state, 'done');
+});
+
+test('start job whose harness exits at once fails with the last output line and cleans up', async () => {
+  await startCard();
+  hc.update((s) => { s.runFinishes = { exit_code: 127, text: "env: 'claude': No such file or directory\n\n" }; });
+  assert.equal((await cli(['wake'])).code, 0);
+  const s = hc.state();
+  assert.equal(s.runs.length, 1);
+  assert.equal(s.terminals.length, 0);
+  assert.deepEqual(s.rms, s.kills);
+  assert.deepEqual(fs.readdirSync(path.join(h.dir, 'agents')), []);
+  const j = await job();
+  assert.equal(j.state, 'failed');
+  assert.equal(j.error, "claude exited at once (exit 127): env: 'claude': No such file or directory");
+  assert.equal((await app.db.query("SELECT 1 FROM agents WHERE state = 'active'")).rowCount, 0);
+  const c = await card();
+  assert.equal(c.col, 'needs_you');
+  assert.match(c.warning, /exited at once \(exit 127\)/);
 });

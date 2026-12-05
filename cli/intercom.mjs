@@ -656,6 +656,22 @@ async function revive(machine, { terminal, reg }, live) {
 
 const HARNESS_BIN = { 'claude-code': ['claude', 'INTERCOM_HARNESS_CMD_CLAUDE_CODE'], codex: ['codex', 'INTERCOM_HARNESS_CMD_CODEX'] };
 
+/** PATH for agents started from cards: the installer's recorded PATH (hc run gives the harness the Herdr app's own, poorer PATH). */
+function agentPath() {
+  const dirs = (process.env.INTERCOM_AGENT_PATH || process.env.PATH || '').split(':').filter(Boolean);
+  const local = path.join(process.env.HOME || os.homedir(), '.local', 'bin');
+  return (dirs.includes(local) ? dirs : [...dirs, local]).join(':');
+}
+
+/** Absolute path of an executable program on a PATH string; null when absent. */
+function whichIn(program, searchPath) {
+  for (const d of searchPath.split(':').filter(Boolean)) {
+    const f = path.join(d, program);
+    try { if (fs.statSync(f).isFile()) { fs.accessSync(f, fs.constants.X_OK); return f; } } catch { /* next */ }
+  }
+  return null;
+}
+
 const git = (dir, args) => spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 
 /** The worktree for issue-<N>: reused when present, else created (reusing the branch when it exists). */
@@ -683,9 +699,15 @@ async function runJob(machine, job) {
   if (!bin) throw new CliError(`unknown harness ${job.harness}`);
   const wt = ensureWorktree(repoDir, job.number);
   const base = (process.env[bin[1]] || bin[0]).split(/\s+/).filter(Boolean);
+  const aPath = agentPath();
+  if (!base[0].includes('/')) {
+    const abs = whichIn(base[0], aPath);
+    if (!abs) throw new CliError(`${base[0]} not found on PATH (re-run integrations/install.sh, or set ${bin[1]})`);
+    base[0] = abs;
+  }
   const name = `issue-${job.number}`.slice(0, 32); // hc run --name: 1-32 chars of [a-z0-9-_]
   // hc run takes no environment; the harness hooks (SessionStart after /clear) re-register from these
-  const env = ['env', `INTERCOM_TASK=${job.task}`, `INTERCOM_USER=${job.owner}`];
+  const env = ['env', `PATH=${aPath}`, `INTERCOM_TASK=${job.task}`, `INTERCOM_USER=${job.owner}`];
   const run = hc(['run', '--bg', '--json', '--no-parent', '--no-notify', '--name', name, '--cwd', wt,
     ...env, ...base, ...(job.model ? ['--model', job.model] : []), firstPrompt(job)], 60000);
   const terminal = run.json?.address;
@@ -699,6 +721,14 @@ async function runJob(machine, job) {
     writeJson(agentFile(terminal), { agentId, token, task: r.task, owner: job.owner, harness: job.harness });
     const l = hc(['label', terminal, `intercom.agent=${agentId}`]);
     if (l.code !== 0) throw new CliError(`could not label terminal ${terminal}: ${l.detail}`);
+    // a harness that dies at once (not found, bad flags) must not leave a "running" card behind
+    await sleep(Number(process.env.INTERCOM_START_CHECK_MS ?? 2000));
+    const g = hc(['get', terminal, '--json']);
+    if (g.json?.state === 'finished') {
+      const out = hc(['read', terminal, '--json']).json?.text ?? '';
+      const last = out.split('\n').map((x) => x.trim()).filter(Boolean).pop() ?? '';
+      throw new CliError(`${base[0].split('/').pop()} exited at once (exit ${g.json.exit_code ?? '?'}): ${last.slice(0, 200)}`);
+    }
     return { terminal, agentId };
   } catch (e) {
     if (agentId) await api('DELETE', `/agents/${agentId}`, undefined, token).catch(() => {});

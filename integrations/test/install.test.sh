@@ -43,6 +43,11 @@ grep -Eq '^exec "/[^"]+/node" ' "$HOME/.local/bin/intercom" || fail "wrapper has
 # wrapper exports hc's absolute path (systemd user units have no ~/.local/bin on PATH)
 grep -Fxq "export INTERCOM_HC=\"$T/bin/hc\"" "$HOME/.local/bin/intercom" || fail "wrapper does not export INTERCOM_HC=$T/bin/hc"
 grep -Eq '^export INTERCOM_HC="/' "$HOME/.local/bin/intercom" || fail "INTERCOM_HC is not absolute"
+# wrapper records the installing PATH (with ~/.local/bin) for agents started from cards; quoting survives a quote in PATH
+(unset INTERCOM_AGENT_PATH; . <(grep '^export INTERCOM_AGENT_PATH=' "$HOME/.local/bin/intercom"); case "$INTERCOM_AGENT_PATH" in "$HOME/.local/bin:$T/bin:"*) ;; *) exit 1 ;; esac) || fail "wrapper INTERCOM_AGENT_PATH"
+mkdir -p "$T/it's"; PATH="$T/it's:$PATH" bash "$install" >/dev/null
+(. <(grep '^export INTERCOM_AGENT_PATH=' "$HOME/.local/bin/intercom"); case "$INTERCOM_AGENT_PATH" in "$HOME/.local/bin:$T/it's:"*) ;; *) exit 1 ;; esac) || fail "INTERCOM_AGENT_PATH quoting"
+PATH="$T/bin:$PATH" bash "$install" >/dev/null
 # intercom hooks get 30 s (register may wait 15 s for the wake lock); an older install's 10 s is raised
 jq -e '[.hooks[][].hooks[] | select(.command | contains("intercom")) | .timeout] | length == 2 and all(. == 30)' "$C" >/dev/null || fail "claude intercom hook timeout"
 jq -e '[.hooks[][].hooks[] | select(.command | contains("intercom")) | .timeout] | length == 1 and all(. == 30)' "$X" >/dev/null || fail "codex intercom hook timeout"
