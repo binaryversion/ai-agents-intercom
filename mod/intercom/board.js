@@ -135,3 +135,9 @@ export function paneFor(panes, target) {
 export function spaceFor(spaces, herdrMachine) {
   return spaces.find((s) => s.name === "intercom" && (s.machine ?? null) === herdrMachine) ?? null;
 }
+
+// The tab (from spaces()) with this id, or null.
+export function tabFor(spaces, tabId) {
+  for (const s of spaces) for (const t of s.tabs ?? []) if (t.id === tabId) return t;
+  return null;
+}

@@ -125,7 +125,7 @@ export class BoardView {
         const err = await showAgent(target, tabName(card), cx);
         if (err) this.actionError = `show failed: ${err}`;
       } finally { this.inflight.delete(card.task); }
-      cx.notify();
+      try { cx.notify(); } catch { /* the view was reloaded meanwhile */ }
     });
   }
 

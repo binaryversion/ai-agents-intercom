@@ -216,11 +216,13 @@ export default class Intercom extends View {
   }
 
   show(m, target, cx) {
-    this.error = null;
+    this.board.actionError = null;
+    const card = this.board.cards.find((c) => c.task === m.task);
+    const name = card ? tabName(card) : tabName({ number: null, task: m.task ?? "agent" });
     cx.spawn(async (cx) => {
-      const err = await showAgent(target, tabName({ number: null, task: m.task ?? "agent", title: m.from.label }), cx);
-      if (err) this.error = `show failed: ${err}`;
-      cx.notify();
+      const err = await showAgent(target, name, cx);
+      if (err) this.board.actionError = `show failed: ${err}`;
+      try { cx.notify(); } catch { /* the view was reloaded meanwhile */ }
     });
   }
 

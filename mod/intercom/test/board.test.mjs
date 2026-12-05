@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor } from "../board.js";
+import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor } from "../board.js";
 
 const card = (o = {}) => ({ task: `#${o.number ?? 1}`, repo: "o/r", number: 1, title: "A title", url: "https://github.com/o/r/issues/1", column: "todo", doneTarget: "pr", harness: "claude", model: null, machine: null, terminal: null, warning: null, job: null, ghUpdatedAt: null, ...o });
 
@@ -218,4 +218,9 @@ assert.equal(cardLine(card({ column: "needs_you", machine: mach, terminal: "t1" 
 assert.equal(cardLine(card({ column: "running", machine: mach }), null, false), "on mac");
 assert.equal(cardLine(card({ column: "done", machine: mach, terminal: "t1" }), null, false), "done on mac");
 
+// tabFor
+const tabSpaces = [{ id: "s1", tabs: [{ id: "w1/tab1", named: true }] }, { id: "s2", tabs: [{ id: "laptop/w1/tab2", named: false }] }, { id: "s3" }];
+assert.equal(tabFor(tabSpaces, "laptop/w1/tab2").named, false);
+assert.equal(tabFor(tabSpaces, "nope"), null);
+assert.equal(tabFor([], "w1/tab1"), null);
 console.log("PASS");
