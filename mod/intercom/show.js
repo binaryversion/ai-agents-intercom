@@ -44,20 +44,23 @@ export async function showAgent(target, name, cx, { space = null, background = f
       dest = await settle(find, cx);
       if (!dest) return "could not make the intercom space";
     }
-    // terminal.keep puts the tab in the selected space, which must be on the terminal's machine
-    run("space.select", { id: dest.id });
-    run("terminal.keep", { terminal: target.address, place: "tab" });
-    const pane = await settle(() => paneFor(panes(), target), cx);
-    if (!pane) return "the tab did not appear";
-    run("tab.rename", { id: pane.tab, name });
-    if (background) {
+    try {
+      // terminal.keep puts the tab in the selected space, which must be on the terminal's machine
+      run("space.select", { id: dest.id });
+      run("terminal.keep", { terminal: target.address, place: "tab" });
+      const pane = await settle(() => paneFor(panes(), target), cx);
+      if (!pane) return "the tab did not appear";
+      run("tab.rename", { id: pane.tab, name });
+    } finally {
+      // background: put the screen back even when the steps above failed
       if (back) {
-        run("space.select", { id: back.space });
-        run("tab.select", { id: back.tab });
+        try {
+          run("space.select", { id: back.space });
+          run("tab.select", { id: back.tab });
+        } catch { /* best effort */ }
       }
-      return null;
     }
-    run("agent.focus", { terminal: target.address });
+    if (!background) run("agent.focus", { terminal: target.address });
     return null;
   } catch (e) {
     return oneLine(e?.message ?? e);
