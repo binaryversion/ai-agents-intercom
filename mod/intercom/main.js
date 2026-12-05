@@ -26,7 +26,6 @@ const firstLine = (t) => String(t ?? "").split("\n").find((l) => l.trim()) ?? ""
 const mark = (m) => (m.subkind === "done" ? "✓" : KIND_MARK[m.kind] ?? "·");
 const who = (m) => `${m.from?.label ?? "?"}${m.from?.machine ? ` (${m.from.machine})` : ""}`;
 
-
 const PRESSED = {};
 function button(id, text, action, { primary = false, tip = null } = {}) {
   const t = theme();
