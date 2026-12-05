@@ -5,7 +5,9 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { decideToasts, forYouItems, loadSeen, saveSeen, oneLine } from "./seen.js";
 import { BoardView } from "./board-view.js";
-import { exec, run, theme, notify, checking } from "herdr";
+import { agentTarget, herdrKnows, tabName } from "./board.js";
+import { showAgent } from "./show.js";
+import { exec, theme, notify, checking, machines } from "herdr";
 
 const POLL_MS = 5000;
 const BOARD_POLL_MS = 10000;
@@ -213,19 +215,21 @@ export default class Intercom extends View {
     cx.notify();
   }
 
-  // Only when the agent runs on this machine; the terminal id is local to it.
-  canOpen(m) {
-    return Boolean(m.from?.terminal && m.from?.machineId && this.me?.machine?.id && m.from.machineId === this.me.machine.id);
-  }
-
-  openAgent(m) {
-    try { run("agent.focus", { terminal: m.from.terminal }); } catch (e) { this.error = `open agent: ${oneLine(e?.message ?? e)}`; }
+  show(m, target, cx) {
+    this.error = null;
+    cx.spawn(async (cx) => {
+      const err = await showAgent(target, tabName({ number: null, task: m.task ?? "agent", title: m.from.label }), cx);
+      if (err) this.error = `show failed: ${err}`;
+      cx.notify();
+    });
   }
 
   row(m, section, { note = null, actions = false, onDismiss = null } = {}) {
     const t = theme();
     const p = `${section}-${m.short}`;
     const open = this.replyTo?.key === p;
+    const target = actions ? agentTarget({ id: m.from?.machineId, name: m.from?.machine }, m.from?.terminal, this.me) : null;
+    const canShow = target !== null && herdrKnows(target, machines());
     return v_flex().id(`row-${p}`).gap(3).py(6).px(10)
       .child(h_flex().gap(6).items_center()
         .child(div().text_color(t.accent).child(mark(m)))
@@ -235,7 +239,7 @@ export default class Intercom extends View {
       .child(div().text_size(12).text_color(t.muted).child(oneLine(firstLine(m.body))))
       .when(actions, (el) => el.child(h_flex().gap(6).pt(2)
         .child(button(`reply-${p}`, "Reply…", (cx) => { this.replyTo = open ? null : { key: p, short: m.short }; this.replyInput().set_value(""); cx.notify(); }))
-        .when(this.canOpen(m), (h) => h.child(button(`agent-${p}`, "Open agent", () => this.openAgent(m))))
+        .when(canShow, (h) => h.child(button(`show-${p}`, "Show", (cx) => this.show(m, target, cx), { tip: "Show the agent in Herdr" })))
         .when(Boolean(onDismiss), (h) => h.child(button(`read-${p}`, "✓", (cx) => onDismiss(cx), { tip: "Mark read" })))))
       .when(open, (el) => el.child(h_flex().gap(6).pt(4).items_center()
         .child(div().flex_1().child(Input.new(this.replyInput()).h(28).px(8).rounded(6).border_1().border_color(t.accent).bg(t.background).text_size(12).text_color(t.foreground)))
