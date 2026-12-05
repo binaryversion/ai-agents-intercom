@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen } from "../board.js";
+import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor } from "../board.js";
 
 const card = (o = {}) => ({ task: `#${o.number ?? 1}`, repo: "o/r", number: 1, title: "A title", url: "https://github.com/o/r/issues/1", column: "todo", doneTarget: "pr", harness: "claude", model: null, machine: null, terminal: null, warning: null, job: null, ghUpdatedAt: null, ...o });
 
@@ -88,7 +88,7 @@ assert.deepEqual(cardActions(card({ column: "todo" }), null), ["approve", "open"
 assert.deepEqual(cardActions(card({ column: "ready" }), null), ["start", "approve", "open"]);
 assert.deepEqual(cardActions(card({ column: "needs_you" }), q), ["reply", "open"]);
 assert.deepEqual(cardActions(card({ column: "needs_you" }), null), ["start", "open"]);
-assert.deepEqual(cardActions(card({ column: "running" }), null), ["agent", "open"]);
+assert.deepEqual(cardActions(card({ column: "running" }), null), ["show", "open"]);
 assert.deepEqual(cardActions(card({ column: "done" }), null), ["archive", "open"]);
 assert.deepEqual(cardActions(card({ column: "todo", url: null }), null), ["approve"]);
 assert.deepEqual(cardActions(card({ column: "done", url: "" }), null), ["archive"]);
@@ -151,5 +151,71 @@ r = nextBoardSeen(r.seen, many);
 assert.deepEqual(r.toasts, []); assert.equal(r.extra, 0);
 r = nextBoardSeen([], [it("1"), it("2"), it("3"), it("4"), it("5")], 3);
 assert.equal(r.toasts.length, 3); assert.equal(r.extra, 2);
+
+// agentTarget
+const me = { machine: { id: "m1" } };
+assert.deepEqual(agentTarget({ id: "m1", name: "mac" }, "t7", me), { address: "t7", herdrMachine: null, terminal: "t7" });
+assert.deepEqual(agentTarget({ id: "m2", name: "laptop" }, "t7", me), { address: "laptop/t7", herdrMachine: "laptop", terminal: "t7" });
+assert.equal(agentTarget({ id: "m2", name: "laptop" }, null, me), null);
+assert.equal(agentTarget(null, "t7", me), null);
+assert.deepEqual(agentTarget({ id: "m2", name: "laptop" }, "t7", null), { address: "laptop/t7", herdrMachine: "laptop", terminal: "t7" });
+const from = { machineId: "m2", machine: "laptop", terminal: "t9" };
+assert.equal(agentTarget({ id: from.machineId, name: from.machine }, from.terminal, me).address, "laptop/t9");
+
+// herdrKnows
+assert.equal(herdrKnows({ herdrMachine: null }, []), true);
+assert.equal(herdrKnows({ herdrMachine: "laptop" }, [{ name: "laptop" }]), true);
+assert.equal(herdrKnows({ herdrMachine: "laptop" }, [{ name: "other" }]), false);
+
+// tabName
+assert.equal(tabName({ number: 12, title: "Fix it" }), "#12 Fix it");
+const exact = "x".repeat(40 - "#12 ".length);
+assert.equal(tabName({ number: 12, title: exact }), `#12 ${exact}`);
+const longName = tabName({ number: 12, title: exact + "y" });
+assert.equal(longName.length, 40);
+assert.ok(longName.endsWith("…"));
+assert.equal(tabName({ number: null, task: "task", title: "Fix it" }), "task Fix it");
+assert.equal(tabName({ number: 12, title: "" }), "#12");
+assert.equal(tabName({ number: 12 }), "#12");
+assert.equal(tabName({ number: null, task: "o/r#3" }), "o/r#3");
+
+// paneFor
+const tLocal = agentTarget({ id: "m1", name: "mac" }, "t7", me);
+const tRemote = agentTarget({ id: "m2", name: "laptop" }, "t7", me);
+const panes = [
+  { terminal: "t7", tab: "w1/tab1" },
+  { terminal: "t7", tab: "other/w1/tab1" },
+  { terminal: "laptop/t7", tab: "laptop/w1/tab2" },
+];
+assert.equal(paneFor(panes, tLocal), panes[0]);
+assert.equal(paneFor([panes[2]], tRemote), panes[2]);
+assert.equal(paneFor([panes[1], { terminal: "t7", tab: "laptop/w1/tab3" }], tRemote).tab, "laptop/w1/tab3");
+assert.equal(paneFor([panes[1]], tRemote), null);
+assert.equal(paneFor([{ terminal: "t8", tab: "w1/tab1" }], tLocal), null);
+assert.equal(paneFor([], tLocal), null);
+
+// spaceFor
+const spaces = [
+  { id: "s1", name: "work" },
+  { id: "s2", name: "intercom", machine: "laptop" },
+  { id: "s3", name: "intercom" },
+  { id: "s4", name: "intercom", machine: null },
+];
+assert.equal(spaceFor(spaces, null).id, "s3");
+assert.equal(spaceFor(spaces, "laptop").id, "s2");
+assert.equal(spaceFor(spaces, "desk"), null);
+assert.equal(spaceFor([{ id: "s1", name: "work" }], null), null);
+
+// cardActions with show, cardLine hint
+assert.deepEqual(cardActions(card({ column: "needs_you", terminal: "t1" }), q), ["reply", "show", "open"]);
+assert.deepEqual(cardActions(card({ column: "needs_you", terminal: "t1" }), null), ["start", "show", "open"]);
+assert.deepEqual(cardActions(card({ column: "needs_you" }), q), ["reply", "open"]);
+const hintCard = card({ column: "running", machine: mach, terminal: "t1", job: { id: "j", state: "running" } });
+assert.equal(cardLine(hintCard, null, true), "on mac/t1");
+assert.equal(cardLine(hintCard, null), "on mac/t1");
+assert.equal(cardLine(hintCard, null, false), "on mac/t1 · not in Herdr: hc machine add mac");
+assert.equal(cardLine(card({ column: "needs_you", machine: mach, terminal: "t1" }), null, false), "needs you · not in Herdr: hc machine add mac");
+assert.equal(cardLine(card({ column: "running", machine: mach }), null, false), "on mac");
+assert.equal(cardLine(card({ column: "done", machine: mach, terminal: "t1" }), null, false), "done on mac");
 
 console.log("PASS");
