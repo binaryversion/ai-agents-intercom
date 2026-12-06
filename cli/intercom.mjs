@@ -692,7 +692,8 @@ function ensureWorktree(repoDir, number) {
 
 const firstPrompt = (job) => `Work on GitHub issue ${job.task}: ${job.title}.\n\n${job.body ?? ''}\n\nDone target: ${job.doneTarget}. `
   + `You are registered with intercom on ${job.task}; use intercom status for progress, intercom ask when you need a person, `
-  + 'intercom done when the target is reached.';
+  + 'intercom done when the target is reached. '
+  + 'Write intercom status as three short lines: "◎ <goal>", "✓ <what is done>", "→ <next step>".';
 
 /** Runs one start job: worktree, `hc run`, register, label. Throws on failure after cleaning up its terminal. */
 async function runJob(machine, job) {

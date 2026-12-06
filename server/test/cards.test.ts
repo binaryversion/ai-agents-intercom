@@ -71,6 +71,25 @@ test('board: lists the caller\'s assigned cards and machines with online flag an
   assert.equal((await api('/board', {}, machineTok)).status, 403);
 });
 
+test('board: lastStatus is the newest agent status on that task; people and other tasks are ignored', async () => {
+  await seed(1); await seed(2);
+  const reg = async (n: number, terminal: string) =>
+    ((await (await post('/agents', { task: ID(n), machineId, terminal, harness: 'claude-code' }, ana)).json()) as any);
+  const a1 = await reg(1, 't7'); const a2 = await reg(2, 't8');
+  const say = (tok: string, n: number, body: string) =>
+    post('/messages', { to: `task:${ID(n)}`, kind: 'status', body, clientId: `c-${Math.random()}` }, tok);
+  const board = async () => ((await (await api('/board', {}, ana)).json()) as any).cards;
+  assert.equal((await board()).find((c: any) => c.task === ID(1)).lastStatus, null);
+  assert.equal((await say(a1.token, 1, 'first')).status, 201);
+  assert.equal((await say(a1.token, 1, 'second')).status, 201);
+  assert.equal((await say(ana, 1, 'from a person')).status, 201);
+  assert.equal((await say(a2.token, 2, 'other task')).status, 201);
+  const cards = await board();
+  const ls = cards.find((c: any) => c.task === ID(1)).lastStatus;
+  assert.equal(ls.body, 'second'); assert.match(ls.at, /^\d{4}-\d\d-\d\dT/);
+  assert.equal(cards.find((c: any) => c.task === ID(2)).lastStatus.body, 'other task');
+});
+
 test('approve sets target/harness and moves to ready with a Status write', async () => {
   await seed();
   const r = await approve(1, { doneTarget: 'draft-pr', harness: 'codex', model: 'm1', effort: 'high' });

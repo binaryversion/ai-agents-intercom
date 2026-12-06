@@ -19,16 +19,21 @@ export type Card = {
   column: Column; doneTarget: string; harness: string; model: string | null; effort: string | null;
   machine: { id: string; name: string } | null; terminal: string | null; agentId: string | null;
   branch: string | null; warning: string | null; job: { id: string; state: string } | null;
+  lastStatus: { body: string; at: string } | null;
 };
 export type MachineInfo = { id: string; name: string; online: boolean; repos: string[] };
 
 const CARD_SELECT = `
   SELECT c.*, t.id AS task_id, t.repo, t.issue_number, t.title, t.body, t.assignees, t.status, t.priority, t.size,
-         t.issue_state, t.gh_updated_at, m.name AS machine_name, j.id AS job_id, j.state AS job_state
+         t.issue_state, t.gh_updated_at, m.name AS machine_name, j.id AS job_id, j.state AS job_state,
+         ls.body AS last_status_body, ls.created_at AS last_status_at
   FROM cards c
   JOIN tasks t ON t.id = c.task
   LEFT JOIN machines m ON m.id = c.machine_id
-  LEFT JOIN start_jobs j ON j.task = c.task AND j.state IN ('pending','taken')`;
+  LEFT JOIN start_jobs j ON j.task = c.task AND j.state IN ('pending','taken')
+  LEFT JOIN LATERAL (
+    SELECT body, created_at FROM messages m WHERE m.task = c.task AND m.kind = 'status' AND m.sender_agent_id IS NOT NULL
+    ORDER BY created_at DESC LIMIT 1) ls ON true`;
 
 function toCard(x: any, defaultRepo: string | null): Card {
   return {
@@ -40,6 +45,7 @@ function toCard(x: any, defaultRepo: string | null): Card {
     machine: x.machine_id ? { id: x.machine_id, name: x.machine_name } : null,
     terminal: x.terminal, agentId: x.agent_id, branch: x.branch, warning: x.warning,
     job: x.job_id ? { id: x.job_id, state: x.job_state } : null,
+    lastStatus: x.last_status_body != null ? { body: x.last_status_body, at: new Date(x.last_status_at).toISOString() } : null,
   };
 }
 

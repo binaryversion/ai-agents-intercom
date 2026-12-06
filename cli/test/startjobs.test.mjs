@@ -59,7 +59,7 @@ test('start job creates the worktree, runs the harness in it, registers and labe
   assert.deepEqual(r.cmd.slice(0, 6), ['env', `PATH=${agentBin}:${local}`, `INTERCOM_TASK=${TASK}`, 'INTERCOM_USER=ana', path.join(agentBin, 'claude'), '--stand-in']);
   assert.equal(r.cmd.length, 7);
   assert.equal(hc.terminal((await card()).terminal).agent, 'claude-code');
-  assert.equal(r.cmd[6], `Work on GitHub issue ${TASK}: Add the thing.\n\nMake it so.\n\nDone target: pr-ready. You are registered with intercom on ${TASK}; use intercom status for progress, intercom ask when you need a person, intercom done when the target is reached.`);
+  assert.equal(r.cmd[6], `Work on GitHub issue ${TASK}: Add the thing.\n\nMake it so.\n\nDone target: pr-ready. You are registered with intercom on ${TASK}; use intercom status for progress, intercom ask when you need a person, intercom done when the target is reached. Write intercom status as three short lines: "◎ <goal>", "✓ <what is done>", "→ <next step>".`);
   assert.equal(execFileSync('git', ['-C', wt(), 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).trim(), 'issue-142');
   const c = await card();
   assert.equal(c.col, 'running');
