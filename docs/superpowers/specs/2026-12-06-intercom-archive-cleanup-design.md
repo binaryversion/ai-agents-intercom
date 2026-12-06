@@ -31,8 +31,11 @@ a few cards the machine holds dead shells and stale worktrees that people remove
 |---|---|
 | Default | Cleanup **on** for every archive of a started card. `intercom archive --keep <task>` skips it. The panel's Archive always cleans up. |
 | Uncommitted changes | The worktree is left in place (`git worktree remove` without `--force` refuses a dirty tree). Nothing is ever forced. |
-| Terminal still running the harness | Left alone. Archive already refuses while the agent is active; a harness that runs unregistered is someone's work. |
-| Where failures show | The card's `warning` (`cleanup: …`), the waker log, and `intercom archive` prints `cleanup queued on <machine>`. |
+| Ignored files | `git worktree remove` deletes git-ignored files, so the worktree is left (`left: ignored files present (<first path>)`) when it holds ignored files other than rebuildable folders: `node_modules`, `dist`, `build`, `.next`, `target`, `__pycache__`, `.venv`, `coverage`. |
+| Which terminal is the card's | Addresses are reused, so a terminal counts as the card's only when its `intercom.agent` label is the job's agent, or its label is empty (Claude's exit hook clears it) **and** its name is `issue-<N>` **and** its `cwd` is the card's worktree. |
+| Terminal still running the harness | Left alone, and its worktree too (`left: in use by <terminal>`). Archive already refuses while the agent is active; a harness that runs unregistered is someone's work. |
+| Where failures show | The waker log, and the card's `warning` (`cleanup: …`, home folder shown as `~`) while it is archived (not on the board, which hides archived cards; visible again if the card comes back). `intercom archive` prints `cleanup queued on <machine>` when the server says it queued one (`cleanupQueued` in the response). |
+| Restart | A cleanup job whose card is no longer archived is never run: `startCard` fails the task's pending and taken jobs, and the fetch fails any such job with `card restarted`. |
 
 ## Design
 
@@ -65,7 +68,7 @@ Each wake pass: flush, **cleanups**, start jobs, agents (as today). For each cle
 
 1. **Terminal** (when the job has one): `hc get <terminal> --json`.
    - missing → `gone`;
-   - its `intercom.agent` label is not the job's `agentId` → `left: <terminal> belongs to another agent` (addresses
+   - it is not the card's terminal (see "Which terminal is the card's") → `left: <terminal> is not this card's terminal` (addresses
      are reused, so a terminal is only touched while it still carries this card's label);
    - it runs a harness (not a shell, not finished) → `left: <terminal> still runs <program>`;
    - else `hc kill`, `hc rm` → `removed`; also delete `agents/<terminal>.json` when it names the job's agent.
