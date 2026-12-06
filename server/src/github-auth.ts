@@ -152,5 +152,6 @@ export function createTokenSource(config: Config, fetchFn: typeof fetch, opts: {
       const i = await discover();
       return { ...i, permissions };
     },
-  };  return self;
+  };
+  return self;
 }
