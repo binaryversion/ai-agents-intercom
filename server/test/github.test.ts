@@ -242,3 +242,29 @@ test('github bot mode: 401 is fatal with no retry', async () => {
   assert.equal(err.status, 401);
   assert.equal(gh.calls.filter((x) => x.path === '/graphql').length, 1);
 });
+
+test('github: a typeless error under an item content path skips that item instead of retrying forever', async () => {
+  const c = client();
+  gh.addIssue({ repo: 'acme/app', number: 1, title: 'A', body: '', assignees: [] });
+  const ok = gh.issue('acme/app', 1)!;
+  const node = {
+    id: ok.itemId, updatedAt: ok.updatedAt, fieldValues: { nodes: [] },
+    content: { __typename: 'Issue', id: ok.nodeId, number: 1, title: 'A', body: '', state: 'OPEN', updatedAt: ok.updatedAt, url: 'u', repository: { nameWithOwner: 'acme/app' }, assignees: { nodes: [] } },
+  };
+  const hidden = { id: 'PVTI_hidden', updatedAt: ok.updatedAt, fieldValues: { nodes: [] }, content: null };
+  gh.failNextGraphql(
+    [{ message: 'Resource not accessible', path: ['repositoryOwner', 'projectV2', 'items', 'nodes', 1, 'content'] }],
+    { repositoryOwner: { projectV2: { id: gh.projectId, field: null, items: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [node, hidden] } } } },
+  );
+  assert.deepEqual((await c.projectItems()).map((i) => i.number), [1]);
+});
+
+test('github: the Status options are refreshed on every poll', async () => {
+  const c = client();
+  assert.ok((await c.statusField()).options['Ready']);
+  gh.statusOptions = ['Backlog', 'Ready', 'Done', 'Blocked'];
+  try {
+    await c.projectItems();
+    assert.ok((await c.statusField()).options['Blocked']);
+  } finally { gh.statusOptions = ['Backlog', 'Ready', 'In progress', 'In review', 'Done']; }
+});

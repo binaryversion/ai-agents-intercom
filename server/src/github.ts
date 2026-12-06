@@ -54,7 +54,7 @@ const ITEMS_QUERY = `query ProjectItems($login: String!, $number: Int!, $cursor:
           nodes {
             id
             updatedAt
-            fieldValues(first: 20) {
+            fieldValues(first: 50) {
               nodes {
                 __typename
                 ... on ProjectV2ItemFieldSingleSelectValue { name field { ... on ProjectV2FieldCommon { name } } }
@@ -139,7 +139,8 @@ export function createGithub(config: Config, fetchFn: typeof fetch, opts: { time
     const json: any = await call(`graphql ${operationName}`, 'POST', `${base}/graphql`, { query, variables });
     const errs: GqlError[] = Array.isArray(json?.errors) ? json.errors : [];
     if (errs.length > 0) {
-      const transient = errs.some((e) => e.type === undefined || e.type === 'RATE_LIMITED' || e.type === 'INTERNAL');
+      // a typeless error counts as transient unless the caller tolerates it (an item whose content the bot cannot read)
+      const transient = errs.some((e) => e.type === 'RATE_LIMITED' || e.type === 'INTERNAL' || (e.type === undefined && !tolerate(e)));
       if (transient || json.data == null || !errs.every(tolerate)) {
         const msg = `GitHub graphql ${operationName}: ${errs.map((e) => e.message ?? e.type ?? 'error').join('; ')}`;
         throw ghError(transient ? 'retry' : 'fatal', 200, msg);
@@ -150,12 +151,14 @@ export function createGithub(config: Config, fetchFn: typeof fetch, opts: { time
 
   const graphql = <T>(operationName: string, query: string, variables: object) => exec<T>(operationName, query, variables, () => false);
 
+  /** An empty response body (HTTP 204, e.g. some DELETEs) comes back as `undefined`, whatever `T` says. */
   async function rest<T>(method: string, path: string, body?: object): Promise<T> {
     return (await call(`${method} ${path}`, method, `${base}${path}`, body)) as T;
   }
 
   function remember(p: NonNullable<NonNullable<ItemsPage['repositoryOwner']>['projectV2']>) {
-    if (p.field && !statusCache) {
+    // refreshed on every poll, so options an admin adds or renames in the project are picked up without a restart
+    if (p.field) {
       statusCache = { projectId: p.id, fieldId: p.field.id, options: Object.fromEntries(p.field.options.map((o) => [o.name, o.id])) };
     }
   }

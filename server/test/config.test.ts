@@ -91,4 +91,9 @@ test('config: an installation id with a bot token is refused', () => {
     () => loadConfig({ ...base, ...project, INTERCOM_GITHUB_BOT_TOKEN: 'tok', INTERCOM_GITHUB_APP_INSTALLATION_ID: '42' }),
     /INTERCOM_GITHUB_APP_INSTALLATION_ID only applies/,
   );
+
+test('config: project number must be a whole number', () => {
+  for (const bad of ['1.5', 'abc', '0', '-2']) {
+    assert.throws(() => loadConfig({ ...base, ...project, INTERCOM_GITHUB_BOT_TOKEN: 'tok', INTERCOM_GITHUB_PROJECT_NUMBER: bad }), /INTERCOM_GITHUB_PROJECT_NUMBER must be a positive integer/);
+  }
 });
