@@ -183,13 +183,14 @@ test('sync: startSync polls on a timer, holds the lock, and releases it on stop'
     for (let i = 0; i < 100 && !(await card(1)); i++) await new Promise((r) => setTimeout(r, 50));
     assert.equal((await card(1)).col, 'todo');
     assert.equal(await tryLock(), false);
+    let polledBySecond = 0;
+    const s2 = startSync(t.db, { ...gh, projectItems: async () => { polledBySecond++; return []; } }, cfg);
+    // wait for the first poller to poll a few more times (progress, not a fixed sleep), then check the second never did
     const before = t.github.calls.length;
-    const s2 = startSync(t.db, gh, cfg);
-    await new Promise((r) => setTimeout(r, 300));
+    for (let i = 0; i < 200 && t.github.calls.length - before < 4; i++) await new Promise((r) => setTimeout(r, 25));
     s2.stop();
-    // only the first poller polls: its calls alone, one ProjectItems request per ~50 ms, never doubled
-    const mine = t.github.calls.length - before;
-    assert.ok(mine <= 8, `expected one poller, saw ${mine} calls in 300 ms`);
+    assert.ok(t.github.calls.length - before >= 4, 'the first poller keeps polling');
+    assert.equal(polledBySecond, 0);
   } finally { s.stop(); }
   let free = false;
   for (let i = 0; i < 40 && !free; i++) { free = await tryLock(); if (!free) await new Promise((r) => setTimeout(r, 25)); }
@@ -323,4 +324,28 @@ test('sync: App mode polls through an installation token', async () => {
     assert.equal((await card(5)).col, 'ready');
     assert.equal(t.github.mints, 1);
   } finally { t.github.app = null; t.github.installations = []; t.github.mints = 0; }
+});
+
+test('sync: a needs_you card removed from the project keeps its state and is told so', async () => {
+  await runningCard(1);
+  await t.db.query("UPDATE cards SET col = 'needs_you' WHERE task = $1", [ID(1)]);
+  t.github.removeFromProject(REPO, 1);
+  await sync();
+  assert.equal((await card(1)).col, 'needs_you');
+  assert.match((await msgs(`task:${ID(1)}`))[0].body, /removed from the GitHub Project.*stays needs you/);
+  assert.match((await msgs('person:ana'))[0].body, /removed from the GitHub Project/);
+});
+
+test('sync: every assignee removed from a running card tells each of them once and keeps the card running', async () => {
+  await runningCard(1, ['ana', 'bo']);
+  t.github.setIssue(REPO, 1, { assignees: [] });
+  await sync();
+  await sync();
+  assert.equal((await card(1)).col, 'running');
+  for (const who of ['ana', 'bo']) {
+    const m = await msgs(`person:${who}`);
+    assert.equal(m.length, 1);
+    assert.match(m[0].body, /unassigned/);
+  }
+  assert.equal((await msgs(`task:${ID(1)}`)).length, 2);
 });
