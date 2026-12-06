@@ -279,14 +279,40 @@ test('a retryable mint failure after the cached token expired still throws', asy
   assert.equal((await fails(ts.token())).kind, 'retry');
 });
 
-test('a fatal mint failure inside the renewal window throws even with a valid cached token', async () => {
+test('a fatal mint failure inside the renewal window still uses the valid cached token', async () => {
   gh.tokenTtlMs = 330_000;
   let drift = 0;
   const ts = source({ installationId: '777' }, { now: () => Date.now() + drift });
-  await ts.token();
+  const a = await ts.token();
   drift = 40_000;
   gh.failNext('/app/installations/', 403);
+  assert.equal(await ts.token(), a);
+  drift = 331_000; // expired: now the fatal error surfaces
+  gh.failNext('/app/installations/', 403);
   assert.equal((await fails(ts.token())).kind, 'fatal');
+});
+
+test('concurrent token() calls share one failing mint and all reject', async () => {
+  const ts = source({ installationId: '777' });
+  gh.failNext('/app/installations/', 500);
+  const r = await Promise.allSettled([ts.token(), ts.token(), ts.token()]);
+  assert.ok(r.every((x) => x.status === 'rejected'));
+  assert.equal(gh.calls.filter((c) => c.path.endsWith('/access_tokens')).length, 1);
+  assert.ok((await ts.token()).length > 0); // the failure is not cached
+});
+
+test('a 429 on mint is retryable and carries retry-after and the GitHub App prefix', async () => {
+  const ts = source({ installationId: '777' });
+  gh.failNext('/app/installations/', 429, { 'retry-after': '7' });
+  const e = await fails(ts.token());
+  assert.equal(e.kind, 'retry');
+  assert.equal(e.retryAfterMs, 7000);
+  assert.match(e.message, /^GitHub App: /);
+});
+
+test('installation() works detached from the token source', async () => {
+  const { installation } = source();
+  assert.equal((await installation!()).id, 777);
 });
 
 test('the installation id is discovered once across two mints', async () => {

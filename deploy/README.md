@@ -137,6 +137,7 @@ Done once by an organization owner (called `acme` below; use your own names).
    chmod 600 secrets/github-app.pem
    sudo chown 1000 secrets/github-app.pem
    ```
+   (`chown` to another uid needs root; without `sudo`, run it as root.)
    The app container runs as the user `node` (uid 1000) and must be able to read the key; `deploy/secrets/` is mounted
    read-only at `/run/intercom-secrets/` and its contents are git-ignored. Then set in `deploy/.env`:
    ```
@@ -146,7 +147,7 @@ Done once by an organization owner (called `acme` below; use your own names).
    INTERCOM_GITHUB_PROJECT_NUMBER=<number in the project URL>
    INTERCOM_SYNC_POLL_SECONDS=30
    ```
-   `INTERCOM_GITHUB_APP_INSTALLATION_ID` is optional; the server finds the installation of the project owner itself.
+   `INTERCOM_GITHUB_APP_INSTALLATION_ID` is optional (a positive integer, digits only); the server finds the installation of the project owner itself. It is refused together with a bot token.
    Leave `INTERCOM_GITHUB_BOT_TOKEN` empty.
 7. `docker compose up -d`, then run the check (below).
    After replacing the key file or changing the App ID later, run `docker compose restart app`: the server reads the
@@ -183,8 +184,9 @@ docker compose run --rm app node src/github-check.ts
 ```
 
 This starts a one-off container, so it works even when the server itself cannot start (for example a missing key
-makes the app container restart in a loop; `docker compose logs app` then shows the same one-line reason). It prints what the server sees and exits 0 when there are no problems, 1 otherwise (also when sync is not configured or
-the configuration is invalid). The server runs the same check once at start and logs it as `github check: ...` lines
+makes the app container restart in a loop; `docker compose logs app` then shows the same one-line reason). It prints
+what the server sees and exits 0 when there are no problems, 1 otherwise (also when sync is not configured or the
+configuration is invalid). The server runs the same check once at start and logs it as `github check: ...` lines
 (problems as `github check: PROBLEM ...`); it never stops the server. Run it after every change to the App, the project or
 the `.env`.
 
@@ -195,6 +197,8 @@ project: acme/1 found
 status options: ok
 ```
 (a bot token shows `identity: bot <login>` instead). A line `note: extra Status option: <name>` is only information.
+
+Every problem line starts with `PROBLEM `; the table below lists the text after it.
 
 | PROBLEM line | Meaning and fix |
 |---|---|

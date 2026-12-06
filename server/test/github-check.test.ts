@@ -60,6 +60,15 @@ test('check bot: a token that reports no scopes is a note, not a problem', async
   assert.equal(r.problems, 0);
 });
 
+test('check bot: /user answering non-2xx is one identity problem and stops', async () => {
+  for (const status of [401, 500]) {
+    gh.failNext('/user', status);
+    const r = await checkGithub(botConfig(), fetch);
+    assert.deepEqual(r.lines, [`PROBLEM identity: GET /user answered HTTP ${status}; check INTERCOM_GITHUB_BOT_TOKEN`]);
+    assert.equal(r.problems, 1);
+  }
+});
+
 test('check bot: an unreadable project is a problem', async () => {
   gh.projectNumber = 9;
   const r = await checkGithub(botConfig(), fetch);

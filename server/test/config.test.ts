@@ -53,7 +53,7 @@ test('config: a credential without project owner and number is refused', () => {
 });
 
 test('config: installation id must be a positive integer', () => {
-  for (const v of ['0', '-3', '1.5', 'abc']) {
+  for (const v of ['0', '-3', '1.5', 'abc', '1e3', '0x10', ' 7']) {
     assert.throws(
       () => loadConfig({ ...base, ...project, ...app(), INTERCOM_GITHUB_APP_INSTALLATION_ID: v }),
       /INTERCOM_GITHUB_APP_INSTALLATION_ID/,
@@ -84,4 +84,11 @@ test('config: invalid key error does not contain the key', () => {
 
 test('config: nothing set means sync is off', () => {
   assert.equal(loadConfig(base).sync, null);
+});
+
+test('config: an installation id with a bot token is refused', () => {
+  assert.throws(
+    () => loadConfig({ ...base, ...project, INTERCOM_GITHUB_BOT_TOKEN: 'tok', INTERCOM_GITHUB_APP_INSTALLATION_ID: '42' }),
+    /INTERCOM_GITHUB_APP_INSTALLATION_ID only applies/,
+  );
 });
