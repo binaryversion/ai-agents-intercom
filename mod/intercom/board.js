@@ -141,3 +141,32 @@ export function tabFor(spaces, tabId) {
   for (const s of spaces) for (const t of s.tabs ?? []) if (t.id === tabId) return t;
   return null;
 }
+
+// The Space list for Start: intercom first (made when missing), then the machine's other spaces.
+export function spaceChoices(spaces, herdrMachine, last) {
+  const mine = spaces.filter((s) => (s.machine ?? null) === herdrMachine);
+  const existing = mine.find((s) => s.name === "intercom");
+  const choices = [
+    existing ? { id: existing.id, name: "intercom", isNew: false } : { id: null, name: "intercom", isNew: true },
+    ...mine.filter((s) => s.name !== "intercom").map((s) => ({ id: s.id, name: s.name, isNew: false })),
+  ];
+  const preselect = (last?.id != null && choices.find((c) => c.id === last.id)) || (last?.name != null && choices.find((c) => c.name === last.name)) || choices[0];
+  return { choices, preselect };
+}
+
+// The saved space on this machine (by id, then name, then intercom), or null.
+export function resolveSpace(spaces, herdrMachine, saved) {
+  const mine = spaces.filter((s) => (s.machine ?? null) === herdrMachine);
+  return (saved?.id != null && mine.find((s) => s.id === saved.id)) || (saved?.name != null && mine.find((s) => s.name === saved.name)) || mine.find((s) => s.name === "intercom") || null;
+}
+
+const AUTO_OPEN_MS = 30 * 60 * 1000;
+
+export function shouldAutoOpen(card, saved, opened, now) {
+  return card.column === "running" && !!card.terminal && !!saved && saved.machineId === card.machine?.id && now - saved.at <= AUTO_OPEN_MS && !opened;
+}
+
+// The space saved at Start, only when it was chosen on this card's machine (ids and names are per machine).
+export function spaceForCard(saved, card) {
+  return saved && saved.machineId === card.machine?.id ? saved : null;
+}
