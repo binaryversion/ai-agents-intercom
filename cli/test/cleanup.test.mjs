@@ -203,6 +203,8 @@ test('cleanup removes a worktree whose only ignored files are build output', asy
   execFileSync('git', ['-C', wt(), '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'ignore']);
   fs.mkdirSync(path.join(wt(), 'node_modules'));
   fs.writeFileSync(path.join(wt(), 'node_modules', 'x.js'), '1');
+  fs.mkdirSync(path.join(wt(), 'pkg', 'web', 'node_modules'), { recursive: true }); // monorepo: nested build output
+  fs.writeFileSync(path.join(wt(), 'pkg', 'web', 'node_modules', 'y.js'), '1');
   assert.equal((await cli(['wake'])).code, 0);
   assert.equal(fs.existsSync(wt()), false);
   assert.equal((await card()).warning, null);

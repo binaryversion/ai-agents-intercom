@@ -793,7 +793,7 @@ async function startJobs(machine) {
 
 // ---------- cleanup jobs ----------
 
-const tilde = (text) => text.split(os.homedir()).join('~');
+const tilde = (text) => text.replace(new RegExp(`${os.homedir().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=/|$)`, 'g'), '~');
 const IGNORED_OK = new Set(['node_modules', 'dist', 'build', '.next', 'target', '__pycache__', '.venv', 'coverage']);
 
 /**
@@ -827,7 +827,12 @@ function cleanWorktree(job, repoDir) {
   if (!fs.existsSync(wt)) return 'gone';
   // git removes ignored files without asking; keep the worktree when they may be someone's (.env.local, ...)
   const ign = git(wt, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory']);
-  const precious = ign.status === 0 ? ign.stdout.split('\n').filter(Boolean).find((f) => !IGNORED_OK.has(f.split('/')[0])) : null;
+  if (ign.status !== 0) return 'left: cannot list ignored files';
+  // rebuildable folders count at any depth (monorepos: pkg/web/node_modules/)
+  // --directory also lists the parents of ignored folders (pkg/, pkg/web/ for pkg/web/node_modules/): skip those
+  const listed = ign.stdout.split('\n').filter(Boolean);
+  const precious = listed.find((f) => !listed.some((o) => o !== f && f.endsWith('/') && o.startsWith(f))
+    && !f.split('/').some((seg) => IGNORED_OK.has(seg)));
   if (precious) return `left: ignored files present (${precious})`;
   const r = git(repoDir, ['worktree', 'remove', wt]);
   git(repoDir, ['worktree', 'prune']);
