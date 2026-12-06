@@ -373,3 +373,26 @@ test('sync: a notice that keeps failing is dropped after a bounded number of pol
   await sync();
   assert.equal((await msgs('person:ana')).length, 0);
 });
+
+test('sync: a renamed repo with a live agent on the old card tells the agent and takes the label off', async () => {
+  const issue = await runningCard(1);
+  await t.db.query("UPDATE cards SET col = 'needs_you' WHERE task = $1", [ID(1)]);
+  t.github.setIssue(REPO, 1, { title: 'T again' });
+  issue.repo = 'acme/app2';
+  await sync();
+  assert.equal((await card(1)).col, 'archived');
+  assert.match((await msgs(`task:${ID(1)}`))[0].body, /moved to acme\/app2#1.*not stopped/);
+  assert.deepEqual((await t.db.query("SELECT op FROM outbox WHERE task = $1", [ID(1)])).rows.map((r) => r.op), ['remove_label']);
+});
+
+test('sync: an archived card comes back when its issue is reassigned to someone else', async () => {
+  t.github.addIssue({ repo: REPO, number: 1, title: 'One', body: '', assignees: ['ana'] });
+  await sync();
+  await t.db.query("UPDATE cards SET col = 'archived' WHERE task = $1", [ID(1)]);
+  t.github.setIssue(REPO, 1, { title: 'edited' });
+  await sync();
+  assert.equal((await card(1)).col, 'archived'); // an unrelated edit does not revive it
+  t.github.setIssue(REPO, 1, { assignees: ['bo'] });
+  await sync();
+  assert.equal((await card(1)).col, 'todo');
+});

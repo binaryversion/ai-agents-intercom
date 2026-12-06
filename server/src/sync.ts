@@ -89,9 +89,23 @@ async function applyItem(db: Db, item: ProjectItem): Promise<boolean> {
     const moved = (await c.query(
       'UPDATE tasks SET item_id = NULL WHERE item_id = $1 AND id <> $2 RETURNING id', [item.itemId, task],
     )).rows;
+    moved.sort((a, b) => (a.id < b.id ? -1 : 1));
+    const movedNotices: Notice[] = [];
     for (const m of moved) {
+      const old = (await c.query(
+        "SELECT c.col, (a.state = 'active') AS agent_active FROM cards c LEFT JOIN agents a ON a.id = c.agent_id WHERE c.task = $1 FOR UPDATE OF c", [m.id],
+      )).rows[0];
       await c.query("UPDATE cards SET col = 'archived', updated_at = now() WHERE task = $1 AND col <> 'archived'", [m.id]);
+      if (old && old.col !== 'archived' && LIVE.includes(old.col)) {
+        // its agent keeps running under the old id: say so, and take the needs-you label off the old card
+        if (old.col === 'needs_you') await enqueueLabel(c, m.id, 'needs-you', false);
+        if (old.agent_active) {
+          movedNotices.push({ to: `task:${m.id}`, task: m.id, key: `${m.id}:moved:${item.itemId}:${at.toISOString()}`,
+            body: `${m.id} moved to ${display} on GitHub; its card here is archived. You were not stopped.` });
+        }
+      }
     }
+    await queue(c, movedNotices);
     await c.query(
       `UPDATE tasks SET repo=$2, issue_number=$3, issue_node_id=$4, item_id=$5, title=$6, body=$7, assignees=$8, status=$9,
          priority=$10, size=$11, issue_state=$12, gh_updated_at=$13, in_project=true WHERE id=$1`,
@@ -108,8 +122,10 @@ async function applyItem(db: Db, item: ProjectItem): Promise<boolean> {
     }
     const cur = card.col as Column;
     const prevState = (t.issue_state as 'open' | 'closed' | null) ?? null;
-    // an archived card comes back when its issue is (again) assigned or (again) in the project
-    const restored = cur === 'archived' && item.state === 'open' && item.assignees.length > 0 && ((t.assignees as string[]).length === 0 || !t.in_project);
+    // an archived card comes back when its issue is (again) assigned, assigned to someone else entirely, or (again) in the project
+    const wasAssigned = t.assignees as string[];
+    const restored = cur === 'archived' && item.state === 'open' && item.assignees.length > 0
+      && (!t.in_project || !wasAssigned.some((l) => item.assignees.includes(l)));
     let next = columnFromGithub(restored ? null : cur, { status: item.status, state: item.state }, prevState);
     // a board change not yet written to GitHub wins over the stale Status; closing and reopening still apply
     // Done (and closing) are exempt on purpose: finished on GitHub wins over a board change still waiting to be written
