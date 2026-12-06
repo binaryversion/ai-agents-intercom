@@ -81,6 +81,13 @@ export function headerCounts(cards) {
   };
 }
 
+// Cards that need the person plus open questions/requests whose task has no card on the board.
+export function needsYouCount(cards, needsYou) {
+  const tasks = new Set(cards.map((c) => c.task));
+  const orphans = new Set((needsYou ?? []).filter((m) => (m.kind === "question" || m.kind === "request") && !tasks.has(m.task)).map((m) => m.short ?? m));
+  return cards.filter((c) => c.column === "needs_you").length + orphans.size;
+}
+
 // The newest open question/request for this card among the needs-you messages.
 export function questionFor(card, needsYou) {
   let best = null;

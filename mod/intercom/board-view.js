@@ -3,7 +3,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { loadSeen, oneLine } from "./seen.js";
-import { groupCards, kanbanColumns, headerCounts, questionFor, cardActions, boardToastItems, machineChoices, nextBoardSeen, agentTarget, herdrKnows, tabName, spaceChoices, shouldAutoOpen, spaceForCard } from "./board.js";
+import { groupCards, kanbanColumns, headerCounts, needsYouCount, questionFor, cardActions, boardToastItems, machineChoices, nextBoardSeen, agentTarget, herdrKnows, tabName, spaceChoices, shouldAutoOpen, spaceForCard } from "./board.js";
 import { showAgent } from "./show.js";
 import { renderCard, themed } from "./card-view.js";
 import { theme, notify, checking, machines, spaces } from "herdr";
@@ -310,8 +310,8 @@ export class BoardView {
     const field = (state) => Input.new(state).h(28).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground);
     const i = this.approveInputs();
     return v_flex().gap(6).pt(4)
-      .child(h_flex().gap(6).children(TARGETS.map((x) => b(`tg-${x}`, x, (cx) => { f.target = x; cx.notify(); }, { primary: f.target === x }))))
-      .child(h_flex().gap(6).children(HARNESSES.map((x) => b(`hn-${x}`, x, (cx) => { f.harness = x; cx.notify(); }, { primary: f.harness === x }))))
+      .child(h_flex().gap(6).flex_wrap().children(TARGETS.map((x) => b(`tg-${x}`, x, (cx) => { f.target = x; cx.notify(); }, { primary: f.target === x }))))
+      .child(h_flex().gap(6).flex_wrap().children(HARNESSES.map((x) => b(`hn-${x}`, x, (cx) => { f.harness = x; cx.notify(); }, { primary: f.harness === x }))))
       .child(h_flex().gap(6).child(div().flex_1().child(field(i.model))).child(div().flex_1().child(field(i.effort))))
       .child(h_flex().gap(6)
         .child(b("approve-go", "Approve", (cx) => this.doApprove(cx), { primary: true }))
@@ -352,6 +352,7 @@ export class BoardView {
     const t = theme();
     const p = this.panel;
     const counts = headerCounts(this.cards);
+    const needs = needsYouCount(this.cards, p.data.needsYou);
     const filter = this.filterInput?.value() ?? "";
     const cols = kanbanColumns(this.cards, { filter, todoLimit: this.todoLimit, doneLimit: this.doneLimit });
     const filterBox = checking()
@@ -360,7 +361,8 @@ export class BoardView {
     const header = h_flex().px(10).py(6).gap(8).items_center().flex_shrink_0().border_b_1().border_color(t.border)
       .child(div().font_semibold().child("Intercom"))
       .child(div().text_size(11).text_color(t.dim).child(`${counts.running}/${counts.total} running`))
-      .when(counts.needsYou > 0, (el) => el.child(div().px(8).py(1).rounded(10).bg(t.blocked).text_size(11).text_color(t.background).child(`${counts.needsYou} needs you`)))
+      .when(needs > 0, (el) => el.child(div().px(8).py(1).rounded(10).bg(t.blocked).text_size(11).text_color(t.background).child(`${needs} needs you`)))
+      .when(Boolean(p.login), (el) => el.child(div().text_size(11).text_color(t.dim).child(`as ${p.login}`)))
       .child(filterBox)
       .child(p.button("kanban-refresh", "↻", (cx) => { this.poll(cx); p.poll(cx); }, { tip: "Refresh" }));
     const column = (c) => {
@@ -377,7 +379,7 @@ export class BoardView {
           .when(c.cards.length === 0, (el) => el.child(div().px(2).text_size(11.5).text_color(t.dim).child("nothing")))
           .when(Boolean(more), (el) => el.child(h_flex().child(more))));
     };
-    return v_flex().size_full().min_h(0)
+    return v_flex().flex_1().min_h(0).w_full()
       .child(header)
       .child(h_flex().id("kanban-columns").flex_1().min_h(0).items_stretch().gap(8).p(8).overflow_x_scrollbar().children(cols.map(column)));
   }

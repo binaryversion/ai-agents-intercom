@@ -32,6 +32,7 @@ Status, a `needs-you` label and a few milestone comments.
 - **Harness wiring** (`integrations/`): a Claude Code skill and hooks, and a Codex `AGENTS.md` section and hooks,
   so agents register, ask, report status and say when they are done.
 - **Herdr panel** (`mod/intercom/`): messages and open questions for people, inside Herdr.
+  **Open board** in the panel opens a kanban tab. Toasts and opening agent tabs come from the side panel, so keep the panel running (it can be collapsed) when working from the kanban tab.
 
 ## Quick tour
 

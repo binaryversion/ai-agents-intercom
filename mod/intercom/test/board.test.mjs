@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor, spaceChoices, resolveSpace, shouldAutoOpen, spaceForCard, KANBAN_COLUMNS, kanbanColumns, REPO_COLORS, repoColor, metaLine, statusLines, targetTag, priorityColor, headerCounts } from "../board.js";
+import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor, spaceChoices, resolveSpace, shouldAutoOpen, spaceForCard, KANBAN_COLUMNS, kanbanColumns, REPO_COLORS, repoColor, metaLine, statusLines, targetTag, priorityColor, headerCounts, needsYouCount } from "../board.js";
 
 const card = (o = {}) => ({ task: `#${o.number ?? 1}`, repo: "o/r", number: 1, title: "A title", url: "https://github.com/o/r/issues/1", column: "todo", doneTarget: "pr", harness: "claude", model: null, machine: null, terminal: null, warning: null, job: null, ghUpdatedAt: null, ...o });
 
@@ -326,3 +326,10 @@ assert.equal(priorityColor("P3"), "dim"); assert.equal(priorityColor(""), null);
 // header counts
 assert.deepEqual(headerCounts([card({ column: "running" }), card({ column: "running" }), card({ column: "needs_you" }), card({ column: "todo" }), card({ column: "done" })]), { running: 2, needsYou: 1, total: 4 });
 assert.deepEqual(headerCounts([]), { running: 0, needsYou: 0, total: 0 });
+
+// needs-you count: cards plus questions without a card
+const nyCards = [card({ task: "#1", column: "needs_you" }), card({ task: "#2", column: "running" }), card({ task: "#3", column: "needs_you" })];
+assert.equal(needsYouCount([], []), 0);
+assert.equal(needsYouCount(nyCards, []), 2);
+assert.equal(needsYouCount(nyCards, [{ kind: "question", task: "#1", short: "a" }, { kind: "request", task: "#2", short: "b" }]), 2);
+assert.equal(needsYouCount(nyCards, [{ kind: "question", task: "#9", short: "c" }, { kind: "request", task: null, short: "d" }, { kind: "status", task: "#8", short: "e" }]), 4);

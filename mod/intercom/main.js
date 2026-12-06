@@ -5,7 +5,7 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { decideToasts, forYouItems, loadSeen, saveSeen, oneLine } from "./seen.js";
 import { BoardView } from "./board-view.js";
-import { agentTarget, herdrKnows, tabName, headerCounts } from "./board.js";
+import { agentTarget, herdrKnows, tabName, headerCounts, needsYouCount } from "./board.js";
 import { showAgent } from "./show.js";
 import { exec, theme, notify, checking, machines, props, spaces, focused, run } from "herdr";
 
@@ -129,7 +129,7 @@ export default class Intercom extends View {
     cx.spawn(async (cx) => {
       const hadMe = Boolean(this.me);
       try { await this.refresh(); } finally { this.busy = false; }
-      if (!hadMe && this.me) this.board.poll(cx); // the board needs to know who I am
+      if ((!hadMe && this.me) || this.loginChanged) { this.loginChanged = false; this.board.quietOnce = true; this.board.poll(cx); } // the board needs to know who I am
       cx.notify();
     });
   }
@@ -142,6 +142,16 @@ export default class Intercom extends View {
       let saved = null;
       try { saved = localStorage.getItem("login"); } catch { /* ignore */ }
       this.login = this.me.people.includes(saved) ? saved : this.me.people[0] ?? null;
+    } else if (this.kanban) {
+      // follow a Switch made in the side panel
+      let saved = null;
+      try { saved = localStorage.getItem("login"); } catch { /* ignore */ }
+      if (saved && saved !== this.login && this.me.people.includes(saved)) {
+        this.login = saved;
+        this.data = { needsYou: [], waiting: [], recent: [] };
+        this.board.cards = []; this.board.machines = []; this.board.closeForms(); this.replyTo = null;
+        this.loginChanged = true;
+      }
     }
     const r = await this.cli(["ls", "--json", ...this.asArgs()]);
     if (!r.ok) { this.error = r.err; return; }   // keep the last good list
@@ -149,6 +159,7 @@ export default class Intercom extends View {
     try { data = JSON.parse(r.out); } catch { this.error = "intercom ls: unreadable output"; return; }
     this.error = null;
     this.data = { needsYou: data.needsYou ?? [], waiting: data.waiting ?? [], recent: data.recent ?? [] };
+    if (this.kanban) return; // the inbox only feeds the side panel's For you and toasts
     // replies and other messages addressed to this person live only in their inbox
     const ib = await this.cli(["inbox", "--json", ...this.asArgs()]);
     let items = null;
@@ -297,7 +308,7 @@ export default class Intercom extends View {
     const n = d.needsYou.length;
     const forYou = this.forYou.filter((i) => !this.dismissed.has(i.deliveryId));
     const counts = headerCounts(this.board.cards);
-    const needs = Math.max(n, counts.needsYou);
+    const needs = needsYouCount(this.board.cards, d.needsYou);
     const people = this.me?.people ?? [];
     if (this.kanban) {
       return v_flex().id("intercom").size_full().bg(t.surface).text_color(t.foreground).text_size(12)
@@ -305,22 +316,25 @@ export default class Intercom extends View {
         .child(this.board.renderKanban());
     }
     return v_flex().id("intercom").size_full().bg(t.surface).text_color(t.foreground).text_size(12)
-      .child(h_flex().h(34).px(10).gap(8).items_center().flex_shrink_0().border_b_1().border_color(t.border)
-        .child(div().font_semibold().child("Intercom"))
-        .child(div().flex_shrink_0().text_size(11).text_color(t.dim).child(`${counts.running} running`))
-        .when(needs > 0, (el) => el.child(div().flex_shrink_0().px(8).py(1).rounded(10).bg(t.blocked).text_size(11).text_color(t.background).child(`${needs} needs you`)))
-        .child(button("view-messages", "Messages", (cx) => this.setView("messages", cx), { primary: this.view === "messages" }))
-        .child(button("view-board", "Board", (cx) => this.setView("board", cx), { primary: this.view === "board" }))
-        .child(div().flex_1().truncate().text_size(11).text_color(t.dim).child(this.login ? `as ${this.login}` : ""))
-        .when(people.length > 1, (el) => el.child(button("who", "Switch", (cx) => {
-          this.login = people[(people.indexOf(this.login) + 1) % people.length];
-          try { localStorage.setItem("login", this.login); } catch { /* ignore */ }
-          // the board is not the previous person's any more; its first refresh for the new person is quiet
-          this.board.cards = []; this.board.machines = []; this.board.closeForms(); this.replyTo = null;
-          this.board.quietOnce = true;
-          this.poll(cx); this.board.poll(cx); cx.notify();
-        }, { tip: "Act as the next logged-in person" })))
-        .child(button("open-board", "Open board", (cx) => this.openBoard(cx), { tip: "Open the kanban board in a tab" })))
+      .child(v_flex().flex_shrink_0().border_b_1().border_color(t.border)
+        .child(h_flex().h(30).px(10).gap(8).items_center()
+          .child(div().font_semibold().child("Intercom"))
+          .child(div().flex_shrink_0().text_size(11).text_color(t.dim).child(`${counts.running} running`))
+          .when(needs > 0, (el) => el.child(div().flex_shrink_0().px(8).py(1).rounded(10).bg(t.blocked).text_size(11).text_color(t.background).child(`${needs} needs you`)))
+          .child(div().flex_1())
+          .child(button("open-board", "Open board", (cx) => this.openBoard(cx), { tip: "Open the kanban board in a tab" })))
+        .child(h_flex().h(30).px(10).gap(8).items_center()
+          .child(button("view-messages", "Messages", (cx) => this.setView("messages", cx), { primary: this.view === "messages" }))
+          .child(button("view-board", "Board", (cx) => this.setView("board", cx), { primary: this.view === "board" }))
+          .child(div().flex_1().truncate().text_size(11).text_color(t.dim).child(this.login ? `as ${this.login}` : ""))
+          .when(people.length > 1, (el) => el.child(button("who", "Switch", (cx) => {
+            this.login = people[(people.indexOf(this.login) + 1) % people.length];
+            try { localStorage.setItem("login", this.login); } catch { /* ignore */ }
+            // the board is not the previous person's any more; its first refresh for the new person is quiet
+            this.board.cards = []; this.board.machines = []; this.board.closeForms(); this.replyTo = null;
+            this.board.quietOnce = true;
+            this.poll(cx); this.board.poll(cx); cx.notify();
+          }, { tip: "Act as the next logged-in person" })))))
       .child(this.bars())
       .when(this.view === "board", (el) => el.child(this.board.filterRow()))
       .child(v_flex().id("intercom-scroll").flex_1().min_h(0).overflow_y_scrollbar().pb(8)
