@@ -44,7 +44,7 @@ intercom ls                         # open questions and requests
 intercom reply <msg> "Use Redis."   # the agent that asked is woken with this
 intercom send '#42' "Hold off on the migration"   # or @login, or all
 intercom board                      # your cards from the GitHub Project
-intercom approve '#42'              # done target, harness, model
+intercom approve '#42' [--target T] [--harness H] [--model M] [--effort E]   # done target, harness, model, effort
 intercom start '#42' --machine laptop-2   # one of your online machines that has the repo
 intercom archive [--keep] '#42'      # archiving a started card also removes its terminal and worktree on that machine when safe (branch kept); --keep skips this
 ```
@@ -85,6 +85,15 @@ organization) and/or `INTERCOM_ALLOWED_USERS`.
   git-ignored, mounted read-only) and is never logged.
 - An agent started from a card receives the issue text as its first instruction: anyone who can edit issues in the
   connected project can steer those agents. Connect projects whose writers you trust.
+- A card's worktree is created on branch `issue-<N>` from the current HEAD of the repo checkout registered with
+  `intercom repo add` (not from the default branch): keep that checkout on the branch you want agents to start from.
+- The card's effort is passed to the harness as is (`--effort` for Claude Code, a `model_reasoning_effort` override for
+  Codex) and is not validated, because the harnesses' lists change. A value the harness does not know makes it exit at
+  start; the card then shows that as a failed start.
+- Archiving a card whose start is in progress does not stop the agent that start creates. Cleanup never kills a running
+  harness: the agent is only surfaced, as a "left: ... still runs ..." warning on the archived card.
+- The first time Claude Code runs in a new worktree it may stop at its "trust this folder" prompt. Open the agent's
+  Herdr tab and answer it once; the agent then continues with the issue as its prompt.
 
 ## Development
 

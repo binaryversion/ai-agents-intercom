@@ -698,10 +698,12 @@ const firstPrompt = (job) => `Work on GitHub issue ${job.task}: ${job.title}.\n\
 
 /** Undoes a started job: its agent record, agent file and terminal. */
 async function abortStarted(terminal, agentId, token) {
-  if (agentId) await api('DELETE', `/agents/${agentId}`, undefined, token).catch(() => {});
+  // the start already failed: cleaning up must not hide that error, but a leftover is worth a log line
+  if (agentId) await api('DELETE', `/agents/${agentId}`, undefined, token).catch((x) => log(`wake: could not deregister agent ${agentId}: ${x.message}`));
   fs.rmSync(agentFile(terminal), { force: true });
-  hc(['kill', terminal]);
-  hc(['rm', terminal]);
+  const k = hc(['kill', terminal]);
+  const rm = hc(['rm', terminal]);
+  if (rm.code !== 0) log(`wake: could not remove terminal ${terminal} after the failed start (kill ${k.code}): ${rm.detail}`);
 }
 
 /** The program a harness command runs: `env FOO=1 claude` is claude, not env. */
@@ -728,6 +730,10 @@ async function checkStillRunning(s) {
   throw new CliError(`${s.program} exited at once (exit ${g.json.exit_code ?? '?'}): ${last.slice(0, 200)}`);
 }
 
+/** The harness's own flag for the card's effort (empty = the harness default). */
+const effortArgs = (job) => !job.effort ? []
+  : job.harness === 'codex' ? ['-c', `model_reasoning_effort="${job.effort}"`] : ['--effort', job.effort];
+
 /** Runs one start job: worktree, `hc run`, register, label. Throws on failure after cleaning up its terminal. The caller checks the harness survived (checkStillRunning). */
 async function runJob(machine, job) {
   const repoDir = readRepos()[job.repo];
@@ -735,6 +741,9 @@ async function runJob(machine, job) {
   if (!isGitWorkTree(repoDir)) throw new CliError(`${repoDir} is not a git work tree`);
   const bin = HARNESS_BIN[job.harness];
   if (!bin) throw new CliError(`unknown harness ${job.harness}`);
+  // the owner's login is checked before a worktree or terminal exists: a missing login must cost neither
+  const cred = listLogins().find((l) => l.login === job.owner);
+  if (!cred) throw new CliError(`${job.owner} is not logged in here`);
   const wt = ensureWorktree(repoDir, job.number);
   const base = (process.env[bin[1]] || bin[0]).split(/\s+/).filter(Boolean);
   const aPath = agentPath();
@@ -750,7 +759,7 @@ async function runJob(machine, job) {
   // without a trustworthy first list every terminal would look new: then a failed run is not cleaned up
   const before = lsBefore.code === 0 && Array.isArray(lsBefore.json?.terminals) ? new Set(lsBefore.json.terminals.map((t) => t.address)) : null;
   const run = hc(['run', '--bg', '--json', '--no-parent', '--no-notify', '--name', name, '--cwd', wt,
-    ...env, ...base, ...(job.model ? ['--model', job.model] : []), firstPrompt(job)], 60000);
+    ...env, ...base, ...(job.model ? ['--model', job.model] : []), ...effortArgs(job), firstPrompt(job)], 60000);
   const terminal = run.json?.address;
   if (run.code !== 0 || !terminal) {
     // hc may have created the terminal and then failed, or printed something unparsable. Remove only a terminal that
@@ -765,8 +774,6 @@ async function runJob(machine, job) {
   }
   let agentId = null, token = null;
   try {
-    const cred = listLogins().find((l) => l.login === job.owner);
-    if (!cred) throw new CliError(`${job.owner} is not logged in here`);
     const r = await api('POST', '/agents', { task: job.task, machineId: machine.id, terminal, harness: job.harness }, cred.token);
     agentId = r.id; token = r.token;
     writeJson(agentFile(terminal), { agentId, token, task: r.task, owner: job.owner, harness: job.harness });
@@ -901,7 +908,18 @@ function cleanWorktree(job, repoDir) {
 async function runCleanup(machine, job) {
   const repoDir = readRepos()[job.repo];
   const terminal = cleanTerminal(job, repoDir);
-  const worktree = / still runs /.test(terminal) ? `left: in use by ${job.terminal}` : cleanWorktree(job, repoDir);
+  // belt and braces: any terminal other than the job's own (cleanTerminal judged that one) whose cwd is the worktree keeps it
+  const wtDir = repoDir ? worktreePath(repoDir, job.number) : null;
+  const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+  const ls = wtDir ? hc(['ls', '--json']) : null;
+  const listed = ls && ls.code === 0 && Array.isArray(ls.json?.terminals);
+  const wtReal = wtDir ? real(wtDir) : null;
+  const inside = (cwd) => { const c = real(cwd); return c === wtReal || c.startsWith(wtReal + path.sep); };
+  const user = listed ? ls.json.terminals.find((t) => t.cwd && t.address !== job.terminal && inside(t.cwd))?.address : null;
+  const worktree = / still runs /.test(terminal) ? `left: in use by ${job.terminal}`
+    : wtDir && !listed ? 'left: cannot list terminals'
+    : user ? `left: in use by ${user}`
+    : cleanWorktree(job, repoDir);
   const t = (v) => (v.startsWith('left: ') ? tilde(v) : v);
   return { terminal: t(terminal), worktree: t(worktree) };
 }

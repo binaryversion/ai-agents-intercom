@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { startTestApp, resetDb, testKeyPair } from './helpers.ts';
 import { createGithub } from '../src/github.ts';
 import { syncOnce } from '../src/sync.ts';
-import { outboxOnce, enqueueStatus, enqueueLabel, setComment, appendComment, enqueueBody } from '../src/outbox.ts';
+import { UNEXPECTED_MAX_ATTEMPTS, outboxOnce, enqueueStatus, enqueueLabel, setComment, appendComment, enqueueBody } from '../src/outbox.ts';
 
 let t: Awaited<ReturnType<typeof startTestApp>>;
 let gh: ReturnType<typeof createGithub>;
@@ -16,7 +16,7 @@ before(async () => {
   gh = createGithub(t.config, fetch);
 });
 after(async () => { await t.close(); });
-beforeEach(async () => { await resetDb(t.db); t.github.issues = []; t.github.calls = []; t.github.repoLabels.clear(); });
+beforeEach(async () => { gh = createGithub(t.config, fetch); await resetDb(t.db); t.github.issues = []; t.github.calls = []; t.github.repoLabels.clear(); });
 
 const rows = async (task = ID(1)) => (await t.db.query('SELECT * FROM outbox WHERE task = $1 ORDER BY id', [task])).rows;
 const tx = <T>(fn: (c: any) => Promise<T>) => t.db.tx(fn);
@@ -215,4 +215,62 @@ test('outbox: a GitHub App credential failure keeps the row pending, backs off a
     await outboxOnce(t.db, app);
     assert.equal((await rows())[0].state, 'done');
   } finally { t.github.app = null; t.github.installations = []; t.github.mints = 0; }
+});
+
+test('outbox: the needs-you label is created once per repo, not on every add', async () => {
+  await seed();
+  await tx((c) => enqueueLabel(c, ID(1), 'needs-you', true));
+  await outboxOnce(t.db, gh);
+  await tx((c) => enqueueLabel(c, ID(1), 'needs-you', false));
+  await tx((c) => enqueueLabel(c, ID(1), 'needs-you', true));
+  while ((await outboxOnce(t.db, gh)) > 0);
+  const creates = t.github.calls.filter((x: any) => /POST .*\/labels$/.test(`${x.method} ${x.path}`) && !/issues/.test(x.path));
+  assert.equal(creates.length, 1);
+});
+
+test('outbox: a failure that is not a GitHub error is retried a bounded number of times, then shown on the card', async () => {
+  await seed();
+  await tx((c) => enqueueLabel(c, ID(1), 'needs-you', true));
+  const broken = { ...gh, rest: async () => { throw new TypeError('boom'); } } as typeof gh;
+  const err = console.error;
+  console.error = () => {};
+  try {
+    for (let i = 0; i < UNEXPECTED_MAX_ATTEMPTS; i++) {
+      await t.db.query("UPDATE outbox SET next_at = now() WHERE state = 'pending'");
+      await outboxOnce(t.db, broken);
+    }
+  } finally { console.error = err; }
+  const [r] = await rows();
+  assert.equal(r.state, 'failed');
+  assert.match((await t.db.query('SELECT warning FROM cards WHERE task = $1', [ID(1)])).rows[0].warning, /^GitHub update failed: boom/);
+});
+
+test('outbox: sending an older body save does not put the old text back while a newer save is queued', async () => {
+  await seed();
+  await tx(async (c) => {
+    await c.query("UPDATE tasks SET body = 'first' WHERE id = $1", [ID(1)]);
+    await enqueueBody(c, ID(1), 'first');
+    await c.query("UPDATE tasks SET body = 'second' WHERE id = $1", [ID(1)]);
+    await enqueueBody(c, ID(1), 'second');
+  });
+  await outboxOnce(t.db, gh); // one row per task per pass: only 'first' is sent
+  assert.equal(t.github.issue(REPO, 1)!.body, 'first');
+  assert.equal((await t.db.query('SELECT body FROM tasks WHERE id = $1', [ID(1)])).rows[0].body, 'second');
+  await outboxOnce(t.db, gh);
+  assert.equal((await t.db.query('SELECT body FROM tasks WHERE id = $1', [ID(1)])).rows[0].body, 'second');
+  assert.equal(t.github.issue(REPO, 1)!.body, 'second');
+});
+
+test('outbox: many GitHub retries do not count towards giving up on an unexpected error', async () => {
+  await seed();
+  await tx((c) => enqueueLabel(c, ID(1), 'needs-you', true));
+  await t.db.query("UPDATE outbox SET attempts = 50 WHERE state = 'pending'");
+  const broken = { ...gh, rest: async () => { throw new TypeError('boom'); } } as typeof gh;
+  const err = console.error;
+  console.error = () => {};
+  try { await outboxOnce(t.db, broken); } finally { console.error = err; }
+  const [r] = await rows();
+  assert.equal(r.state, 'pending');
+  assert.equal(r.attempts, 51);
+  assert.equal(r.unexpected_attempts, 1);
 });

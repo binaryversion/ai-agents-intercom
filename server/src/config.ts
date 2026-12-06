@@ -24,6 +24,12 @@ function num(v: string | undefined, def: number, name: string): number {
   return n;
 }
 
+function projectNumber(v: string | undefined): number {
+  const n = Number(v);
+  if (!Number.isInteger(n) || n <= 0) throw new Error('INTERCOM_GITHUB_PROJECT_NUMBER must be a positive integer');
+  return n;
+}
+
 export function loadConfig(env: Record<string, string | undefined>): Config {
   const databaseUrl = env.DATABASE_URL;
   if (!databaseUrl) throw new Error('DATABASE_URL is required');
@@ -96,7 +102,7 @@ function loadSync(env: Record<string, string | undefined>): Config['sync'] {
   return {
     auth,
     projectOwner: env.INTERCOM_GITHUB_PROJECT_OWNER!,
-    projectNumber: num(env.INTERCOM_GITHUB_PROJECT_NUMBER, 0, 'INTERCOM_GITHUB_PROJECT_NUMBER'),
+    projectNumber: projectNumber(env.INTERCOM_GITHUB_PROJECT_NUMBER),
     pollSeconds: num(env.INTERCOM_SYNC_POLL_SECONDS, 30, 'INTERCOM_SYNC_POLL_SECONDS'),
   };
 }

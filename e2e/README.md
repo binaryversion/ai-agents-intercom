@@ -67,3 +67,5 @@ bash e2e/run.sh
 It takes about 30–60 seconds. On exit, success or failure, it kills and removes the hc terminal it created (and no other),
 runs `docker compose -p intercom-e2e … down -v`, and removes its temporary dirs. It never reads or writes
 `~/.config/intercom`.
+
+The fake GitHub here (`e2e/fake-github.mjs`) is a hand-kept, smaller copy of `FakeGithub` in `server/test/helpers.ts`. When the server starts using a new GitHub route or field, add it to both.

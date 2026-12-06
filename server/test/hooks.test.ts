@@ -4,6 +4,7 @@ import { startTestApp, resetDb } from './helpers.ts';
 import { createGithub } from '../src/github.ts';
 import { syncOnce } from '../src/sync.ts';
 import { sweepOnce } from '../src/sweep.ts';
+import { outboxOnce } from '../src/outbox.ts';
 
 let t: Awaited<ReturnType<typeof startTestApp>>;
 let gh: ReturnType<typeof createGithub>;
@@ -174,7 +175,10 @@ test('agent on task A messaging task:B changes card A only', async () => {
   assert.equal(await comment(`q:${q.id}`), `**ana's agent (claude-code, laptop-2)** asks:\n\nother?`);
   assert.equal((await rows('SELECT task FROM gh_comments WHERE key = $1', [`q:${q.id}`]))[0].task, ID(1));
   assert.equal((await rows('SELECT 1 FROM gh_comments WHERE task = $1', [ID(2)])).length, 0);
-  assert.ok(st && dn);
+  // the agent's own task gets the status and done comments, whatever task the message named
+  assert.equal((await rows('SELECT task FROM gh_comments WHERE key = $1', [`where:${ID(1)}`]))[0].task, ID(1));
+  assert.equal((await rows('SELECT task FROM gh_comments WHERE key = $1', [`done:${dn.id}`]))[0].task, ID(1));
+  assert.notEqual(st.id, dn.id);
 });
 
 test('reply to a leftover question while the agent is gone appends but keeps needs_you', async () => {
@@ -294,4 +298,29 @@ test('done or a question on a card GitHub already finished posts only the commen
   assert.match(await comment(`done:${d.id}`), /finished:\n\nfin$/);
   assert.match(await comment(`q:${q.id}`), /asks:\n\nstill\?$/);
   assert.ok(await comment(`q:${q2.id}`)); assert.ok(await comment(`done:${d2.id}`));
+});
+
+test('GitHub Status stays In progress while the card waits in needs_you', async () => {
+  await seed();
+  const ag = await regAgent(ana, ID(1));
+  await send(ag.token, { kind: 'question', body: 'which db?' });
+  while ((await outboxOnce(t.db, gh)) > 0);
+  assert.equal((await card()).col, 'needs_you');
+  assert.equal(t.github.issue(REPO, 1)!.status, 'In progress');
+  assert.deepEqual(t.github.labels(REPO, 1), ['needs-you']);
+});
+
+test('done clears a stale agent-stopped warning, and only that one', async () => {
+  await seed();
+  const ag = await regAgent(ana, ID(1));
+  await t.db.query("UPDATE cards SET warning = 'agent stopped before done' WHERE task = $1", [ID(1)]);
+  await send(ag.token, { kind: 'status', subkind: 'done', body: 'shipped' });
+  const c = await card();
+  assert.equal(c.col, 'done');
+  assert.equal(c.warning, null);
+  await seed(2);
+  const ag2 = await regAgent(ana, ID(2), 't2');
+  await t.db.query("UPDATE cards SET warning = 'GitHub refused: nope' WHERE task = $1", [ID(2)]);
+  await send(ag2.token, { kind: 'status', subkind: 'done', body: 'shipped' });
+  assert.equal((await card(2)).warning, 'GitHub refused: nope'); // only the stale stop warning goes
 });

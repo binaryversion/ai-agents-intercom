@@ -126,7 +126,7 @@ test('start creates one job and a start comment; second start while a job is ope
   assert.equal((await rows('SELECT 1 FROM start_jobs')).length, 1);
   const ob = await outbox();
   assert.deepEqual(ob.map((o) => o.op).sort(), ['comment_upsert', 'set_status', 'set_status']);
-  assert.equal((await rows("SELECT body FROM gh_comments WHERE key = 'start:acme/app#1'"))[0].body,
+  assert.equal((await rows("SELECT body FROM gh_comments WHERE key LIKE 'start:acme/app#1:%'"))[0].body,
     '**ana (via intercom)**\nStarted on laptop-2 with claude-code, target merged.');
   // concurrent starts: exactly one wins
   await seed(2); await approve(2);
@@ -444,7 +444,7 @@ test('cleanup: archive reports cleanupQueued only when a job was queued', async 
   assert.equal(((await (await archive(2, { keep: true })).json()) as any).cleanupQueued, false);
 });
 
-test('cleanup: a restart fails taken cleanups; a job of a card no longer archived is failed, not handed out', async () => {
+test('cleanup: a restart fails taken cleanups; a job of a restarted card is failed, not handed out', async () => {
   await startedCard(1);
   await archive(1);
   assert.equal((await cleanups()).length, 1); // taken
@@ -452,11 +452,114 @@ test('cleanup: a restart fails taken cleanups; a job of a card no longer archive
   assert.equal((await start()).status, 200);
   assert.deepEqual(await rows('SELECT state, error FROM cleanup_jobs'), [{ state: 'failed', error: 'card restarted' }]);
   // stale taken job, card restarted by other means
+  await t.db.query("UPDATE start_jobs SET state = 'done' WHERE task = $1", [ID(1)]); // card 1's restart job is not part of this
   await startedCard(2);
   await archive(2);
   await cleanups();
   await t.db.query("UPDATE cleanup_jobs SET taken_at = now() - interval '11 minutes' WHERE task = $1", [ID(2)]);
   await t.db.query("UPDATE cards SET col = 'running' WHERE task = $1", [ID(2)]);
+  await t.db.query("INSERT INTO start_jobs(id, task, machine_id, requested_by, state) VALUES (gen_random_uuid(), $1, $2, 'ana', 'done')", [ID(2), machineId]); // a real restart
   assert.deepEqual(await cleanups(), []);
   assert.deepEqual(await rows('SELECT state, error FROM cleanup_jobs WHERE task = $1', [ID(2)]), [{ state: 'failed', error: 'card restarted' }]);
+});
+
+test('start: a restart keeps the first start comment and adds its own', async () => {
+  await seed(); await approve(); await start();
+  const job = (((await (await api(`/machines/${machineId}/jobs`, {}, machineTok)).json()) as any).jobs[0]);
+  await post(`/jobs/${job.id}/ack`, { ok: false, error: 'repo folder missing' }, machineTok);
+  await start();
+  assert.equal((await rows("SELECT key FROM gh_comments WHERE key LIKE 'start:%'")).length, 2);
+});
+
+test('jobs: an ok ack for a job that was never handed out is refused', async () => {
+  await seed(); await approve(); await start();
+  const job = (await rows('SELECT id FROM start_jobs'))[0];
+  const reg = (await (await post('/agents', { task: ID(1), machineId, terminal: 't7', harness: 'claude-code' }, ana)).json()) as any;
+  assert.equal((await post(`/jobs/${job.id}/ack`, { ok: true, terminal: 't7', agentId: reg.id }, machineTok)).status, 409);
+  assert.equal((await rows('SELECT state FROM start_jobs'))[0].state, 'pending');
+});
+
+async function takenJob(n = 1) {
+  await seed(n); await approve(n); await start(n);
+  return (((await (await api(`/machines/${machineId}/jobs`, {}, machineTok)).json()) as any).jobs[0]);
+}
+const lateAgent = async (n = 1) => ((await (await post('/agents', { task: ID(n), machineId, terminal: 't7', harness: 'claude-code' }, ana)).json()) as any);
+
+test('archive during a taken job queues no cleanup; the late ok ack queues exactly one for the agent it started', async () => {
+  const job = await takenJob();
+  const r = (await (await archive(1)).json()) as any;
+  assert.equal(r.cleanupQueued, false);
+  assert.deepEqual(await rows('SELECT 1 FROM cleanup_jobs'), []);
+  const reg = await lateAgent();
+  for (let i = 0; i < 2; i++) assert.equal((await post(`/jobs/${job.id}/ack`, { ok: true, terminal: 'ignored', agentId: reg.id }, machineTok)).status, 204);
+  assert.deepEqual(await rows('SELECT terminal, agent_id, branch, state FROM cleanup_jobs'), [{ terminal: 't7', agent_id: reg.id, branch: 'issue-1', state: 'pending' }]);
+  assert.equal((await card()).col, 'archived');
+});
+
+test('the late ok ack fills in a cleanup job that is already pending instead of adding a second', async () => {
+  const job = await takenJob();
+  await archive(1);
+  await t.db.query("INSERT INTO cleanup_jobs(id, task, machine_id, branch) VALUES (gen_random_uuid(), $1, $2, 'issue-1')", [ID(1), machineId]);
+  const reg = await lateAgent();
+  await post(`/jobs/${job.id}/ack`, { ok: true, terminal: 't7', agentId: reg.id }, machineTok);
+  assert.deepEqual(await rows('SELECT terminal, agent_id FROM cleanup_jobs'), [{ terminal: 't7', agent_id: reg.id }]);
+});
+
+test('archive --keep during a taken job leaves the late agent alone', async () => {
+  const job = await takenJob();
+  assert.equal((await archive(1, { keep: true })).status, 200);
+  assert.deepEqual(await rows('SELECT state, error FROM start_jobs'), [{ state: 'failed', error: 'card archived (keep)' }]);
+  const reg = await lateAgent();
+  assert.equal((await post(`/jobs/${job.id}/ack`, { ok: true, terminal: 't7', agentId: reg.id }, machineTok)).status, 204);
+  assert.deepEqual(await rows('SELECT 1 FROM cleanup_jobs'), []);
+});
+
+test('the late ok ack takes the terminal from the agents table and ignores ids it cannot verify', async () => {
+  const job = await takenJob();
+  await archive(1);
+  const other = (await (await post('/machines', { name: 'other' }, ana)).json()) as any;
+  const foreign = (await (await post('/agents', { task: ID(1), machineId: other.id, terminal: 'x1', harness: 'claude-code' }, ana)).json()) as any;
+  for (const agentId of ['not-a-uuid', '00000000-0000-4000-8000-000000000000', foreign.id]) {
+    assert.equal((await post(`/jobs/${job.id}/ack`, { ok: true, terminal: 't7', agentId }, machineTok)).status, 204);
+  }
+  assert.deepEqual(await rows('SELECT 1 FROM cleanup_jobs'), []);
+});
+
+test('cleanup: a card restored by reassignment keeps its pending cleanup, which still runs', async () => {
+  await startedCard(1);
+  await archive(1);
+  t.github.setIssue(REPO, 1, { assignees: ['bob'] });
+  await syncOnce(t.db, gh, t.config);
+  assert.equal((await card()).col, 'todo');
+  const jobs = await cleanups();
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].task, ID(1));
+  assert.deepEqual(await rows('SELECT state FROM cleanup_jobs'), [{ state: 'taken' }]);
+});
+
+test('cleanup: a restored card with another active agent has its pending cleanup failed, not handed out', async () => {
+  await startedCard(1);
+  await archive(1);
+  t.github.setIssue(REPO, 1, { assignees: ['bob'] });
+  await syncOnce(t.db, gh, t.config);
+  assert.equal((await card()).col, 'todo');
+  await post('/agents', { task: ID(1), machineId, terminal: 't9', harness: 'claude-code' }, ana); // someone works on it again
+  assert.deepEqual(await cleanups(), []);
+  assert.deepEqual(await rows('SELECT state, error FROM cleanup_jobs'), [{ state: 'failed', error: 'card in use' }]);
+});
+
+test('cleanup: the orphan job\'s own active agent does not cancel it', async () => {
+  const job = await takenJob();
+  await archive(1);
+  const reg = await lateAgent();
+  await post(`/jobs/${job.id}/ack`, { ok: true, terminal: 't7', agentId: reg.id }, machineTok);
+  assert.equal((await cleanups()).length, 1);
+});
+
+test('jobs: an ok ack naming an agent of another task is refused', async () => {
+  await seed(2);
+  const job = await takenJob();
+  const other = (await (await post('/agents', { task: ID(2), machineId, terminal: 't8', harness: 'claude-code' }, ana)).json()) as any;
+  assert.equal((await post(`/jobs/${job.id}/ack`, { ok: true, terminal: 't8', agentId: other.id }, machineTok)).status, 400);
+  assert.equal((await rows('SELECT state FROM start_jobs'))[0].state, 'taken');
 });

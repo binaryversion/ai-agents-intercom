@@ -6,6 +6,10 @@ import { backoffMs } from './sync.ts';
 const LOCK_KEY = 727276;
 const LABEL_COLOR = 'f97316';
 const PER_PAGE = 100;
+/** Attempts (counted apart from `attempts`, which GitHub retries also use) after which a failure that is not a GitHub error (a bug, a bad row) is given up on and shown on the card. */
+export const UNEXPECTED_MAX_ATTEMPTS = 10;
+// repos whose needs-you label is known to exist, per client: the label is created once, not on every add_label
+const labelsKnown = new WeakMap<Github, Set<string>>();
 
 // ---- enqueue helpers: call them with the transaction client so they commit with the card change ----
 
@@ -52,7 +56,7 @@ export async function enqueueBody(c: Queryable, task: string, body: string): Pro
 
 // ---- worker ----
 
-type Row = { id: string; task: string; op: string; args: any; attempts: number };
+type Row = { id: string; task: string; op: string; args: any; attempts: number; unexpected_attempts: number };
 type TaskRow = { repo: string | null; issue_number: number | null; item_id: string | null };
 
 function fatal(message: string): GhError {
@@ -82,10 +86,15 @@ async function send(db: Db, gh: Github, row: Row, task: TaskRow): Promise<{ also
     }
     case 'add_label': {
       const path = issuePath();
-      try {
-        await gh.rest('POST', `/repos/${task.repo}/labels`, { name: row.args.name, color: LABEL_COLOR });
-      } catch (e) {
-        if (!isStatus(e, 422)) throw e; // already exists
+      const known = labelsKnown.get(gh) ?? new Set<string>();
+      const labelKey = `${task.repo}\n${row.args.name}`;
+      if (!known.has(labelKey)) {
+        try {
+          await gh.rest('POST', `/repos/${task.repo}/labels`, { name: row.args.name, color: LABEL_COLOR });
+        } catch (e) {
+          if (!isStatus(e, 422)) throw e; // already exists
+        }
+        labelsKnown.set(gh, known.add(labelKey));
       }
       await gh.rest('POST', `${path}/labels`, { labels: [row.args.name] });
       return {};
@@ -139,7 +148,15 @@ async function send(db: Db, gh: Github, row: Row, task: TaskRow): Promise<{ also
     case 'set_body': {
       const res = await gh.rest<{ updated_at?: string }>('PATCH', issuePath(), { body: row.args.body });
       // the body goes with its updatedAt: a poll that applied the pre-save body would otherwise skip this item for good
-      if (res?.updated_at) await db.query('UPDATE tasks SET gh_updated_at = $2, body = $3 WHERE id = $1', [row.task, res.updated_at, row.args.body]);
+      // a newer save still queued already is in tasks.body: writing this older text would show the panel the old body until that one is sent
+      if (res?.updated_at) {
+        await db.query(
+          `UPDATE tasks SET gh_updated_at = $2,
+             body = CASE WHEN EXISTS (SELECT 1 FROM outbox WHERE task = $1 AND op = 'set_body' AND state = 'pending' AND id > $4) THEN body ELSE $3 END
+           WHERE id = $1`,
+          [row.task, res.updated_at, row.args.body, row.id],
+        );
+      }
       return {};
     }
     default:
@@ -151,7 +168,7 @@ async function send(db: Db, gh: Github, row: Row, task: TaskRow): Promise<{ also
 export async function outboxOnce(db: Db, gh: Github): Promise<number> {
   // the head (oldest pending) row of each task; a head that is not yet due holds back its task's later rows
   const heads: (Row & { due: boolean })[] = (await db.query(
-    `SELECT id, task, op, args, attempts, next_at <= now() AS due FROM (
+    `SELECT id, task, op, args, attempts, unexpected_attempts, next_at <= now() AS due FROM (
        SELECT DISTINCT ON (task) * FROM outbox WHERE state = 'pending' ORDER BY task, id
      ) h ORDER BY id`,
   )).rows;
@@ -166,18 +183,20 @@ export async function outboxOnce(db: Db, gh: Github): Promise<number> {
       n += alsoDone.length;
     } catch (e) {
       const err = e as Partial<GhError> & Error;
-      if (err.kind === 'fatal' && !err.credential) {
+      // not a GhError at all (no kind): retried, but not for ever
+      const unexpected = err.kind === undefined && row.unexpected_attempts + 1 >= UNEXPECTED_MAX_ATTEMPTS;
+      if ((err.kind === 'fatal' && !err.credential) || unexpected) {
         await db.tx(async (c) => {
           await c.query("UPDATE outbox SET state = 'failed', last_error = $2 WHERE id = $1", [row.id, err.message]);
-          await c.query('UPDATE cards SET warning = $2, updated_at = now() WHERE task = $1', [row.task, `GitHub refused: ${err.message}`]);
+          await c.query('UPDATE cards SET warning = $2, updated_at = now() WHERE task = $1', [row.task, `${unexpected ? 'GitHub update failed' : 'GitHub refused'}: ${err.message}`]);
         });
       } else {
         // retry-kind errors, GitHub App credential errors (not this write's fault: the admin may fix the installation) and anything unexpected are retried with backoff
         if (err.credential) console.error(`outbox: GitHub App credential problem; ${row.op} for ${row.task} (row ${row.id}) stays pending and is retried: ${err.message}`);
         const delay = backoffMs(err.kind === 'retry' ? err : { kind: 'retry', retryAfterMs: null }, row.attempts, 30);
         await db.query(
-          "UPDATE outbox SET attempts = attempts + 1, last_error = $2, next_at = now() + ($3 || ' milliseconds')::interval WHERE id = $1",
-          [row.id, err.message, String(delay)],
+          "UPDATE outbox SET attempts = attempts + 1, unexpected_attempts = unexpected_attempts + $4, last_error = $2, next_at = now() + ($3 || ' milliseconds')::interval WHERE id = $1",
+          [row.id, err.message, String(delay), err.kind === undefined ? 1 : 0],
         );
       }
     }

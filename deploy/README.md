@@ -104,9 +104,24 @@ credential to read and write the project, the issues, labels and comments. There
 | Extra GitHub user | no | yes (the bot) |
 | Actions appear as | `<app-name>[bot]` | the bot user |
 
-Sync stays off unless the project (`INTERCOM_GITHUB_PROJECT_OWNER` and `INTERCOM_GITHUB_PROJECT_NUMBER`) and exactly one
-credential are set. Setting both credentials, half an App configuration (an App ID without a key file or the other way
-round), or a credential without the project makes the server refuse to start and name the variables.
+Sync is off when none of the GitHub variables below is set. It is on when the project (`INTERCOM_GITHUB_PROJECT_OWNER` and
+`INTERCOM_GITHUB_PROJECT_NUMBER`) and exactly one credential are set. **Any partial setting stops the server from
+starting**, with a message naming the missing variables: both credentials, half an App configuration (an App ID without a
+key file or the other way round), a credential without the project, the project without a credential, or a project number
+that is not a whole number. Leave unused variables empty, not half filled.
+
+Things to know when sync is on:
+
+- **Rate budget.** Each poll costs one GraphQL request per 100 project items, plus the queued writes. At the default
+  30 s a small project uses about 5 percent of GitHub's hourly rate limit; every further 100 items, or a shorter
+  `INTERCOM_SYNC_POLL_SECONDS`, costs proportionally more. The server backs off on its own when GitHub limits it.
+- **The issue text is untrusted input to an agent.** A card's first prompt contains the issue title and body; anyone who
+  can edit the issue can steer the agent. Only connect projects whose writers you trust.
+- **Editing a body from the panel** is refused with a conflict when the issue changed on GitHub since you opened it. That
+  includes changes intercom makes itself (a comment, a label), so a card that was just started or asked a question may ask
+  you to reload the body first; nothing is lost, the reply carries the current body.
+- **A done card's follow-up question** only becomes a comment on the issue. It does not move the card or add the
+  needs-you label, because GitHub already considers the work finished.
 
 The project needs a single-select field `Status` with the options **Backlog, Ready, In progress, In review, Done**
 (exact names; see "Rename the default Status options" below).
@@ -222,6 +237,13 @@ A new GitHub Project has a Status field with the options **Todo, In Progress, Do
 **Settings** (the three dots at the top right, then Settings) **, Fields, Status**, then rename `Todo` to `Backlog`,
 rename `In Progress` to `In progress`, add `Ready` and `In review`, and keep `Done`. Put them in that order if you like.
 Renaming keeps the items that already have the option. Run the check again: `status options: ok`.
+
+## Archive cleanup
+
+Archiving a started card queues a cleanup on its machine: the terminal and a clean worktree are removed, never a running
+harness, and the branch stays. If the archive happens while a machine is still starting the card's agent, the machine's
+late "started" answer queues the cleanup. If that answer says the start failed, or the job expires, no cleanup is queued
+for a worktree the start may have created; remove it by hand (`git worktree remove`).
 
 ## Tokens
 

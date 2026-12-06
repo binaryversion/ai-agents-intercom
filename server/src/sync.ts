@@ -12,7 +12,10 @@ const SYSTEM: Auth = { kind: 'person', login: 'intercom' };
 const LOCK_KEY = 727275;
 const LIVE: Column[] = ['running', 'needs_you'];
 
-type Notice = { to: string; task: string; key: string; body: string };
+type Notice = { to: string; task: string; key: string; body: string; tries?: number };
+
+/** A notice whose delivery fails this many times (a poll tries twice) (not a 404) is dropped, so one bad notice cannot be retried for ever. */
+export const NOTICE_MAX_TRIES = 10;
 
 // Server-originated notices go through sendMessage as sender `intercom`; the clientId is derived from the
 // change that caused the notice, so a repeated poll cannot send it twice.
@@ -31,19 +34,31 @@ async function drain(db: Db): Promise<void> {
   const r = await db.query("SELECT value FROM sync_state WHERE key = 'notices'");
   const pending: Notice[] = r.rows[0]?.value ?? [];
   const sent = new Set<string>();
+  const failed = new Set<string>();
   for (const n of pending) {
     try {
       await sendMessage(db, SYSTEM, { clientId: `sync:${n.key}`, to: n.to, kind: 'status', body: n.body, task: n.task });
       sent.add(n.key);
     } catch (e) {
       if (e instanceof HttpError && e.status === 404) sent.add(n.key); // the person is not registered here
-      else console.error('sync notice failed, will retry', (e as Error).message);
+      else {
+        failed.add(n.key);
+        console.error('sync notice failed, will retry', (e as Error).message);
+      }
     }
   }
-  if (sent.size === 0) return;
+  if (sent.size === 0 && failed.size === 0) return;
   await db.tx(async (c) => {
     const cur = (await c.query("SELECT value FROM sync_state WHERE key = 'notices' FOR UPDATE")).rows[0]?.value ?? [];
-    await c.query("UPDATE sync_state SET value = $1::jsonb WHERE key = 'notices'", [JSON.stringify(cur.filter((n: Notice) => !sent.has(n.key)))]);
+    const next = (cur as Notice[])
+      .filter((n) => !sent.has(n.key))
+      .map((n) => (failed.has(n.key) ? { ...n, tries: (n.tries ?? 0) + 1 } : n))
+      .filter((n) => {
+        if ((n.tries ?? 0) < NOTICE_MAX_TRIES) return true;
+        console.error(`sync notice to ${n.to} dropped after ${NOTICE_MAX_TRIES} failed tries`);
+        return false;
+      });
+    await c.query("UPDATE sync_state SET value = $1::jsonb WHERE key = 'notices'", [JSON.stringify(next)]);
   });
 }
 
@@ -74,9 +89,25 @@ async function applyItem(db: Db, item: ProjectItem): Promise<boolean> {
     const moved = (await c.query(
       'UPDATE tasks SET item_id = NULL WHERE item_id = $1 AND id <> $2 RETURNING id', [item.itemId, task],
     )).rows;
+    // lock the old cards in SQL order (task), the order onAgentsGone locks in
+    const movedOrder: string[] = (await c.query('SELECT task FROM cards WHERE task = ANY($1::text[]) ORDER BY task FOR UPDATE', [moved.map((m) => m.id)])).rows.map((r) => r.task);
+    moved.sort((a, b) => movedOrder.indexOf(a.id) - movedOrder.indexOf(b.id));
+    const movedNotices: Notice[] = [];
     for (const m of moved) {
+      const old = (await c.query(
+        "SELECT c.col, (a.state = 'active') AS agent_active FROM cards c LEFT JOIN agents a ON a.id = c.agent_id WHERE c.task = $1 FOR UPDATE OF c", [m.id],
+      )).rows[0];
       await c.query("UPDATE cards SET col = 'archived', updated_at = now() WHERE task = $1 AND col <> 'archived'", [m.id]);
+      if (old && old.col !== 'archived' && LIVE.includes(old.col)) {
+        // its agent keeps running under the old id: say so, and take the needs-you label off the old card
+        if (old.col === 'needs_you') await enqueueLabel(c, m.id, 'needs-you', false);
+        if (old.agent_active) {
+          movedNotices.push({ to: `task:${m.id}`, task: m.id, key: `${m.id}:moved:${item.itemId}:${at.toISOString()}`,
+            body: `${m.id} moved to ${display} on GitHub; its card here is archived. You were not stopped.` });
+        }
+      }
     }
+    await queue(c, movedNotices);
     await c.query(
       `UPDATE tasks SET repo=$2, issue_number=$3, issue_node_id=$4, item_id=$5, title=$6, body=$7, assignees=$8, status=$9,
          priority=$10, size=$11, issue_state=$12, gh_updated_at=$13, in_project=true WHERE id=$1`,
@@ -93,10 +124,13 @@ async function applyItem(db: Db, item: ProjectItem): Promise<boolean> {
     }
     const cur = card.col as Column;
     const prevState = (t.issue_state as 'open' | 'closed' | null) ?? null;
-    // an archived card comes back when its issue is (again) assigned or (again) in the project
-    const restored = cur === 'archived' && item.state === 'open' && item.assignees.length > 0 && ((t.assignees as string[]).length === 0 || !t.in_project);
+    // an archived card comes back when its issue is (again) assigned, assigned to someone else entirely, or (again) in the project
+    const wasAssigned = t.assignees as string[];
+    const restored = cur === 'archived' && item.state === 'open' && item.assignees.length > 0
+      && (!t.in_project || !wasAssigned.some((l) => item.assignees.includes(l)));
     let next = columnFromGithub(restored ? null : cur, { status: item.status, state: item.state }, prevState);
     // a board change not yet written to GitHub wins over the stale Status; closing and reopening still apply
+    // Done (and closing) are exempt on purpose: finished on GitHub wins over a board change still waiting to be written
     const finished = item.state === 'closed' || item.status === 'Done';
     const reopened = prevState === 'closed' && item.state === 'open';
     if (!finished && !reopened && !restored && (await c.query("SELECT 1 FROM outbox WHERE task = $1 AND op = 'set_status' AND state = 'pending' LIMIT 1", [task])).rowCount) {
@@ -139,10 +173,15 @@ export async function syncOnce(db: Db, gh: Github, _config?: Config): Promise<{ 
       [seen],
     )).rows;
     const notices: Notice[] = [];
+    // lock the cards in SQL order (task), the order onAgentsGone locks in
+    const order: string[] = (await c.query('SELECT task FROM cards WHERE task = ANY($1::text[]) ORDER BY task FOR UPDATE', [rows.map((r) => r.id)])).rows.map((r) => r.task);
+    rows.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
     for (const t of rows) {
       const card = (await c.query('SELECT col FROM cards WHERE task = $1 FOR UPDATE', [t.id])).rows[0];
       if (!card) continue;
       if (LIVE.includes(card.col)) {
+        // Date.now() on purpose: the same task can be removed, re-added and removed again, and each removal must notify
+        // (the key is computed once and queued in this transaction, so one removal can never notify twice)
         const key = `${t.id}:removed:${Date.now()}`;
         const body = `${t.repo}#${t.issue_number} was removed from the GitHub Project. Its card stays ${card.col === 'running' ? 'running' : 'needs you'}; you were not stopped.`;
         notices.push({ to: `task:${t.id}`, task: t.id, key: `${key}:t`, body });
@@ -175,12 +214,14 @@ export function startSync(db: Db, gh: Github, config: Config): { stop(): void } 
   // The lock lives on its own connection, so it is released if this process dies.
   const hasLock = async (): Promise<boolean> => {
     if (lock) return true;
+    if (stopped) return false;
     const cl = new pg.Client({ connectionString: config.databaseUrl });
     cl.on('error', () => { if (lock === cl) lock = null; });
     try {
       await cl.connect();
       const ok = (await cl.query('SELECT pg_try_advisory_lock($1) AS ok', [LOCK_KEY])).rows[0].ok;
-      if (!ok) { await cl.end(); return false; }
+      // stop() may have run while this connected: then nobody would ever release this lock
+      if (!ok || stopped) { await cl.end(); return false; }
       lock = cl;
       return true;
     } catch (e) {

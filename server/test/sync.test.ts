@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { startTestApp, resetDb, testKeyPair } from './helpers.ts';
 import { createGithub, type GhError } from '../src/github.ts';
-import { syncOnce, startSync, backoffMs } from '../src/sync.ts';
+import { syncOnce, startSync, backoffMs, NOTICE_MAX_TRIES } from '../src/sync.ts';
 
 let t: Awaited<ReturnType<typeof startTestApp>>;
 let gh: ReturnType<typeof createGithub>;
@@ -183,13 +183,14 @@ test('sync: startSync polls on a timer, holds the lock, and releases it on stop'
     for (let i = 0; i < 100 && !(await card(1)); i++) await new Promise((r) => setTimeout(r, 50));
     assert.equal((await card(1)).col, 'todo');
     assert.equal(await tryLock(), false);
+    let polledBySecond = 0;
+    const s2 = startSync(t.db, { ...gh, projectItems: async () => { polledBySecond++; return []; } }, cfg);
+    // wait for the first poller to poll a few more times (progress, not a fixed sleep), then check the second never did
     const before = t.github.calls.length;
-    const s2 = startSync(t.db, gh, cfg);
-    await new Promise((r) => setTimeout(r, 300));
+    for (let i = 0; i < 200 && t.github.calls.length - before < 4; i++) await new Promise((r) => setTimeout(r, 25));
     s2.stop();
-    // only the first poller polls: its calls alone, one ProjectItems request per ~50 ms, never doubled
-    const mine = t.github.calls.length - before;
-    assert.ok(mine <= 8, `expected one poller, saw ${mine} calls in 300 ms`);
+    assert.ok(t.github.calls.length - before >= 4, 'the first poller keeps polling');
+    assert.equal(polledBySecond, 0);
   } finally { s.stop(); }
   let free = false;
   for (let i = 0; i < 40 && !free; i++) { free = await tryLock(); if (!free) await new Promise((r) => setTimeout(r, 25)); }
@@ -323,4 +324,75 @@ test('sync: App mode polls through an installation token', async () => {
     assert.equal((await card(5)).col, 'ready');
     assert.equal(t.github.mints, 1);
   } finally { t.github.app = null; t.github.installations = []; t.github.mints = 0; }
+});
+
+test('sync: a needs_you card removed from the project keeps its state and is told so', async () => {
+  await runningCard(1);
+  await t.db.query("UPDATE cards SET col = 'needs_you' WHERE task = $1", [ID(1)]);
+  t.github.removeFromProject(REPO, 1);
+  await sync();
+  assert.equal((await card(1)).col, 'needs_you');
+  assert.match((await msgs(`task:${ID(1)}`))[0].body, /removed from the GitHub Project.*stays needs you/);
+  assert.match((await msgs('person:ana'))[0].body, /removed from the GitHub Project/);
+});
+
+test('sync: every assignee removed from a running card tells each of them once and keeps the card running', async () => {
+  await runningCard(1, ['ana', 'bo']);
+  t.github.setIssue(REPO, 1, { assignees: [] });
+  await sync();
+  await sync();
+  assert.equal((await card(1)).col, 'running');
+  for (const who of ['ana', 'bo']) {
+    const m = await msgs(`person:${who}`);
+    assert.equal(m.length, 1);
+    assert.match(m[0].body, /unassigned/);
+  }
+  assert.equal((await msgs(`task:${ID(1)}`)).length, 2);
+});
+
+test('sync: a notice that keeps failing is dropped after a bounded number of polls', async () => {
+  await runningCard(1, ['ana', 'bo']);
+  await t.db.query(`CREATE FUNCTION boom() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected'; END $$`);
+  await t.db.query("CREATE TRIGGER boom BEFORE INSERT ON messages FOR EACH ROW WHEN (NEW.to_addr = 'person:ana') EXECUTE FUNCTION boom()");
+  const queued = async () => ((await t.db.query("SELECT value FROM sync_state WHERE key = 'notices'")).rows[0]?.value ?? []).length;
+  const log = console.error;
+  console.error = () => {};
+  try {
+    t.github.setIssue(REPO, 1, { assignees: ['bo'] });
+    await sync();
+    assert.equal(await queued(), 1);
+    let polls = 1;
+    while ((await queued()) > 0 && polls <= NOTICE_MAX_TRIES) { await sync(); polls++; } // each poll tries it up to twice
+    assert.equal(await queued(), 0);
+    assert.ok(polls <= NOTICE_MAX_TRIES, `dropped after ${polls} polls`);
+  } finally {
+    console.error = log;
+    await t.db.query('DROP TRIGGER boom ON messages');
+    await t.db.query('DROP FUNCTION boom()');
+  }
+  await sync();
+  assert.equal((await msgs('person:ana')).length, 0);
+});
+
+test('sync: a renamed repo with a live agent on the old card tells the agent and takes the label off', async () => {
+  const issue = await runningCard(1);
+  await t.db.query("UPDATE cards SET col = 'needs_you' WHERE task = $1", [ID(1)]);
+  t.github.setIssue(REPO, 1, { title: 'T again' });
+  issue.repo = 'acme/app2';
+  await sync();
+  assert.equal((await card(1)).col, 'archived');
+  assert.match((await msgs(`task:${ID(1)}`))[0].body, /moved to acme\/app2#1.*not stopped/);
+  assert.deepEqual((await t.db.query("SELECT op FROM outbox WHERE task = $1", [ID(1)])).rows.map((r) => r.op), ['remove_label']);
+});
+
+test('sync: an archived card comes back when its issue is reassigned to someone else', async () => {
+  t.github.addIssue({ repo: REPO, number: 1, title: 'One', body: '', assignees: ['ana'] });
+  await sync();
+  await t.db.query("UPDATE cards SET col = 'archived' WHERE task = $1", [ID(1)]);
+  t.github.setIssue(REPO, 1, { title: 'edited' });
+  await sync();
+  assert.equal((await card(1)).col, 'archived'); // an unrelated edit does not revive it
+  t.github.setIssue(REPO, 1, { assignees: ['bo'] });
+  await sync();
+  assert.equal((await card(1)).col, 'todo');
 });
