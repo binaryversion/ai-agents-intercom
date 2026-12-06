@@ -64,10 +64,16 @@ const msgs = [m("a", "question", "#1", "2026-01-01"), m("b", "request", "#1", "2
 assert.equal(questionFor(card({ task: "#1" }), msgs).id, "b");
 assert.equal(questionFor(card({ task: "#3" }), msgs), null);
 assert.equal(questionFor(card({ task: "#1" }), []), null);
+// equal createdAt: the first one listed wins (strict >)
+assert.equal(questionFor(card({ task: "#1" }), [m("x", "question", "#1", "2026-01-01"), m("y", "request", "#1", "2026-01-01")]).id, "x");
 
 // cardLine
 const mach = { id: "m1", name: "mac" };
 assert.equal(cardLine(card({ column: "needs_you" }), { body: "\n  \nWhich db?\nmore" }), "Which db?");
+// blank or missing question body falls back to the warning or "needs you"
+assert.equal(cardLine(card({ column: "needs_you" }), { body: " \n " }), "needs you");
+assert.equal(cardLine(card({ column: "needs_you" }), { body: "" }), "needs you");
+assert.equal(cardLine(card({ column: "needs_you", warning: "agent died" }), { body: "  " }), "agent died");
 assert.equal(cardLine(card({ column: "needs_you", warning: "agent died" }), null), "agent died");
 assert.equal(cardLine(card({ column: "needs_you" }), null), "needs you");
 assert.equal(cardLine(card({ column: "running", machine: mach, job: { id: "j", state: "pending" } })), "starting on mac…");
