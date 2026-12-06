@@ -84,6 +84,7 @@ export async function startFaultProxy(target, fault) {
   const t = new URL(target);
   const server = http.createServer((req, res) => {
     const status = fault(req);
+    if (status === 'drop') { req.socket.destroy(); return; } // the server looks unreachable
     if (status) {
       req.resume();
       res.writeHead(status, { 'content-type': 'application/json' })

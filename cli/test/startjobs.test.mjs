@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startTestApp, resetDb, tempHome, run, fakeHc, makeRepo, startFaultProxy } from './helpers.mjs';
+import { programName } from '../intercom.mjs';
 import { createGithub } from '../../server/src/github.ts';
 import { syncOnce } from '../../server/src/sync.ts';
 
@@ -56,7 +57,7 @@ test('start job creates the worktree, runs the harness in it, registers and labe
   assert.match(r.name, /^[a-z0-9_-]{1,32}$/);
   // the hooks (SessionStart after /clear) re-register from INTERCOM_TASK as INTERCOM_USER
   const local = path.join(userHome, '.local', 'bin');
-  assert.deepEqual(r.cmd.slice(0, 6), ['env', `PATH=${agentBin}:${local}`, `INTERCOM_TASK=${TASK}`, 'INTERCOM_USER=ana', path.join(agentBin, 'claude'), '--stand-in']);
+  assert.deepEqual(r.cmd.slice(0, 6), ['env', `PATH=${local}:${agentBin}`, `INTERCOM_TASK=${TASK}`, 'INTERCOM_USER=ana', path.join(agentBin, 'claude'), '--stand-in']);
   assert.equal(r.cmd.length, 7);
   assert.equal(hc.terminal((await card()).terminal).agent, 'claude-code');
   assert.equal(r.cmd[6], `Work on GitHub issue ${TASK}: Add the thing.\n\nMake it so.\n\nDone target: pr-ready. You are registered with intercom on ${TASK}; use intercom status for progress, intercom ask when you need a person, intercom done when the target is reached. Write intercom status as three short lines: "◎ <goal>", "✓ <what is done>", "→ <next step>".`);
@@ -239,4 +240,65 @@ test('start job: when the first hc ls fails, a failed hc run removes no terminal
   // the garbled run created t101; with no trustworthy list before the run, nothing is removed
   assert.deepEqual(hc.state().terminals.map((t) => t.address).sort(), ['t101', 't50']);
   assert.equal((await job()).state, 'failed');
+});
+
+test('start job with an env-prefixed harness command names the program, not env, when it exits at once', async () => {
+  await startCard();
+  hc.update((s) => { s.runFinishes = [{ exit_code: 1, text: 'boom\n' }]; });
+  assert.equal((await cli(['wake'], { INTERCOM_AGENT_PATH: `${agentBin}:/usr/bin:/bin`, INTERCOM_HARNESS_CMD_CLAUDE_CODE: `env FOO=1 ${path.join(agentBin, 'claude')}` })).code, 0);
+  assert.equal((await job()).error, 'claude exited at once (exit 1): boom');
+});
+
+test('programName skips env options, their values and VAR=val words', () => {
+  assert.equal(programName(['claude']), 'claude');
+  assert.equal(programName(['/opt/x/claude', '--stand-in']), 'claude');
+  assert.equal(programName(['env', 'FOO=1', 'claude']), 'claude');
+  assert.equal(programName(['/usr/bin/env', '-u', 'X', 'claude']), 'claude');
+  assert.equal(programName(['env', '-i', '-C', '/tmp', 'FOO=1', '/opt/bin/codex']), 'codex');
+  assert.equal(programName(['env', '--unset', 'X', 'claude']), 'claude');
+  assert.equal(programName(['env', '--unset=X', 'claude']), 'claude');
+});
+
+const twoCards = async () => {
+  app.github.addIssue({ repo: REPO, number: 143, title: 'Second', body: 'b', assignees: ['ana'], status: 'Backlog' });
+  await syncOnce(app.db, gh, app.config);
+  for (const n of ['#142', '#143']) {
+    assert.equal((await cli(['approve', n])).code, 0);
+    assert.equal((await cli(['start', n, '--machine', 'laptop-2'])).code, 0);
+  }
+};
+
+test('shared startup wait: a dead harness fails and is cleaned up, its sibling stays running', async () => {
+  await twoCards();
+  hc.update((s) => { s.runFinishes = [{ exit_code: 3, text: 'dead\n' }, null]; });
+  assert.equal((await cli(['wake'])).code, 0);
+  const jobs = (await app.db.query('SELECT task, state, terminal, error FROM start_jobs ORDER BY task')).rows;
+  assert.equal(jobs[0].state, 'failed');
+  assert.equal(jobs[0].error, 'claude exited at once (exit 3): dead');
+  assert.equal(jobs[1].state, 'done');
+  const s = hc.state();
+  assert.equal(s.runs.length, 2);
+  assert.deepEqual(s.rms, s.kills);
+  assert.equal(s.rms.length, 1);
+  assert.deepEqual(s.terminals.map((t) => t.address), [jobs[1].terminal]);
+  assert.equal(fs.readdirSync(path.join(h.dir, 'agents')).length, 1);
+  const active = (await app.db.query("SELECT terminal FROM agents WHERE state = 'active'")).rows;
+  assert.deepEqual(active.map((r) => r.terminal), [jobs[1].terminal]);
+});
+
+test('server unreachable at ack time: every result is saved, harnesses stay up, the pass exits 2', async () => {
+  await twoCards();
+  const proxy = await startFaultProxy(app.url, (req) => (req.url.includes('/jobs/') && req.url.endsWith('/ack') ? 'drop' : null));
+  try {
+    assert.equal((await cli(['setup', proxy.url])).code, 0);
+    const w = await cli(['wake'], { INTERCOM_RETRY_BASE_MS: '1' });
+    assert.equal(w.code, 2, w.stderr);
+  } finally { await proxy.close(); }
+  const acks = JSON.parse(fs.readFileSync(path.join(h.dir, 'unacked-jobs.json'), 'utf8')).acks;
+  assert.equal(acks.length, 2);
+  assert.ok(acks.every((a) => a.result.ok));
+  const s = hc.state();
+  assert.equal(s.terminals.length, 2);
+  assert.ok(s.terminals.every((t) => t.labels['intercom.agent']));
+  assert.equal((await app.db.query("SELECT 1 FROM agents WHERE state = 'active'")).rowCount, 2);
 });
