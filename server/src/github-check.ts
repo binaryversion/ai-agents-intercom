@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, type Config } from './config.ts';
-import { createGithub } from './github.ts';
+import { createGithub, NO_STATUS_FIELD } from './github.ts';
 import { createTokenSource, type TokenSource } from './github-auth.ts';
 
 export type CheckResult = { lines: string[]; problems: number };
@@ -74,7 +74,7 @@ export async function checkGithub(config: Config, fetchFn: typeof fetch, opts: {
     for (const n of names.filter((x) => !REQUIRED_STATUS.includes(x))) say(`note: extra Status option: ${n}`);
     if (missing.length === 0) say('status options: ok');
   } catch (e) {
-    if (/has no Status field/.test(why(e))) {
+    if (why(e) === NO_STATUS_FIELD) {
       say(`project: ${id} found`);
       problem('Status field missing');
     } else {

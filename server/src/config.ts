@@ -56,6 +56,9 @@ function loadSync(env: Record<string, string | undefined>): Config['sync'] {
   if (hasToken && hasApp) {
     throw new Error('Set either INTERCOM_GITHUB_BOT_TOKEN or INTERCOM_GITHUB_APP_ID (with INTERCOM_GITHUB_APP_PRIVATE_KEY_FILE), not both');
   }
+  if (hasToken && env.INTERCOM_GITHUB_APP_INSTALLATION_ID) {
+    throw new Error('INTERCOM_GITHUB_APP_INSTALLATION_ID only applies with INTERCOM_GITHUB_APP_ID; remove it when using INTERCOM_GITHUB_BOT_TOKEN');
+  }
   if (hasApp) {
     const missingApp = appVars.filter((k) => !env[k]);
     if (missingApp.length > 0) throw new Error(`GitHub App is partially configured; missing ${missingApp.join(', ')}`);
@@ -84,7 +87,7 @@ function loadSync(env: Record<string, string | undefined>): Config['sync'] {
     const raw = env.INTERCOM_GITHUB_APP_INSTALLATION_ID;
     if (raw) {
       installationId = Number(raw);
-      if (!Number.isInteger(installationId) || installationId <= 0) {
+      if (!/^\d+$/.test(raw) || !Number.isSafeInteger(installationId) || installationId <= 0) {
         throw new Error('INTERCOM_GITHUB_APP_INSTALLATION_ID must be a positive integer');
       }
     }

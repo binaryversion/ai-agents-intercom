@@ -70,7 +70,7 @@ export function createTokenSource(config: Config, fetchFn: typeof fetch, opts: {
     try { json = text ? JSON.parse(text) : undefined; } catch { json = undefined; }
     if (!res.ok) {
       const err = classify(res, what, typeof json?.message === 'string' ? json.message : '');
-      if (err.kind === 'retry') throw err;
+      if (err.kind === 'retry') { err.message = err.message.replace(/^GitHub /, 'GitHub App: '); throw err; }
       if (res.status === 401) {
         throw credentialError(401, `GitHub App: GitHub rejected the App credentials (${what}); check INTERCOM_GITHUB_APP_ID, that the private key belongs to that App, and that the server clock is correct`);
       }
@@ -117,20 +117,21 @@ export function createTokenSource(config: Config, fetchFn: typeof fetch, opts: {
     }
     const expiresAt = Date.parse(body?.expires_at);
     if (typeof body?.token !== 'string' || !Number.isFinite(expiresAt)) {
-      throw credentialError(0, 'GitHub App: installation token response is malformed');
+      // a glitch on GitHub's side, not a bad credential: retried like a network error
+      throw ghError('retry', 0, 'GitHub App: installation token response is malformed');
     }
     permissions = body.permissions ?? {};
     cache = { token: body.token, expiresAt };
     return body.token;
   }
 
-  return {
+  const self: TokenSource = {
     mode: 'app',
     async token() {
       if (cache && cache.expiresAt - now() > RENEW_BEFORE_MS) return cache.token;
       inflight ??= mint().catch((e: GhError) => {
-        // inside the renewal window the old token still works until it really expires
-        if (e.kind === 'retry' && cache && now() < cache.expiresAt) {
+        // inside the renewal window the old token still works until it really expires, whatever made the mint fail
+        if (cache && now() < cache.expiresAt) {
           log(`GitHub App: could not renew the installation token (${e.message}); using the cached installation token until it expires`);
           return cache.token;
         }
@@ -147,9 +148,9 @@ export function createTokenSource(config: Config, fetchFn: typeof fetch, opts: {
       return { slug: body.slug, name: typeof body.name === 'string' ? body.name : body.slug };
     },
     async installation() {
-      await this.token();
+      await self.token();
       const i = await discover();
       return { ...i, permissions };
     },
-  };
+  };  return self;
 }

@@ -94,7 +94,7 @@ async function send(db: Db, gh: Github, row: Row, task: TaskRow): Promise<{ also
       try {
         await gh.rest('DELETE', `${issuePath()}/labels/${encodeURIComponent(row.args.name)}`);
       } catch (e) {
-        if (!isStatus(e, 404)) throw e;
+        if (!isStatus(e, 404)) throw e; // 404: the label (or the issue) is already gone, so there is nothing left to remove
       }
       return {};
     }

@@ -4,6 +4,9 @@ import { createTokenSource, type TokenSource } from './github-auth.ts';
 /** `credential`: the GitHub App credential or installation is at fault (not the call), so queued work should wait, not fail. */
 export type GhError = Error & { kind: 'retry' | 'fatal'; status: number; retryAfterMs: number | null; credential?: true };
 
+/** Message of the error statusField() throws when the project has no Status field; github-check matches on it. */
+export const NO_STATUS_FIELD = 'GitHub project has no Status field';
+
 export type ProjectItem = {
   itemId: string; projectId: string; issueNodeId: string; repo: string; number: number; title: string; body: string;
   url: string; state: 'open' | 'closed'; assignees: string[]; status: string | null; priority: string | null; size: string | null;
@@ -194,7 +197,7 @@ export function createGithub(config: Config, fetchFn: typeof fetch, opts: { time
   async function statusField() {
     if (!statusCache) {
       await page(null);
-      if (!statusCache) throw ghError('fatal', 200, 'GitHub project has no Status field');
+      if (!statusCache) throw ghError('fatal', 200, NO_STATUS_FIELD);
     }
     return statusCache;
   }
