@@ -4,6 +4,7 @@ import { startTestApp, resetDb } from './helpers.ts';
 import { createGithub } from '../src/github.ts';
 import { syncOnce } from '../src/sync.ts';
 import { sweepOnce } from '../src/sweep.ts';
+import { outboxOnce } from '../src/outbox.ts';
 
 let t: Awaited<ReturnType<typeof startTestApp>>;
 let gh: ReturnType<typeof createGithub>;
@@ -294,4 +295,24 @@ test('done or a question on a card GitHub already finished posts only the commen
   assert.match(await comment(`done:${d.id}`), /finished:\n\nfin$/);
   assert.match(await comment(`q:${q.id}`), /asks:\n\nstill\?$/);
   assert.ok(await comment(`q:${q2.id}`)); assert.ok(await comment(`done:${d2.id}`));
+});
+
+test('GitHub Status stays In progress while the card waits in needs_you', async () => {
+  await seed();
+  const ag = await regAgent(ana, ID(1));
+  await send(ag.token, { kind: 'question', body: 'which db?' });
+  while ((await outboxOnce(t.db, gh)) > 0);
+  assert.equal((await card()).col, 'needs_you');
+  assert.equal(t.github.issue(REPO, 1)!.status, 'In progress');
+  assert.deepEqual(t.github.labels(REPO, 1), ['needs-you']);
+});
+
+test('done clears a stale agent-stopped warning', async () => {
+  await seed();
+  const ag = await regAgent(ana, ID(1));
+  await t.db.query("UPDATE cards SET warning = 'agent stopped before done' WHERE task = $1", [ID(1)]);
+  await send(ag.token, { kind: 'status', subkind: 'done', body: 'shipped' });
+  const c = await card();
+  assert.equal(c.col, 'done');
+  assert.equal(c.warning, null);
 });

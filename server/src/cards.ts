@@ -148,9 +148,10 @@ export async function startCard(db: Db, auth: Auth, task: string, machineId: unk
       throw new HttpError(400, 'bad_request', `machine ${machine.name} has no checkout of ${card.repo}`);
     }
     await c.query("UPDATE cleanup_jobs SET state = 'failed', error = 'card restarted' WHERE task = $1 AND state IN ('pending','taken')", [task]);
+    const jobId = randomUUID();
     await c.query(
       'INSERT INTO start_jobs(id, task, machine_id, requested_by) VALUES ($1, $2, $3, $4)',
-      [randomUUID(), task, machine.id, auth.login],
+      [jobId, task, machine.id, auth.login],
     );
     await c.query(
       "UPDATE cards SET machine_id = $2, branch = $3, terminal = NULL, agent_id = NULL, warning = NULL WHERE task = $1",
@@ -158,7 +159,8 @@ export async function startCard(db: Db, auth: Auth, task: string, machineId: unk
     );
     await setColumn(c, task, 'running', card.done_target);
     if (card.col === 'needs_you') await enqueueLabel(c, task, LABEL, false);
-    await setComment(c, task, `start:${task}`,
+    // one comment per start: a restart adds its own line instead of rewriting the first run's
+    await setComment(c, task, `start:${task}:${jobId}`,
       `**${auth.login} (via intercom)**\nStarted on ${machine.name} with ${card.harness}, target ${card.done_target}.`);
     return loadCard(c, task, defaultRepo);
   });
@@ -254,6 +256,16 @@ export async function machineJobs(db: Db, machineId: string): Promise<JobInfo[]>
     }));
 }
 
+async function queueOrphanCleanup(c: Queryable, task: string, machineId: string, terminal: string, agentId: string): Promise<void> {
+  const card = (await c.query('SELECT col, branch FROM cards WHERE task = $1', [task])).rows[0];
+  if (!card || card.col !== 'archived' || !card.branch) return; // restarted since: the new run owns the worktree
+  if ((await c.query('SELECT 1 FROM cleanup_jobs WHERE task = $1 AND agent_id = $2', [task, agentId])).rowCount) return; // a retried ack
+  await c.query(
+    'INSERT INTO cleanup_jobs(id, task, machine_id, terminal, agent_id, branch) VALUES ($1, $2, $3, $4, $5, $6)',
+    [randomUUID(), task, machineId, terminal, agentId, card.branch],
+  );
+}
+
 export async function ackJob(db: Db, machineId: string, jobId: string, result: { ok?: unknown; terminal?: unknown; agentId?: unknown; error?: unknown }): Promise<void> {
   if (!UUID.test(jobId)) throw new HttpError(404, 'not_found', 'no such job');
   const ok = result.ok === true;
@@ -266,8 +278,14 @@ export async function ackJob(db: Db, machineId: string, jobId: string, result: {
   if (!job) throw new HttpError(404, 'not_found', 'no such job');
   await db.tx(async (c) => {
     await c.query('SELECT 1 FROM cards WHERE task = $1 FOR UPDATE', [job.task]);
-    const cur = (await c.query('SELECT state FROM start_jobs WHERE id = $1 FOR UPDATE', [jobId])).rows[0];
-    if (cur.state === 'done' || cur.state === 'failed') return; // a retried ack
+    const cur = (await c.query('SELECT state, error FROM start_jobs WHERE id = $1 FOR UPDATE', [jobId])).rows[0];
+    if (cur.state === 'done') return; // a retried ack
+    if (cur.state === 'failed') {
+      // archived while the machine was starting it: the agent it started has no card to belong to, so have it cleaned up
+      if (ok && cur.error === 'card archived') await queueOrphanCleanup(c, job.task, machineId, result.terminal as string, result.agentId as string);
+      return;
+    }
+    if (ok && cur.state === 'pending') throw new HttpError(409, 'conflict', 'job was not handed out to this machine yet');
     if (ok) {
       const agent = (await c.query('SELECT 1 FROM agents WHERE id = $1 AND machine_id = $2', [result.agentId, machineId])).rowCount;
       if (!agent) throw new HttpError(400, 'bad_request', 'agentId is not registered on this machine');
@@ -381,6 +399,7 @@ export async function onMessage(c: Queryable, msg: HookMsg): Promise<void> {
     await setComment(c, task, `where:${task}`, `**${msg.senderLabel}**\nWhere we are:\n\n${msg.body}`);
   } else if (msg.kind === 'status' && msg.subkind === 'done') {
     if (!finished) {
+      await c.query('UPDATE cards SET warning = NULL WHERE task = $1', [task]); // a stale "agent stopped" no longer applies
       await setColumn(c, task, 'done', card.done_target);
       if (card.col === 'needs_you') await enqueueLabel(c, task, LABEL, false);
     }

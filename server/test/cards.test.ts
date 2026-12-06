@@ -126,7 +126,7 @@ test('start creates one job and a start comment; second start while a job is ope
   assert.equal((await rows('SELECT 1 FROM start_jobs')).length, 1);
   const ob = await outbox();
   assert.deepEqual(ob.map((o) => o.op).sort(), ['comment_upsert', 'set_status', 'set_status']);
-  assert.equal((await rows("SELECT body FROM gh_comments WHERE key = 'start:acme/app#1'"))[0].body,
+  assert.equal((await rows("SELECT body FROM gh_comments WHERE key LIKE 'start:acme/app#1:%'"))[0].body,
     '**ana (via intercom)**\nStarted on laptop-2 with claude-code, target merged.');
   // concurrent starts: exactly one wins
   await seed(2); await approve(2);
@@ -459,4 +459,32 @@ test('cleanup: a restart fails taken cleanups; a job of a card no longer archive
   await t.db.query("UPDATE cards SET col = 'running' WHERE task = $1", [ID(2)]);
   assert.deepEqual(await cleanups(), []);
   assert.deepEqual(await rows('SELECT state, error FROM cleanup_jobs WHERE task = $1', [ID(2)]), [{ state: 'failed', error: 'card restarted' }]);
+});
+
+test('start: a restart keeps the first start comment and adds its own', async () => {
+  await seed(); await approve(); await start();
+  const job = (((await (await api(`/machines/${machineId}/jobs`, {}, machineTok)).json()) as any).jobs[0]);
+  await post(`/jobs/${job.id}/ack`, { ok: false, error: 'repo folder missing' }, machineTok);
+  await start();
+  assert.equal((await rows("SELECT key FROM gh_comments WHERE key LIKE 'start:%'")).length, 2);
+});
+
+test('jobs: an ok ack for a job that was never handed out is refused', async () => {
+  await seed(); await approve(); await start();
+  const job = (await rows('SELECT id FROM start_jobs'))[0];
+  const reg = (await (await post('/agents', { task: ID(1), machineId, terminal: 't7', harness: 'claude-code' }, ana)).json()) as any;
+  assert.equal((await post(`/jobs/${job.id}/ack`, { ok: true, terminal: 't7', agentId: reg.id }, machineTok)).status, 409);
+  assert.equal((await rows('SELECT state FROM start_jobs'))[0].state, 'pending');
+});
+
+test('archive during a taken job: the late ok ack queues a cleanup for the agent it started', async () => {
+  await seed(); await approve(); await start();
+  const job = (((await (await api(`/machines/${machineId}/jobs`, {}, machineTok)).json()) as any).jobs[0]);
+  assert.equal((await post(`/cards/${enc(1)}/archive`, {}, ana)).status, 200);
+  await t.db.query("DELETE FROM cleanup_jobs"); // the archive itself queued one for a terminal that did not exist yet
+  const reg = (await (await post('/agents', { task: ID(1), machineId, terminal: 't7', harness: 'claude-code' }, ana)).json()) as any;
+  for (let i = 0; i < 2; i++) assert.equal((await post(`/jobs/${job.id}/ack`, { ok: true, terminal: 't7', agentId: reg.id }, machineTok)).status, 204);
+  const cj = await rows('SELECT terminal, agent_id, branch, state FROM cleanup_jobs');
+  assert.deepEqual(cj, [{ terminal: 't7', agent_id: reg.id, branch: 'issue-1', state: 'pending' }]);
+  assert.equal((await card()).col, 'archived');
 });
