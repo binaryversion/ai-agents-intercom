@@ -29,6 +29,58 @@ export function groupCards(cards, { filter = "", todoOpen = false, doneLimit = 2
   return out;
 }
 
+// Kanban: key, title, theme color key.
+export const KANBAN_COLUMNS = [["needs_you", "NEEDS YOU", "blocked"], ["running", "RUNNING", "working"], ["ready", "READY", "ansi3"], ["todo", "TO DO", "dim"], ["done", "DONE", "done"]];
+
+const byNumber = (a, b) => a.number - b.number;
+const newestFirst = (a, b) => (a.ghUpdatedAt == null) - (b.ghUpdatedAt == null) || (a.ghUpdatedAt == null ? 0 : a.ghUpdatedAt < b.ghUpdatedAt ? 1 : a.ghUpdatedAt > b.ghUpdatedAt ? -1 : 0);
+
+export function kanbanColumns(cards, { filter = "", todoLimit = 30, doneLimit = 30 } = {}) {
+  return KANBAN_COLUMNS.map(([key, title, color]) => {
+    const list = cards.filter((c) => c.column === key && matchesFilter(c, filter)).sort(key === "done" ? newestFirst : byNumber);
+    const limit = key === "todo" ? todoLimit : key === "done" ? doneLimit : Infinity;
+    return { key, title, color, count: list.length, cards: list.slice(0, limit), more: Math.max(0, list.length - limit) };
+  });
+}
+
+export const REPO_COLORS = ["ansi4", "ansi5", "ansi6", "ansi2", "ansi3", "ansi1"];
+
+export function repoColor(repo) {
+  let h = 0;
+  for (const ch of String(repo ?? "")) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  return repo == null ? REPO_COLORS[0] : REPO_COLORS[h % REPO_COLORS.length];
+}
+
+export function metaLine(card) {
+  const repo = card.repo ? String(card.repo).split("/").pop() : "";
+  return [repo, card.harness, card.model, card.effort, card.doneTarget].filter((p) => p).join(" · ");
+}
+
+export function statusLines(card) {
+  const lines = String(card.lastStatus?.body ?? "").split("\n").map((l) => l.trim()).filter((l) => l !== "").slice(0, 3);
+  return lines.map((l) => (l.length > 120 ? `${l.slice(0, 119)}…` : l));
+}
+
+const TARGET_TAGS = { none: ["None", "dim"], local: ["Local commit", "ansi3"], "draft-pr": ["Draft PR", "ansi6"], "pr-ready": ["PR ready", "ansi4"], merged: ["Merged", "done"] };
+
+export function targetTag(card) {
+  const t = card.column === "done" ? TARGET_TAGS[card.doneTarget] : null;
+  return t ? { label: t[0], color: t[1] } : null;
+}
+
+export function priorityColor(priority) {
+  if (!priority) return null;
+  return priority === "P0" ? "blocked" : priority === "P1" ? "ansi1" : priority === "P2" ? "ansi3" : "dim";
+}
+
+export function headerCounts(cards) {
+  return {
+    running: cards.filter((c) => c.column === "running").length,
+    needsYou: cards.filter((c) => c.column === "needs_you").length,
+    total: cards.filter((c) => c.column !== "done").length,
+  };
+}
+
 // The newest open question/request for this card among the needs-you messages.
 export function questionFor(card, needsYou) {
   let best = null;
