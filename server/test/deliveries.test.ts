@@ -355,3 +355,11 @@ test("markGone dedupes only the gone agents' tasks; release of nothing touches n
   await report([], [a9.id]);
   assert.equal((await pendingOf(m.id)).length, 1);
 });
+
+test('a new agent never gets two copies of one message that waited unbound twice', async () => {
+  const m = await send(bob, { to: 'task:#9', kind: 'status', body: 'x' });
+  await t.db.query("INSERT INTO deliveries(id, message_id, recipient_task) VALUES (gen_random_uuid(), $1, 'acme/api#9')", [m.id]);
+  assert.equal((await pendingOf(m.id)).length, 2);
+  const a = await regAgent(ana, '#9', 't9');
+  assert.deepEqual((await pendingOf(m.id)).map((x: any) => x.recipient_agent_id), [a.id]);
+});

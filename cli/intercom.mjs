@@ -714,13 +714,19 @@ async function runJob(machine, job) {
   const name = `issue-${job.number}`.slice(0, 32); // hc run --name: 1-32 chars of [a-z0-9-_]
   // hc run takes no environment; the harness hooks (SessionStart after /clear) re-register from these
   const env = ['env', `PATH=${aPath}`, `INTERCOM_TASK=${job.task}`, `INTERCOM_USER=${job.owner}`];
+  const before = new Set((hc(['ls', '--json']).json?.terminals ?? []).map((t) => t.address));
   const run = hc(['run', '--bg', '--json', '--no-parent', '--no-notify', '--name', name, '--cwd', wt,
     ...env, ...base, ...(job.model ? ['--model', job.model] : []), firstPrompt(job)], 60000);
   const terminal = run.json?.address;
   if (run.code !== 0 || !terminal) {
-    // hc may have created the terminal and then failed, or printed something unparsable: find it by name and place
-    const made = hc(['ls', '--json']).json?.terminals?.find((t) => t.name === name && t.cwd === wt);
-    if (made) { hc(['kill', made.address]); hc(['rm', made.address]); }
+    // hc may have created the terminal and then failed, or printed something unparsable. Remove only a terminal that
+    // is new since before the run, has this card's name and place, and carries no agent label: an older terminal of
+    // the same card (a restart) has the same name and place and must survive.
+    const made = (hc(['ls', '--json']).json?.terminals ?? []).filter((t) => !before.has(t.address) && t.name === name && t.cwd === wt);
+    for (const m of made) {
+      if (hc(['get', m.address, '--json']).json?.labels?.['intercom.agent']) continue;
+      hc(['kill', m.address]); hc(['rm', m.address]);
+    }
     throw new CliError(`hc run failed: ${run.detail}`);
   }
   let agentId = null, token = null;
@@ -778,7 +784,8 @@ async function startJobs(machine) {
     return;
   }
   for (const job of jobs) {
-    refreshLock();
+    // a lost lock means another wake is running: stop; the unacked jobs are offered again next pass
+    if (!refreshLock()) { log('wake: lost wake.lock to another wake; stopping'); return false; }
     let result;
     try {
       const r = await runJob(machine, job);
@@ -881,7 +888,7 @@ async function cleanupJobs(machine) {
     return;
   }
   for (const job of jobs) {
-    refreshLock();
+    if (!refreshLock()) { log('wake: lost wake.lock to another wake; stopping'); return false; }
     let result;
     try {
       const r = await runCleanup(machine, job);
@@ -903,8 +910,9 @@ async function cleanupJobs(machine) {
 async function wakePass(machine) {
   const tok = machine.token;
   await flushUnacked(tok);
-  await cleanupJobs(machine); // before start jobs: a restarted card must not meet its old worktree being removed
-  await startJobs(machine);
+  // cleanup before start jobs: a restarted card must not meet its old worktree being removed; false: lock lost
+  if ((await cleanupJobs(machine)) === false) return;
+  if ((await startJobs(machine)) === false) return;
   const listAgents = async () => (await api('GET', `/machines/${machine.id}/agents`, undefined, tok)).agents;
   let agents = await listAgents();
   const active = new Set(agents.map((a) => a.id));

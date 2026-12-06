@@ -166,3 +166,20 @@ test('ws pings its clients (keepalive)', async () => {
     ws.close();
   } finally { w.close(); server.close(); }
 });
+
+test('ws terminates a client that stops answering pings; an upgrade after close gets 503', async () => {
+  const { createServer } = await import('node:http');
+  const { attachWs } = await import('../src/ws.ts');
+  const server = createServer();
+  await new Promise<void>((r) => server.listen(0, r));
+  const w = attachWs(server, t.db, '/ws', 40);
+  const url = `ws://localhost:${(server.address() as any).port}/ws`;
+  try {
+    const ws = new WebSocket(url, { headers: { authorization: `Bearer ${ana}` }, autoPong: false });
+    await new Promise((r, j) => { ws.once('open', r); ws.once('error', j); });
+    await new Promise((r, j) => { ws.once('close', r); setTimeout(() => j(new Error('not terminated')), 2000); });
+    w.close();
+    const late = new WebSocket(url, { headers: { authorization: `Bearer ${ana}` } });
+    await assert.rejects(new Promise((r, j) => { late.once('open', r); late.once('unexpected-response', (_q, res) => j(new Error(`status ${res.statusCode}`))); late.once('error', j); }), /status 503/);
+  } finally { w.close(); server.close(); }
+});

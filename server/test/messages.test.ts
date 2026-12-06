@@ -266,21 +266,30 @@ test('from.machineId names the sending agent machine; null for people', async ()
   assert.equal(p.from.machineId, null);
 });
 
-test('reply to a gone agent: to and the delivery name the same task (the question\'s own)', async () => {
+test('reply to a gone agent: to and the delivery both name the asker\'s task', async () => {
   const ag = await regAgent(ana, '#142', 't1');
   const q = (await (await send(ag.token, { kind: 'question', body: 'q?', task: '#150' })).json()) as any;
   await api(`/agents/${ag.id}`, { method: 'DELETE' }, ag.token);
   const r = (await (await send(ana, { kind: 'reply', replyTo: q.id, body: 'a' })).json()) as any;
   const d = (await dels(r.id)).filter((x) => x.recipient_task);
-  assert.equal(r.to, 'task:#150');
-  assert.deepEqual(d.map((x) => x.recipient_task), ['acme/api#150']);
+  assert.equal(r.to, 'task:#142');
+  assert.deepEqual(d.map((x) => x.recipient_task), ['acme/api#142']);
 });
 
 test('GET /messages/<prefix> finds a message by any prefix length, 4 to 32 characters', async () => {
   const m = (await (await send(ana, { to: 'person:bob', kind: 'status', body: 'pfx' })).json()) as any;
   const hex = m.id.replace(/-/g, '');
-  for (const len of [8, 12, 20, 32]) {
+  for (const len of [4, 5, 8, 12, 13, 20, 32]) {
     const got = (await (await api(`/messages/${hex.slice(0, len)}`, {}, bob)).json()) as any;
     assert.equal(got.id, m.id);
   }
+});
+
+test('GET /messages/<prefix> shared by two messages is 409; a longer prefix resolves', async () => {
+  for (const [id, cid] of [['abcd0000-0000-4000-8000-000000000001', 'x1'], ['abcd1111-0000-4000-8000-000000000002', 'x2']]) {
+    await t.db.query("INSERT INTO messages(id, client_id, sender_login, to_addr, kind, body) VALUES ($1, $2, 'ana', 'person:bob', 'status', 'p')", [id, cid]);
+  }
+  assert.equal((await api('/messages/abcd', {}, bob)).status, 409);
+  assert.equal((await api('/messages/abcd0', {}, bob)).status, 200);
+  assert.equal((await api('/messages/abcd2', {}, bob)).status, 404);
 });

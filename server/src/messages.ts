@@ -137,7 +137,8 @@ export async function sendMessage(
         if (orig.sender_agent_id) {
           const ar = await c.query('SELECT id, task, state FROM agents WHERE id = $1', [orig.sender_agent_id]);
           const oa = ar.rows[0];
-          const task = orig.task ?? oa?.task ?? null;
+          // the asker's own task: whoever continues the asker's work gets the reply
+          const task = oa?.task ?? orig.task ?? null;
           if (oa && oa.state === 'active') {
             to = `task:${oa.task}`;
             direct = [{ agentId: oa.id, task: oa.task }];

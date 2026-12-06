@@ -193,12 +193,23 @@ test('start job whose harness exits at once fails with the last output line and 
   assert.match(c.warning, /exited at once \(exit 127\)/);
 });
 
-test('start job whose hc run output is unparsable still removes the terminal hc made', async () => {
+const oldTerminal = () => hc.update((s) => { s.terminals.push({ address: 't50', agent: 'claude-code', status: 'idle', labels: {}, name: 'issue-142', cwd: wt() }); });
+
+test('failed hc run leaves an older terminal of the same card alone', async () => {
   await startCard();
+  oldTerminal();
+  hc.update((s) => { s.runFails = true; });
+  assert.equal((await cli(['wake'])).code, 0);
+  assert.deepEqual(hc.state().terminals.map((t) => t.address), ['t50']);
+  assert.equal((await job()).state, 'failed');
+});
+
+test('unparsable hc run output removes the terminal hc just made, not an older one of the card', async () => {
+  await startCard();
+  oldTerminal();
   hc.update((s) => { s.runGarbled = true; });
   assert.equal((await cli(['wake'])).code, 0);
-  const s = hc.state();
-  assert.equal(s.terminals.length, 0);
+  assert.deepEqual(hc.state().terminals.map((t) => t.address), ['t50']);
   assert.equal((await job()).state, 'failed');
   assert.match((await job()).error, /hc run failed/);
 });

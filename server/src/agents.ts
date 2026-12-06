@@ -25,6 +25,15 @@ const UNBOUND_TARGETS = `
 // Binds unbound task deliveries to an active agent on their task (all tasks when task is null). An agent never
 // holds two copies of one message: when the chosen agent already has one, the unbound copy is dropped instead.
 export async function bindUnbound(c: Queryable, task: string | null): Promise<void> {
+  // several agents on one task each held a copy of the same message; keep one unbound copy per (message, task)
+  await c.query(
+    `DELETE FROM deliveries d USING deliveries k
+     WHERE d.state = 'pending' AND d.recipient_agent_id IS NULL AND d.recipient_login IS NULL AND d.recipient_task IS NOT NULL
+       AND k.state = 'pending' AND k.recipient_agent_id IS NULL AND k.recipient_login IS NULL
+       AND k.message_id = d.message_id AND k.recipient_task = d.recipient_task AND k.id < d.id
+       AND ($1::text IS NULL OR d.recipient_task = $1)`,
+    [task],
+  );
   await c.query(
     `DELETE FROM deliveries d USING (${UNBOUND_TARGETS}) t
      WHERE d.id = t.id
@@ -49,15 +58,6 @@ export async function unbindGoneDeliveries(c: Queryable, agentIds: string[] | nu
      WHERE a.id = d.recipient_agent_id AND a.state = 'gone' AND d.state = 'pending'
        AND (d.claimed_until IS NULL OR d.claimed_until < now())
        AND ($1::uuid[] IS NULL OR a.id = ANY($1::uuid[]))`,
-    [agentIds],
-  );
-  // several agents on one task each held a copy of the same message; keep one unbound copy per (message, task)
-  await c.query(
-    `DELETE FROM deliveries d USING deliveries k
-     WHERE d.state = 'pending' AND d.recipient_agent_id IS NULL AND d.recipient_login IS NULL AND d.recipient_task IS NOT NULL
-       AND k.state = 'pending' AND k.recipient_agent_id IS NULL AND k.recipient_login IS NULL
-       AND k.message_id = d.message_id AND k.recipient_task = d.recipient_task AND k.id < d.id
-       AND ($1::uuid[] IS NULL OR d.recipient_task IN (SELECT task FROM agents WHERE id = ANY($1::uuid[])))`,
     [agentIds],
   );
   if (agentIds === null) return bindUnbound(c, null);
