@@ -175,7 +175,10 @@ test('agent on task A messaging task:B changes card A only', async () => {
   assert.equal(await comment(`q:${q.id}`), `**ana's agent (claude-code, laptop-2)** asks:\n\nother?`);
   assert.equal((await rows('SELECT task FROM gh_comments WHERE key = $1', [`q:${q.id}`]))[0].task, ID(1));
   assert.equal((await rows('SELECT 1 FROM gh_comments WHERE task = $1', [ID(2)])).length, 0);
-  assert.ok(st && dn);
+  // the agent's own task gets the status and done comments, whatever task the message named
+  assert.equal((await rows('SELECT task FROM gh_comments WHERE key = $1', [`where:${ID(1)}`]))[0].task, ID(1));
+  assert.equal((await rows('SELECT task FROM gh_comments WHERE key = $1', [`done:${dn.id}`]))[0].task, ID(1));
+  assert.notEqual(st.id, dn.id);
 });
 
 test('reply to a leftover question while the agent is gone appends but keeps needs_you', async () => {

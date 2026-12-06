@@ -29,8 +29,9 @@ cleanup() {
   # Issue #7's terminal: only killed when hc shows it labelled with the card's agent id (an address may be reused).
   if [ -d "$A" ]; then
     local card cterm cagent
-    card=$(on_a board --json 2>/dev/null | jq -r '.cards[] | select(.number == 7) | [.terminal // "", .agentId // ""] | @tsv')
-    IFS=$'\t' read -r cterm cagent <<<"$card"
+    card=$(on_a board --json 2>/dev/null | jq -r '.cards[] | select(.number == 7) | [.terminal // "-", .agentId // "-"] | @tsv')
+    IFS=$'\t' read -r cterm cagent <<<"$card"   # "-" stands for empty: read would merge a leading empty tab field away
+    [ "$cterm" = "-" ] && cterm=""; [ "$cagent" = "-" ] && cagent=""
     if [ -n "$cterm" ] && [ -n "$cagent" ]; then
       if [ "$(hc get "$cterm" --json 2>/dev/null | jq -r '.labels["intercom.agent"] // empty')" = "$cagent" ]; then
         hc kill "$cterm" >/dev/null 2>&1; hc rm "$cterm" >/dev/null 2>&1
@@ -72,8 +73,12 @@ terminal_idle() { [ "$(hc get "$ISSUE_TERM" --json | jq -r '.status.state // "no
 # until <seconds> <description> <command…>: retry the command once a second
 until_ok() {
   local secs=$1 what=$2; shift 2
-  for _ in $(seq "$secs"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done
-  fail "timed out after ${secs}s waiting for: $what"
+  local last=""
+  for _ in $(seq "$secs"); do
+    last=$("$@" 2>&1) && return 0
+    sleep 1
+  done
+  fail "timed out after ${secs}s waiting for: $what${last:+ (last output: $(printf '%s' "$last" | tail -n 3))}"
 }
 
 term_state() { hc get "$TERM_ADDR" --json | jq -r '.status.state // "none"'; }
