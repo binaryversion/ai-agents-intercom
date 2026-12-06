@@ -444,7 +444,7 @@ test('cleanup: archive reports cleanupQueued only when a job was queued', async 
   assert.equal(((await (await archive(2, { keep: true })).json()) as any).cleanupQueued, false);
 });
 
-test('cleanup: a restart fails taken cleanups; a job of a card no longer archived is failed, not handed out', async () => {
+test('cleanup: a restart fails taken cleanups; a job of a restarted card is failed, not handed out', async () => {
   await startedCard(1);
   await archive(1);
   assert.equal((await cleanups()).length, 1); // taken
@@ -452,11 +452,13 @@ test('cleanup: a restart fails taken cleanups; a job of a card no longer archive
   assert.equal((await start()).status, 200);
   assert.deepEqual(await rows('SELECT state, error FROM cleanup_jobs'), [{ state: 'failed', error: 'card restarted' }]);
   // stale taken job, card restarted by other means
+  await t.db.query("UPDATE start_jobs SET state = 'done' WHERE task = $1", [ID(1)]); // card 1's restart job is not part of this
   await startedCard(2);
   await archive(2);
   await cleanups();
   await t.db.query("UPDATE cleanup_jobs SET taken_at = now() - interval '11 minutes' WHERE task = $1", [ID(2)]);
   await t.db.query("UPDATE cards SET col = 'running' WHERE task = $1", [ID(2)]);
+  await t.db.query("INSERT INTO start_jobs(id, task, machine_id, requested_by, state) VALUES (gen_random_uuid(), $1, $2, 'ana', 'done')", [ID(2), machineId]); // a real restart
   assert.deepEqual(await cleanups(), []);
   assert.deepEqual(await rows('SELECT state, error FROM cleanup_jobs WHERE task = $1', [ID(2)]), [{ state: 'failed', error: 'card restarted' }]);
 });
@@ -477,14 +479,60 @@ test('jobs: an ok ack for a job that was never handed out is refused', async () 
   assert.equal((await rows('SELECT state FROM start_jobs'))[0].state, 'pending');
 });
 
-test('archive during a taken job: the late ok ack queues a cleanup for the agent it started', async () => {
-  await seed(); await approve(); await start();
-  const job = (((await (await api(`/machines/${machineId}/jobs`, {}, machineTok)).json()) as any).jobs[0]);
-  assert.equal((await post(`/cards/${enc(1)}/archive`, {}, ana)).status, 200);
-  await t.db.query("DELETE FROM cleanup_jobs"); // the archive itself queued one for a terminal that did not exist yet
-  const reg = (await (await post('/agents', { task: ID(1), machineId, terminal: 't7', harness: 'claude-code' }, ana)).json()) as any;
-  for (let i = 0; i < 2; i++) assert.equal((await post(`/jobs/${job.id}/ack`, { ok: true, terminal: 't7', agentId: reg.id }, machineTok)).status, 204);
-  const cj = await rows('SELECT terminal, agent_id, branch, state FROM cleanup_jobs');
-  assert.deepEqual(cj, [{ terminal: 't7', agent_id: reg.id, branch: 'issue-1', state: 'pending' }]);
+async function takenJob(n = 1) {
+  await seed(n); await approve(n); await start(n);
+  return (((await (await api(`/machines/${machineId}/jobs`, {}, machineTok)).json()) as any).jobs[0]);
+}
+const lateAgent = async (n = 1) => ((await (await post('/agents', { task: ID(n), machineId, terminal: 't7', harness: 'claude-code' }, ana)).json()) as any);
+
+test('archive during a taken job queues no cleanup; the late ok ack queues exactly one for the agent it started', async () => {
+  const job = await takenJob();
+  const r = (await (await archive(1)).json()) as any;
+  assert.equal(r.cleanupQueued, false);
+  assert.deepEqual(await rows('SELECT 1 FROM cleanup_jobs'), []);
+  const reg = await lateAgent();
+  for (let i = 0; i < 2; i++) assert.equal((await post(`/jobs/${job.id}/ack`, { ok: true, terminal: 'ignored', agentId: reg.id }, machineTok)).status, 204);
+  assert.deepEqual(await rows('SELECT terminal, agent_id, branch, state FROM cleanup_jobs'), [{ terminal: 't7', agent_id: reg.id, branch: 'issue-1', state: 'pending' }]);
   assert.equal((await card()).col, 'archived');
+});
+
+test('the late ok ack fills in a cleanup job that is already pending instead of adding a second', async () => {
+  const job = await takenJob();
+  await archive(1);
+  await t.db.query("INSERT INTO cleanup_jobs(id, task, machine_id, branch) VALUES (gen_random_uuid(), $1, $2, 'issue-1')", [ID(1), machineId]);
+  const reg = await lateAgent();
+  await post(`/jobs/${job.id}/ack`, { ok: true, terminal: 't7', agentId: reg.id }, machineTok);
+  assert.deepEqual(await rows('SELECT terminal, agent_id FROM cleanup_jobs'), [{ terminal: 't7', agent_id: reg.id }]);
+});
+
+test('archive --keep during a taken job leaves the late agent alone', async () => {
+  const job = await takenJob();
+  assert.equal((await archive(1, { keep: true })).status, 200);
+  assert.deepEqual(await rows('SELECT state, error FROM start_jobs'), [{ state: 'failed', error: 'card archived (keep)' }]);
+  const reg = await lateAgent();
+  assert.equal((await post(`/jobs/${job.id}/ack`, { ok: true, terminal: 't7', agentId: reg.id }, machineTok)).status, 204);
+  assert.deepEqual(await rows('SELECT 1 FROM cleanup_jobs'), []);
+});
+
+test('the late ok ack takes the terminal from the agents table and ignores ids it cannot verify', async () => {
+  const job = await takenJob();
+  await archive(1);
+  const other = (await (await post('/machines', { name: 'other' }, ana)).json()) as any;
+  const foreign = (await (await post('/agents', { task: ID(1), machineId: other.id, terminal: 'x1', harness: 'claude-code' }, ana)).json()) as any;
+  for (const agentId of ['not-a-uuid', '00000000-0000-4000-8000-000000000000', foreign.id]) {
+    assert.equal((await post(`/jobs/${job.id}/ack`, { ok: true, terminal: 't7', agentId }, machineTok)).status, 204);
+  }
+  assert.deepEqual(await rows('SELECT 1 FROM cleanup_jobs'), []);
+});
+
+test('cleanup: a card restored by reassignment keeps its pending cleanup, which still runs', async () => {
+  await startedCard(1);
+  await archive(1);
+  t.github.setIssue(REPO, 1, { assignees: ['bob'] });
+  await syncOnce(t.db, gh, t.config);
+  assert.equal((await card()).col, 'todo');
+  const jobs = await cleanups();
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].task, ID(1));
+  assert.deepEqual(await rows('SELECT state FROM cleanup_jobs'), [{ state: 'taken' }]);
 });

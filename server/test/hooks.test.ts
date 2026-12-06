@@ -310,7 +310,7 @@ test('GitHub Status stays In progress while the card waits in needs_you', async 
   assert.deepEqual(t.github.labels(REPO, 1), ['needs-you']);
 });
 
-test('done clears a stale agent-stopped warning', async () => {
+test('done clears a stale agent-stopped warning, and only that one', async () => {
   await seed();
   const ag = await regAgent(ana, ID(1));
   await t.db.query("UPDATE cards SET warning = 'agent stopped before done' WHERE task = $1", [ID(1)]);
@@ -318,4 +318,9 @@ test('done clears a stale agent-stopped warning', async () => {
   const c = await card();
   assert.equal(c.col, 'done');
   assert.equal(c.warning, null);
+  await seed(2);
+  const ag2 = await regAgent(ana, ID(2), 't2');
+  await t.db.query("UPDATE cards SET warning = 'GitHub refused: nope' WHERE task = $1", [ID(2)]);
+  await send(ag2.token, { kind: 'status', subkind: 'done', body: 'shipped' });
+  assert.equal((await card(2)).warning, 'GitHub refused: nope'); // only the stale stop warning goes
 });
