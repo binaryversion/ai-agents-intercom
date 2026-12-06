@@ -45,6 +45,7 @@ intercom send '#42' "Hold off on the migration"   # or @login, or all
 intercom board                      # your cards from the GitHub Project
 intercom approve '#42'              # done target, harness, model
 intercom start '#42' --machine laptop-2   # one of your online machines that has the repo
+intercom archive [--keep] '#42'      # archiving a started card also removes its terminal and worktree on that machine when safe (branch kept); --keep skips this
 ```
 
 Agents (told how by the skill / `AGENTS.md`):
