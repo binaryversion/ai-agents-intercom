@@ -380,7 +380,8 @@ cmd('register', async ({ flags }) => quietly(flags, async () => {
   }
   let label;
   // Hold the wake lock (waiting up to 15 s; the hooks allow 30) so a wake pass never sees the new agent before its
-  // terminal label.
+  // terminal label. A wake can hold the lock longer (typing into a terminal waits up to 90 s): then this fails with
+  // "still held", and the next session start (or `intercom register`) tries again. Waiting longer would outlast the hook.
   await withLock(Number(process.env.INTERCOM_LOCK_WAIT_MS ?? 15000), async () => {
     const r = await api('POST', '/agents', { task, machineId: machine.id, terminal, harness }, who.token);
     writeJson(agentFile(terminal), { agentId: r.id, token: r.token, task: r.task, owner: who.login, harness });
@@ -630,7 +631,7 @@ async function revive(machine, { terminal, reg }, live) {
     if (!lab.ok) { log(`${tag}: skipped (hc get: ${lab.detail})`); return false; }
     if (lab.agent !== reg.agentId) why = 'terminal no longer labelled for this agent';
     else if (HARNESSES.includes(harness) && t.agent === harness) { /* still running: revive below */ }
-    else if (isShell(t.agent) || !HARNESSES.includes(harness)) why = `terminal runs ${t.agent ?? 'nothing'}`;
+    else if (isShell(t.agent) || (reg.harness && !HARNESSES.includes(reg.harness))) why = `terminal runs ${t.agent ?? 'nothing'}`;
     else { log(`${tag}: skipped (terminal runs ${t.agent})`); return false; } // unknown program: try again next pass
   }
   const cred = !why && reg.owner ? listLogins().find((l) => l.login === reg.owner) : null;
@@ -716,7 +717,12 @@ async function runJob(machine, job) {
   const run = hc(['run', '--bg', '--json', '--no-parent', '--no-notify', '--name', name, '--cwd', wt,
     ...env, ...base, ...(job.model ? ['--model', job.model] : []), firstPrompt(job)], 60000);
   const terminal = run.json?.address;
-  if (run.code !== 0 || !terminal) throw new CliError(`hc run failed: ${run.detail}`);
+  if (run.code !== 0 || !terminal) {
+    // hc may have created the terminal and then failed, or printed something unparsable: find it by name and place
+    const made = hc(['ls', '--json']).json?.terminals?.find((t) => t.name === name && t.cwd === wt);
+    if (made) { hc(['kill', made.address]); hc(['rm', made.address]); }
+    throw new CliError(`hc run failed: ${run.detail}`);
+  }
   let agentId = null, token = null;
   try {
     const cred = listLogins().find((l) => l.login === job.owner);
@@ -914,7 +920,7 @@ async function wakePass(machine) {
 
   let revived = 0;
   for (const x of stale) {
-    refreshLock();
+    if (!refreshLock()) { log('wake: lost wake.lock to another wake; stopping'); return; }
     try { if (await revive(machine, x, live)) revived++; } catch (e) {
       log(`wake: ${x.terminal} ${x.reg.agentId.slice(0, 8)}: could not re-register: ${e.message}`);
       if (e.exitCode === 2) throw e;
@@ -926,7 +932,8 @@ async function wakePass(machine) {
   const seen = [], gone = [], idle = [], goneAgents = [];
   const markGone = (a, why) => { gone.push(a.id); goneAgents.push(a); log(`${tag(a)}: gone (${why})`); };
   for (const a of agents) {
-    refreshLock();
+    // nothing was reported yet, so giving up here loses nothing: the next pass redoes it
+    if (!refreshLock()) { log('wake: lost wake.lock to another wake; stopping'); return; }
     const t = live.get(a.terminal);
     if (!t) { markGone(a, 'terminal missing'); continue; }
     // the agent program exited (Codex has no SessionEnd hook; crashes): hc now reports a shell, e.g. `bash`.
@@ -986,14 +993,16 @@ cmd('wake', async () => {
 // ---------- main ----------
 
 export async function main(argv) {
-  if (argv.length === 0 || ['--help', '-h', 'help'].includes(argv[0])) {
-    process.stdout.write(`usage: intercom <${[...commands.keys()].join('|')}> [--json]\n`);
+  const usage = `usage: intercom <${[...commands.keys()].join('|')}> [--json]\n(text that starts with -- needs a \`--\` before it: intercom ask -- "--force is not working")`;
+  if (argv.length > 0 && ['--help', '-h', 'help'].includes(argv[0])) {
+    process.stdout.write(usage + '\n');
     return;
   }
+  if (argv.length === 0) throw new CliError(usage); // bare `intercom` is a usage error, like an unknown command
   const { pos, flags } = parseArgs(argv);
   const name = pos.shift();
   const fn = commands.get(name);
-  if (!fn) throw new CliError(`usage: intercom <${[...commands.keys()].join('|')}> [--json]`);
+  if (!fn) throw new CliError(usage);
   await fn({ pos, flags });
 }
 

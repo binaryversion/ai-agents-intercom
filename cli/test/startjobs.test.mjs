@@ -192,3 +192,13 @@ test('start job whose harness exits at once fails with the last output line and 
   assert.equal(c.col, 'needs_you');
   assert.match(c.warning, /exited at once \(exit 127\)/);
 });
+
+test('start job whose hc run output is unparsable still removes the terminal hc made', async () => {
+  await startCard();
+  hc.update((s) => { s.runGarbled = true; });
+  assert.equal((await cli(['wake'])).code, 0);
+  const s = hc.state();
+  assert.equal(s.terminals.length, 0);
+  assert.equal((await job()).state, 'failed');
+  assert.match((await job()).error, /hc run failed/);
+});

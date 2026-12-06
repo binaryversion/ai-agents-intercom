@@ -27,7 +27,8 @@ export async function issueToken(
 export async function authenticate(db: Db, header: string | undefined): Promise<Auth | null> {
   const m = /^Bearer\s+(\S+)$/i.exec(header ?? '');
   if (!m) return null;
-  // agent tokens slide: every use extends expiry to now + 24h
+  // agent tokens slide: every use extends expiry to now + 24h. A token outlives its agent going `gone` on purpose:
+  // a session the sweep wrongly gave up on (machine asleep) keeps working until it re-registers or the token expires.
   const r = await db.query(
     `UPDATE tokens SET last_used_at = now(),
        expires_at = CASE WHEN kind = 'agent' THEN now() + interval '24 hours' ELSE expires_at END

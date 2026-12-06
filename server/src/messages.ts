@@ -163,6 +163,8 @@ export async function sendMessage(
       }
     }
 
+    // `task` is the message's context (what the card and the thread show); `to` is only routing. They may differ on
+    // purpose (a note to task:#5 about #6), so an explicit task is kept as given.
     let task = explicitTask;
     if (!task && to.startsWith('task:')) task = to.slice(5);
     if (!task && agent) task = agent.task;

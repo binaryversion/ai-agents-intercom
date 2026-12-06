@@ -334,3 +334,30 @@ test('failed /report keeps the agent file and label so the next wake retries', a
     assert.equal(fs.existsSync(agentFileOf('t7')), false);
   } finally { await proxy.close(); }
 });
+
+test('terminal not ready at the fresh check: nothing typed, claim released, retried later', async () => {
+  await askAndAnswer('q?', 'a');
+  // `hc ls` says idle, but by the time of the last look before typing the agent is working
+  hc.update((s) => { s.terminals.find((t) => t.address === 't7').getStatus = 'working'; });
+  const w = await wake();
+  assert.match(w.stderr, /t7 .*not typed \(now working\), released 1/);
+  assert.equal(sends().length, 0);
+  const d = await deliveryStates();
+  assert.equal(d[0].state, 'pending');
+  assert.equal(d[0].claimed_until, null);
+  hc.update((s) => { delete s.terminals.find((t) => t.address === 't7').getStatus; });
+  await wake();
+  assert.equal(sends().length, 1);
+});
+
+test('revive of a legacy agent file (no harness) on an unknown program keeps the file', async () => {
+  await sleepGone();
+  const f = agentFileOf('t7');
+  const reg = JSON.parse(fs.readFileSync(f, 'utf8'));
+  delete reg.harness;
+  fs.writeFileSync(f, JSON.stringify(reg));
+  setAgent('t7', null);
+  const w = await wake();
+  assert.match(w.stderr, /t7.*skipped/);
+  assert.ok(fs.existsSync(f));
+});

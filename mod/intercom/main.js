@@ -164,7 +164,12 @@ export default class Intercom extends View {
     const ib = await this.cli(["inbox", "--json", ...this.asArgs()]);
     let items = null;
     if (ib.ok) { try { items = JSON.parse(ib.out).items ?? []; } catch { /* below */ } }
-    if (items) this.forYou = forYouItems(this.data.needsYou, items);
+    if (items) {
+      this.forYou = forYouItems(this.data.needsYou, items);
+      // an id the server no longer lists is read for good: forget it so the set does not grow for the whole session
+      const listed = new Set(items.map((i) => i.deliveryId));
+      for (const id of this.dismissed) if (!listed.has(id)) this.dismissed.delete(id);
+    }
     else this.error = `inbox: ${ib.ok ? "unreadable output" : ib.err}`; // keep the last good list
     this.toastNew();
   }

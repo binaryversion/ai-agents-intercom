@@ -58,6 +58,8 @@ intercom status "Tests green, writing docs"
 intercom done "Added cache; PR #57"
 ```
 
+Text that starts with `--` is read as a flag. Put `--` before such text: `intercom ask -- "--force no longer works, why?"`.
+
 ## Getting started
 
 1. **Server** (commands run on the server): a small Linux VM with Docker and a DNS name (with Cloudflare: DNS only, not proxied). Follow [deploy/README.md](deploy/README.md): `.env`,

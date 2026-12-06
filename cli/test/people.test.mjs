@@ -116,3 +116,13 @@ test('API errors exit 1 with server message', async () => {
   assert.equal(r.code, 1);
   assert.match(r.stderr, /kind must be one of/);
 });
+
+test('bare intercom prints usage on stderr and exits 1; --help exits 0', async () => {
+  const bare = await cli([]);
+  assert.equal(bare.code, 1);
+  assert.match(bare.stderr, /usage: intercom/);
+  const help = await cli(['--help']);
+  assert.equal(help.code, 0);
+  assert.match(help.stdout, /usage: intercom/);
+  assert.match(help.stdout, /--/);
+});
