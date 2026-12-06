@@ -714,7 +714,9 @@ async function runJob(machine, job) {
   const name = `issue-${job.number}`.slice(0, 32); // hc run --name: 1-32 chars of [a-z0-9-_]
   // hc run takes no environment; the harness hooks (SessionStart after /clear) re-register from these
   const env = ['env', `PATH=${aPath}`, `INTERCOM_TASK=${job.task}`, `INTERCOM_USER=${job.owner}`];
-  const before = new Set((hc(['ls', '--json']).json?.terminals ?? []).map((t) => t.address));
+  const lsBefore = hc(['ls', '--json']);
+  // without a trustworthy first list every terminal would look new: then a failed run is not cleaned up
+  const before = lsBefore.code === 0 && Array.isArray(lsBefore.json?.terminals) ? new Set(lsBefore.json.terminals.map((t) => t.address)) : null;
   const run = hc(['run', '--bg', '--json', '--no-parent', '--no-notify', '--name', name, '--cwd', wt,
     ...env, ...base, ...(job.model ? ['--model', job.model] : []), firstPrompt(job)], 60000);
   const terminal = run.json?.address;
@@ -722,7 +724,7 @@ async function runJob(machine, job) {
     // hc may have created the terminal and then failed, or printed something unparsable. Remove only a terminal that
     // is new since before the run, has this card's name and place, and carries no agent label: an older terminal of
     // the same card (a restart) has the same name and place and must survive.
-    const made = (hc(['ls', '--json']).json?.terminals ?? []).filter((t) => !before.has(t.address) && t.name === name && t.cwd === wt);
+    const made = !before ? [] : (hc(['ls', '--json']).json?.terminals ?? []).filter((t) => !before.has(t.address) && t.name === name && t.cwd === wt);
     for (const m of made) {
       if (hc(['get', m.address, '--json']).json?.labels?.['intercom.agent']) continue;
       hc(['kill', m.address]); hc(['rm', m.address]);
@@ -783,9 +785,11 @@ async function startJobs(machine) {
     if (e.status !== 409) log(`wake: could not fetch start jobs: ${e.message}`); // 409: sync is off on this server
     return;
   }
+  // The server marked every fetched job taken and fails it after 10 minutes unless acked: finish them all even when
+  // the lock is lost (another wake took over), then tell wakePass to stop.
+  let lockLost = false;
   for (const job of jobs) {
-    // a lost lock means another wake is running: stop; the unacked jobs are offered again next pass
-    if (!refreshLock()) { log('wake: lost wake.lock to another wake; stopping'); return false; }
+    if (!refreshLock() && !lockLost) { lockLost = true; log('wake: lost wake.lock to another wake; finishing the fetched start jobs, then stopping'); }
     let result;
     try {
       const r = await runJob(machine, job);
@@ -803,6 +807,7 @@ async function startJobs(machine) {
       if (e.exitCode === 2) throw e;
     }
   }
+  return !lockLost;
 }
 
 // ---------- cleanup jobs ----------

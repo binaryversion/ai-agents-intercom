@@ -37,6 +37,7 @@ state.sends ??= [];
 const find = (t) => state.terminals.find((x) => x.address === t);
 
 if (cmd === 'ls') {
+  if (state.lsFailsOnce) { delete state.lsFailsOnce; save(state); fail(1, 'failed', 'ls failed'); }
   const terminals = state.terminals.map((t) => ({ address: t.address, agent: t.agent, name: t.name ?? null, cwd: t.cwd ?? null, state: 'live', status: t.status ?? null }));
   process.stdout.write(JSON.stringify({ hidden_finished: 0, terminals }) + '\n');
 } else if (cmd === 'get') {
@@ -74,6 +75,7 @@ if (cmd === 'ls') {
 } else if (cmd === 'run') {
   if (opts.name !== undefined && !/^[a-z0-9_-]{1,32}$/.test(opts.name)) fail(1, 'bad_name', `invalid --name ${opts.name}: 1-32 chars of [a-z0-9-_]`);
   if (state.runFails) fail(1, 'failed', 'run failed');
+  if (state.runClobbersLock) fs.writeFileSync(state.runClobbersLock, '999 other-wake\n'); // another wake takes the lock over
   const garbled = state.runGarbled; // hc creates the terminal, then prints something that is not JSON and exits 1
   state.runs ??= [];
   state.runs.push({ cwd: opts.cwd ?? null, name: opts.name ?? null, cmd: runCmd });
