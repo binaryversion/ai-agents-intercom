@@ -87,6 +87,11 @@ organization) and/or `INTERCOM_ALLOWED_USERS`.
   connected project can steer those agents. Connect projects whose writers you trust.
 - A card's worktree is created on branch `issue-<N>` from the current HEAD of the repo checkout registered with
   `intercom repo add` (not from the default branch): keep that checkout on the branch you want agents to start from.
+- The card's effort is passed to the harness as is (`--effort` for Claude Code, a `model_reasoning_effort` override for
+  Codex) and is not validated, because the harnesses' lists change. A value the harness does not know makes it exit at
+  start; the card then shows that as a failed start.
+- Archiving a card whose start is in progress does not stop the agent that start creates. Cleanup never kills a running
+  harness: the agent is only surfaced, as a "left: ... still runs ..." warning on the archived card.
 - The first time Claude Code runs in a new worktree it may stop at its "trust this folder" prompt. Open the agent's
   Herdr tab and answer it once; the agent then continues with the issue as its prompt.
 

@@ -120,11 +120,22 @@ test('start job whose owner is not logged in fails before any terminal is create
   const s = hc.state();
   assert.equal(s.runs?.length ?? 0, 0);
   assert.equal(s.terminals.length, 0);
+  assert.equal(fs.existsSync(wt()), false, 'no worktree either');
   assert.equal(fs.existsSync(path.join(h.dir, 'agents')) && fs.readdirSync(path.join(h.dir, 'agents')).length, false);
   const j = await job();
   assert.equal(j.state, 'failed');
   assert.match(j.error, /ana is not logged in here/);
   assert.equal((await card()).col, 'needs_you');
+});
+
+test('start job passes the card effort to codex as a config override', async () => {
+  fs.writeFileSync(path.join(agentBin, 'codex'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  assert.equal((await cli(['approve', '#142', '--harness', 'codex', '--effort', 'xhigh'])).code, 0);
+  assert.equal((await cli(['start', '#142', '--machine', 'laptop-2'])).code, 0);
+  assert.equal((await cli(['wake'], { INTERCOM_HARNESS_CMD_CODEX: 'codex --stand-in' })).code, 0);
+  const cmd = hc.state().runs[0].cmd;
+  const i = cmd.indexOf('--stand-in');
+  assert.deepEqual(cmd.slice(i + 1, i + 3), ['-c', 'model_reasoning_effort="xhigh"']);
 });
 
 test('start job passes the card effort to the harness', async () => {
