@@ -25,6 +25,15 @@ const UNBOUND_TARGETS = `
 // Binds unbound task deliveries to an active agent on their task (all tasks when task is null). An agent never
 // holds two copies of one message: when the chosen agent already has one, the unbound copy is dropped instead.
 export async function bindUnbound(c: Queryable, task: string | null): Promise<void> {
+  // several agents on one task each held a copy of the same message; keep one unbound copy per (message, task)
+  await c.query(
+    `DELETE FROM deliveries d USING deliveries k
+     WHERE d.state = 'pending' AND d.recipient_agent_id IS NULL AND d.recipient_login IS NULL AND d.recipient_task IS NOT NULL
+       AND k.state = 'pending' AND k.recipient_agent_id IS NULL AND k.recipient_login IS NULL
+       AND k.message_id = d.message_id AND k.recipient_task = d.recipient_task AND k.id < d.id
+       AND ($1::text IS NULL OR d.recipient_task = $1)`,
+    [task],
+  );
   await c.query(
     `DELETE FROM deliveries d USING (${UNBOUND_TARGETS}) t
      WHERE d.id = t.id
@@ -51,14 +60,9 @@ export async function unbindGoneDeliveries(c: Queryable, agentIds: string[] | nu
        AND ($1::uuid[] IS NULL OR a.id = ANY($1::uuid[]))`,
     [agentIds],
   );
-  // several agents on one task each held a copy of the same message; keep one unbound copy per (message, task)
-  await c.query(
-    `DELETE FROM deliveries d USING deliveries k
-     WHERE d.state = 'pending' AND d.recipient_agent_id IS NULL AND d.recipient_login IS NULL AND d.recipient_task IS NOT NULL
-       AND k.state = 'pending' AND k.recipient_agent_id IS NULL AND k.recipient_login IS NULL
-       AND k.message_id = d.message_id AND k.recipient_task = d.recipient_task AND k.id < d.id`,
-  );
-  await bindUnbound(c, null);
+  if (agentIds === null) return bindUnbound(c, null);
+  const tasks = await c.query('SELECT DISTINCT task FROM agents WHERE id = ANY($1::uuid[])', [agentIds]);
+  for (const r of tasks.rows) await bindUnbound(c, r.task);
 }
 
 // Marks agents gone and releases their unclaimed pending deliveries.
@@ -78,7 +82,10 @@ export async function registerAgent(
   if (typeof input.terminal !== 'string' || !input.terminal.trim()) throw new HttpError(400, 'bad_request', 'terminal is required');
   if (typeof input.machineId !== 'string' || !UUID.test(input.machineId)) throw new HttpError(404, 'not_found', 'unknown machine');
   let id = randomUUID();
+  let token = '';
   await db.tx(async (c) => {
+    // two first registrations of one terminal would both find no active row to lock: serialise them per terminal
+    await c.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`agent-terminal:${input.machineId}:${input.terminal}`]);
     const m = await c.query('SELECT 1 FROM machines WHERE id = $1', [input.machineId]);
     if (m.rowCount === 0) throw new HttpError(404, 'not_found', 'unknown machine');
     await ensureTask(c, input.task);
@@ -102,8 +109,9 @@ export async function registerAgent(
     }
     await bindUnbound(c, input.task);
     await onAgentRegistered(c, id, input.task);
+    // in the same transaction: a failure here must not leave an agent that has no token
+    token = await issueToken(c, 'agent', { login: auth.login, agentId: id, ttlHours: 24 });
   });
-  const token = await issueToken(db, 'agent', { login: auth.login, agentId: id, ttlHours: 24 });
   return { id, token, task: input.task };
 }
 

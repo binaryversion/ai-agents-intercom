@@ -37,13 +37,15 @@ state.sends ??= [];
 const find = (t) => state.terminals.find((x) => x.address === t);
 
 if (cmd === 'ls') {
+  if (state.lsFailsOnce) { delete state.lsFailsOnce; save(state); fail(1, 'failed', 'ls failed'); }
   const terminals = state.terminals.map((t) => ({ address: t.address, agent: t.agent, name: t.name ?? null, cwd: t.cwd ?? null, state: 'live', status: t.status ?? null }));
   process.stdout.write(JSON.stringify({ hidden_finished: 0, terminals }) + '\n');
 } else if (cmd === 'get') {
   const t = find(pos[0]);
   if (!t) fail(1, 'not_found', `no terminal ${pos[0]}`);
   // like real hc: `get` gives the status as an object, `ls` as a string
-  const status = t.status ? { app: t.agent, state: t.status } : null;
+  const gs = t.getStatus ?? t.status; // getStatus: what `get` reports when it differs from `ls` (the terminal changed in between)
+  const status = gs ? { app: t.agent, state: gs } : null;
   const fin = t.finished ? { exit_code: t.finished.exit_code } : {};
   process.stdout.write(JSON.stringify({ address: t.address, name: t.name ?? null, cwd: t.cwd ?? null, state: t.finished ? 'finished' : 'live', status, labels: t.labels ?? {}, ...fin }) + '\n');
 } else if (cmd === 'read') {
@@ -73,6 +75,8 @@ if (cmd === 'ls') {
 } else if (cmd === 'run') {
   if (opts.name !== undefined && !/^[a-z0-9_-]{1,32}$/.test(opts.name)) fail(1, 'bad_name', `invalid --name ${opts.name}: 1-32 chars of [a-z0-9-_]`);
   if (state.runFails) fail(1, 'failed', 'run failed');
+  if (state.runClobbersLock) fs.writeFileSync(state.runClobbersLock, '999 other-wake\n'); // another wake takes the lock over
+  const garbled = state.runGarbled; // hc creates the terminal, then prints something that is not JSON and exits 1
   state.runs ??= [];
   state.runs.push({ cwd: opts.cwd ?? null, name: opts.name ?? null, cmd: runCmd });
   const finished = state.runFinishes ?? undefined; // { exit_code, text }: the program ends at once
@@ -81,6 +85,7 @@ if (cmd === 'ls') {
   const program = (runCmd[0] === 'env' ? runCmd.find((w, i) => i > 0 && !w.includes('=')) : runCmd[0])?.split('/').pop();
   state.terminals.push({ address: `t${n}`, agent: program === 'claude' ? 'claude-code' : program, status: 'idle', labels: {}, name: opts.name ?? null, cwd: opts.cwd ?? null, ...(finished ? { finished } : {}) });
   save(state);
+  if (garbled) { process.stderr.write('hc: something odd\n'); process.exit(1); }
   process.stdout.write(JSON.stringify({ address: `t${n}` }) + '\n');
 } else if (cmd === 'kill' || cmd === 'rm') {
   if (!find(pos[0])) fail(1, 'not_found', `no terminal ${pos[0]}`);

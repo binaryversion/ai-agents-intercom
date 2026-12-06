@@ -128,3 +128,11 @@ test('re-registering the same machine+terminal+task+owner returns the same activ
   assert.notEqual(c.id, a.id);
   assert.equal((await t.db.query('SELECT state FROM agents WHERE id = $1', [a.id])).rows[0].state, 'gone');
 });
+
+test('concurrent first registrations of one terminal leave exactly one active agent', async () => {
+  // different tasks: each call finds the others' rows only if they are serialised per terminal
+  const rs = await Promise.all(['#5', '#6', '#7'].map((task) => reg(ana, { task, terminal: 'tc' })));
+  for (const r of rs) assert.equal(r.status, 200);
+  const act = await t.db.query("SELECT 1 FROM agents WHERE machine_id = $1 AND terminal = 'tc' AND state = 'active'", [machineId]);
+  assert.equal(act.rowCount, 1);
+});

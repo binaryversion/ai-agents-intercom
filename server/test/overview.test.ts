@@ -132,3 +132,54 @@ test('ws rejects bad token with 401', async () => {
   await assert.rejects(open('/api/v1/ws?token=nope'), /status 401/);
   await assert.rejects(open('/api/v1/ws'), /status 401/);
 });
+
+test('a pending delivery to a person is not "waiting" (only agent deliveries are)', async () => {
+  const m = await send(bob, { to: 'person:ana', kind: 'status', body: 'fyi' });
+  await backdate(m.id, 60);
+  assert.deepEqual((await overview()).waiting, []);
+});
+
+test('a resent message (same clientId) pushes no second ws frame', async () => {
+  const ws = await open('/api/v1/ws', { authorization: `Bearer ${ana}` });
+  const frames: any[] = [];
+  ws.on('message', (d) => frames.push(JSON.parse(String(d))));
+  const body = { clientId: 'dup-1', to: 'person:ana', kind: 'status', body: 'once' };
+  await post('/messages', body, bob);
+  await post('/messages', body, bob);
+  const marker = await send(bob, { to: 'person:ana', kind: 'status', body: 'marker' });
+  for (let i = 0; i < 50 && frames.length < 2; i++) await new Promise((r) => setTimeout(r, 20));
+  ws.close();
+  assert.deepEqual(frames.map((f) => f.item.msg.body), ['once', 'marker']);
+  assert.equal(frames[1].item.msg.id, marker.id);
+});
+
+test('ws pings its clients (keepalive)', async () => {
+  const { createServer } = await import('node:http');
+  const { attachWs } = await import('../src/ws.ts');
+  const server = createServer();
+  await new Promise<void>((r) => server.listen(0, r));
+  const w = attachWs(server, t.db, '/ws', 40);
+  try {
+    const ws = new WebSocket(`ws://localhost:${(server.address() as any).port}/ws`, { headers: { authorization: `Bearer ${ana}` } });
+    await new Promise((r, j) => { ws.once('open', r); ws.once('error', j); });
+    await new Promise((r, j) => { ws.once('ping', r); setTimeout(() => j(new Error('no ping')), 2000); });
+    ws.close();
+  } finally { w.close(); server.close(); }
+});
+
+test('ws terminates a client that stops answering pings; an upgrade after close gets 503', async () => {
+  const { createServer } = await import('node:http');
+  const { attachWs } = await import('../src/ws.ts');
+  const server = createServer();
+  await new Promise<void>((r) => server.listen(0, r));
+  const w = attachWs(server, t.db, '/ws', 40);
+  const url = `ws://localhost:${(server.address() as any).port}/ws`;
+  try {
+    const ws = new WebSocket(url, { headers: { authorization: `Bearer ${ana}` }, autoPong: false });
+    await new Promise((r, j) => { ws.once('open', r); ws.once('error', j); });
+    await new Promise((r, j) => { ws.once('close', r); setTimeout(() => j(new Error('not terminated')), 2000); });
+    w.close();
+    const late = new WebSocket(url, { headers: { authorization: `Bearer ${ana}` } });
+    await assert.rejects(new Promise((r, j) => { late.once('open', r); late.once('unexpected-response', (_q, res) => j(new Error(`status ${res.statusCode}`))); late.once('error', j); }), /status 503/);
+  } finally { w.close(); server.close(); }
+});

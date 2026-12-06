@@ -192,3 +192,51 @@ test('start job whose harness exits at once fails with the last output line and 
   assert.equal(c.col, 'needs_you');
   assert.match(c.warning, /exited at once \(exit 127\)/);
 });
+
+const oldTerminal = () => hc.update((s) => { s.terminals.push({ address: 't50', agent: 'claude-code', status: 'idle', labels: {}, name: 'issue-142', cwd: wt() }); });
+
+test('failed hc run leaves an older terminal of the same card alone', async () => {
+  await startCard();
+  oldTerminal();
+  hc.update((s) => { s.runFails = true; });
+  assert.equal((await cli(['wake'])).code, 0);
+  assert.deepEqual(hc.state().terminals.map((t) => t.address), ['t50']);
+  assert.equal((await job()).state, 'failed');
+});
+
+test('unparsable hc run output removes the terminal hc just made, not an older one of the card', async () => {
+  await startCard();
+  oldTerminal();
+  hc.update((s) => { s.runGarbled = true; });
+  assert.equal((await cli(['wake'])).code, 0);
+  assert.deepEqual(hc.state().terminals.map((t) => t.address), ['t50']);
+  assert.equal((await job()).state, 'failed');
+  assert.match((await job()).error, /hc run failed/);
+});
+
+test('lost wake lock: every fetched start job is still run and acked, then the pass stops', async () => {
+  app.github.addIssue({ repo: REPO, number: 143, title: 'Second', body: 'b', assignees: ['ana'], status: 'Backlog' });
+  await syncOnce(app.db, gh, app.config);
+  for (const n of ['#142', '#143']) {
+    assert.equal((await cli(['approve', n])).code, 0);
+    const s = await cli(['start', n, '--machine', 'laptop-2']);
+    assert.equal(s.code, 0, s.stderr);
+  }
+  hc.update((s) => { s.runClobbersLock = path.join(h.dir, 'wake.lock'); });
+  const w = await cli(['wake']);
+  assert.equal(w.code, 0, w.stderr);
+  assert.match(w.stderr, /lost wake\.lock/);
+  assert.equal(hc.state().runs.length, 2);
+  const states = (await app.db.query('SELECT state FROM start_jobs')).rows.map((r) => r.state);
+  assert.deepEqual(states, ['done', 'done']);
+});
+
+test('start job: when the first hc ls fails, a failed hc run removes no terminal', async () => {
+  await startCard();
+  oldTerminal();
+  hc.update((s) => { s.lsFailsOnce = true; s.runGarbled = true; });
+  assert.equal((await cli(['wake'])).code, 0);
+  // the garbled run created t101; with no trustworthy list before the run, nothing is removed
+  assert.deepEqual(hc.state().terminals.map((t) => t.address).sort(), ['t101', 't50']);
+  assert.equal((await job()).state, 'failed');
+});
