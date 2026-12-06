@@ -405,3 +405,14 @@ test('cleanup: ack ok:false fails the job with a warning; bad ok is 400; other m
   await ackCleanup(j2.id, { ok: false });
   assert.equal((await rows('SELECT error FROM cleanup_jobs WHERE id = $1', [j2.id]))[0].error, 'cleanup failed');
 });
+
+test('cleanup: archiving twice queues one job; a late ack leaves a restarted card without a warning', async () => {
+  await startedCard(1);
+  await archive(1); await archive(1);
+  assert.equal((await rows('SELECT 1 FROM cleanup_jobs')).length, 1);
+  const [job] = await cleanups();
+  await t.db.query("UPDATE cards SET col = 'ready', warning = NULL WHERE task = $1", [ID(1)]); // restarted since
+  assert.equal((await ackCleanup(job.id, { ok: true, terminal: 'left: t7 x', worktree: 'removed' })).status, 204);
+  assert.equal((await rows('SELECT state FROM cleanup_jobs'))[0].state, 'done');
+  assert.equal((await card(1)).warning, null);
+});

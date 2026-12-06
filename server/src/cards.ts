@@ -164,7 +164,7 @@ export async function archiveCard(db: Db, auth: Auth, task: string, defaultRepo:
     if (await hasLiveAgent(c, task)) throw new HttpError(409, 'conflict', 'card is running: stop the agent first');
     // a job nobody ran yet must not start an agent on an archived card
     await c.query("UPDATE start_jobs SET state = 'failed', error = 'card archived' WHERE task = $1 AND state IN ('pending','taken')", [task]);
-    if (!keep && card.machine_id && card.branch) {
+    if (!keep && card.col !== 'archived' && card.machine_id && card.branch) {
       await c.query(
         'INSERT INTO cleanup_jobs(id, task, machine_id, terminal, agent_id, branch) VALUES ($1, $2, $3, $4, $5, $6)',
         [randomUUID(), task, card.machine_id, card.terminal, card.agent_id, card.branch],
@@ -310,7 +310,7 @@ export async function ackCleanup(db: Db, machineId: string, id: string, result: 
       await c.query("UPDATE cleanup_jobs SET state = 'failed', error = $2 WHERE id = $1", [id, error]);
       warning = `cleanup: ${error}`;
     }
-    if (warning) await c.query('UPDATE cards SET warning = $2, updated_at = now() WHERE task = $1', [job.task, warning]);
+    if (warning) await c.query("UPDATE cards SET warning = $2, updated_at = now() WHERE task = $1 AND col = 'archived'", [job.task, warning]);
   });
 }
 
