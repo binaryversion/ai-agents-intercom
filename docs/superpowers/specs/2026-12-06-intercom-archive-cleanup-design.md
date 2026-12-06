@@ -1,6 +1,6 @@
 # Intercom — Clean up a card's worktree and terminal on archive
 
-Date: 2026-12-06 · Status: draft · Issue #71
+Date: 2026-12-06 · Status: approved · Issue #71
 
 ## Why
 
