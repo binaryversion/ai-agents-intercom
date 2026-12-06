@@ -60,12 +60,12 @@ intercom done "Added cache; PR #57"
 
 ## Getting started
 
-1. **Server**: a small Linux VM with Docker and a DNS name. Follow [deploy/README.md](deploy/README.md): `.env`,
+1. **Server** (commands run on the server): a small Linux VM with Docker and a DNS name (with Cloudflare: DNS only, not proxied). Follow [deploy/README.md](deploy/README.md): `.env`,
    `docker compose up -d --build`, health check, backups.
-2. **GitHub Project sync** (optional): connect one GitHub Project, either with a **GitHub App** (projects owned by
+2. **GitHub Project sync** (optional, on the server): connect one GitHub Project, either with a **GitHub App** (projects owned by
    an organization; recommended) or a **bot account's classic token** (projects owned by a personal account).
-   Setup and the `github-check` command are in [deploy/README.md](deploy/README.md#github-project-sync).
-3. **Each developer machine** (needs `node`, `jq`, Herdr's `hc`, and Claude Code and/or Codex; `gh` logged in as
+   Setup and the `github-check` command are in [deploy/README.md](deploy/README.md#github-project-sync-on-the-server).
+3. **Each developer machine** (commands run on that machine, never on the server; needs `node`, `jq`, Herdr's `hc`, and Claude Code and/or Codex; `gh` logged in as
    yourself, or run `intercom login --token <github-token>` after installing):
    ```bash
    git clone https://github.com/binaryversion/ai-agents-intercom.git && cd ai-agents-intercom
