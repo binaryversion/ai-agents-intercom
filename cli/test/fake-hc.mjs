@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Fake `hc` for tests. State lives in the JSON file named by FAKE_HC_STATE:
 // { terminals: [{ address, agent, status, labels, sendFails? }], sends: [{ terminal, text, if }] }
-// Supports: run --bg --json (records runs, adds a terminal; runFails; runFinishes {exit_code,text} makes it finished at once; rmFails makes rm fail), read <t> --json, kill, rm, ls --json, get <t> --json, label <t> k=v..., send [--if idle] [--json] <t> <text>.
+// Supports: run --bg --json (records runs, adds a terminal; runFails; runFinishes {exit_code,text} makes every run finish at once, or an array of such objects/null consumed one per run; rmFails makes rm fail), read <t> --json, kill, rm, ls --json, get <t> --json, label <t> k=v..., send [--if idle] [--json] <t> <text>.
 // Statuses as real hc: idle, working, done (turn ended, waiting for input), blocked, error; plain send refuses blocked.
 import fs from 'node:fs';
 
@@ -79,7 +79,8 @@ if (cmd === 'ls') {
   const garbled = state.runGarbled; // hc creates the terminal, then prints something that is not JSON and exits 1
   state.runs ??= [];
   state.runs.push({ cwd: opts.cwd ?? null, name: opts.name ?? null, cmd: runCmd });
-  const finished = state.runFinishes ?? undefined; // { exit_code, text }: the program ends at once
+  let finished = state.runFinishes ?? undefined; // { exit_code, text }: the program ends at once; an array applies one entry per run
+  if (Array.isArray(finished)) { finished = state.runFinishes.shift() ?? undefined; }
   const n = state.terminals.reduce((m, t) => Math.max(m, Number(t.address.slice(1)) || 0), 100) + 1;
   // like hc, report the program `env VAR=x prog` runs, not env
   const program = (runCmd[0] === 'env' ? runCmd.find((w, i) => i > 0 && !w.includes('=')) : runCmd[0])?.split('/').pop();

@@ -56,7 +56,7 @@ test('start job creates the worktree, runs the harness in it, registers and labe
   assert.match(r.name, /^[a-z0-9_-]{1,32}$/);
   // the hooks (SessionStart after /clear) re-register from INTERCOM_TASK as INTERCOM_USER
   const local = path.join(userHome, '.local', 'bin');
-  assert.deepEqual(r.cmd.slice(0, 6), ['env', `PATH=${agentBin}:${local}`, `INTERCOM_TASK=${TASK}`, 'INTERCOM_USER=ana', path.join(agentBin, 'claude'), '--stand-in']);
+  assert.deepEqual(r.cmd.slice(0, 6), ['env', `PATH=${local}:${agentBin}`, `INTERCOM_TASK=${TASK}`, 'INTERCOM_USER=ana', path.join(agentBin, 'claude'), '--stand-in']);
   assert.equal(r.cmd.length, 7);
   assert.equal(hc.terminal((await card()).terminal).agent, 'claude-code');
   assert.equal(r.cmd[6], `Work on GitHub issue ${TASK}: Add the thing.\n\nMake it so.\n\nDone target: pr-ready. You are registered with intercom on ${TASK}; use intercom status for progress, intercom ask when you need a person, intercom done when the target is reached. Write intercom status as three short lines: "◎ <goal>", "✓ <what is done>", "→ <next step>".`);
@@ -239,4 +239,11 @@ test('start job: when the first hc ls fails, a failed hc run removes no terminal
   // the garbled run created t101; with no trustworthy list before the run, nothing is removed
   assert.deepEqual(hc.state().terminals.map((t) => t.address).sort(), ['t101', 't50']);
   assert.equal((await job()).state, 'failed');
+});
+
+test('start job with an env-prefixed harness command names the program, not env, when it exits at once', async () => {
+  await startCard();
+  hc.update((s) => { s.runFinishes = [{ exit_code: 1, text: 'boom\n' }]; });
+  assert.equal((await cli(['wake'], { INTERCOM_AGENT_PATH: `${agentBin}:/usr/bin:/bin`, INTERCOM_HARNESS_CMD_CLAUDE_CODE: `env FOO=1 ${path.join(agentBin, 'claude')}` })).code, 0);
+  assert.equal((await job()).error, 'claude exited at once (exit 1): boom');
 });

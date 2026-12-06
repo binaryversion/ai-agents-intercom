@@ -663,7 +663,7 @@ const HARNESS_BIN = { 'claude-code': ['claude', 'INTERCOM_HARNESS_CMD_CLAUDE_COD
 function agentPath() {
   const dirs = (process.env.INTERCOM_AGENT_PATH || process.env.PATH || '').split(':').filter(Boolean);
   const local = path.join(process.env.HOME || os.homedir(), '.local', 'bin');
-  return (dirs.includes(local) ? dirs : [...dirs, local]).join(':');
+  return (dirs.includes(local) ? dirs : [local, ...dirs]).join(':'); // prepended, as the installer does
 }
 
 /** Absolute path of an executable program on a PATH string; null when absent. */
@@ -696,7 +696,28 @@ const firstPrompt = (job) => `Work on GitHub issue ${job.task}: ${job.title}.\n\
   + 'intercom done when the target is reached. '
   + 'Write intercom status as three short lines: "◎ <goal>", "✓ <what is done>", "→ <next step>".';
 
-/** Runs one start job: worktree, `hc run`, register, label. Throws on failure after cleaning up its terminal. */
+/** Undoes a started job: its agent record, agent file and terminal. */
+async function abortStarted(terminal, agentId, token) {
+  if (agentId) await api('DELETE', `/agents/${agentId}`, undefined, token).catch(() => {});
+  fs.rmSync(agentFile(terminal), { force: true });
+  hc(['kill', terminal]);
+  hc(['rm', terminal]);
+}
+
+/** The program a harness command runs: `env FOO=1 claude` is claude, not env. */
+const programName = (base) => (base[0].split('/').pop() === 'env' ? base.find((w, i) => i > 0 && !w.includes('=') && !w.startsWith('-')) : base[0])?.split('/').pop() ?? base[0];
+
+/** Throws (after cleaning up) when the started harness has already exited. */
+async function checkStillRunning(s) {
+  const g = hc(['get', s.terminal, '--json']);
+  if (g.json?.state !== 'finished') return;
+  const out = hc(['read', s.terminal, '--json']).json?.text ?? '';
+  const last = out.split('\n').map((x) => x.trim()).filter(Boolean).pop() ?? '';
+  await abortStarted(s.terminal, s.agentId, s.token);
+  throw new CliError(`${s.program} exited at once (exit ${g.json.exit_code ?? '?'}): ${last.slice(0, 200)}`);
+}
+
+/** Runs one start job: worktree, `hc run`, register, label. Throws on failure after cleaning up its terminal. The caller checks the harness survived (checkStillRunning). */
 async function runJob(machine, job) {
   const repoDir = readRepos()[job.repo];
   if (!repoDir) throw new CliError(`no checkout of ${job.repo} on this machine (intercom repo add)`);
@@ -740,20 +761,9 @@ async function runJob(machine, job) {
     writeJson(agentFile(terminal), { agentId, token, task: r.task, owner: job.owner, harness: job.harness });
     const l = hc(['label', terminal, `intercom.agent=${agentId}`]);
     if (l.code !== 0) throw new CliError(`could not label terminal ${terminal}: ${l.detail}`);
-    // a harness that dies at once (not found, bad flags) must not leave a "running" card behind
-    await sleep(Number(process.env.INTERCOM_START_CHECK_MS ?? 2000));
-    const g = hc(['get', terminal, '--json']);
-    if (g.json?.state === 'finished') {
-      const out = hc(['read', terminal, '--json']).json?.text ?? '';
-      const last = out.split('\n').map((x) => x.trim()).filter(Boolean).pop() ?? '';
-      throw new CliError(`${base[0].split('/').pop()} exited at once (exit ${g.json.exit_code ?? '?'}): ${last.slice(0, 200)}`);
-    }
-    return { terminal, agentId };
+    return { terminal, agentId, token, program: programName(base) };
   } catch (e) {
-    if (agentId) await api('DELETE', `/agents/${agentId}`, undefined, token).catch(() => {});
-    fs.rmSync(agentFile(terminal), { force: true });
-    hc(['kill', terminal]);
-    hc(['rm', terminal]);
+    await abortStarted(terminal, agentId, token);
     throw e;
   }
 }
@@ -788,26 +798,41 @@ async function startJobs(machine) {
   // The server marked every fetched job taken and fails it after 10 minutes unless acked: finish them all even when
   // the lock is lost (another wake took over), then tell wakePass to stop.
   let lockLost = false;
+  const keepLock = () => { if (!refreshLock() && !lockLost) { lockLost = true; log('wake: lost wake.lock to another wake; finishing the fetched start jobs, then stopping'); } };
+  // start every job first, then give the harnesses one shared moment to die before checking them
+  const started = [];
   for (const job of jobs) {
-    if (!refreshLock() && !lockLost) { lockLost = true; log('wake: lost wake.lock to another wake; finishing the fetched start jobs, then stopping'); }
+    keepLock();
+    try { started.push({ job, s: await runJob(machine, job) }); } catch (e) {
+      log(`wake: start ${job.task} failed: ${e.message}`);
+      await ackJob(job, { ok: false, error: e.message }, tok);
+    }
+  }
+  if (started.length) await sleep(Number(process.env.INTERCOM_START_CHECK_MS ?? 2000));
+  for (const { job, s } of started) {
+    keepLock();
     let result;
     try {
-      const r = await runJob(machine, job);
-      log(`wake: started ${job.task} in ${r.terminal}`);
-      result = { ok: true, ...r };
+      await checkStillRunning(s); // a harness that dies at once must not leave a "running" card behind
+      log(`wake: started ${job.task} in ${s.terminal}`);
+      result = { ok: true, terminal: s.terminal, agentId: s.agentId };
     } catch (e) {
       log(`wake: start ${job.task} failed: ${e.message}`);
       result = { ok: false, error: e.message };
     }
-    try { await api('POST', `/jobs/${job.id}/ack`, result, tok); } catch (e) {
-      // the agent is running: remember the ack and resend next pass, or the server fails the job after 10 minutes
-      log(`wake: ack for ${job.task} failed (${e.message}); will resend`);
-      const prev = readJson(unackedJobsFile())?.acks ?? [];
-      writeJson(unackedJobsFile(), { acks: [...prev, { id: job.id, result }] });
-      if (e.exitCode === 2) throw e;
-    }
+    await ackJob(job, result, tok);
   }
   return !lockLost;
+}
+
+async function ackJob(job, result, tok) {
+  try { await api('POST', `/jobs/${job.id}/ack`, result, tok); } catch (e) {
+    // the agent is running: remember the ack and resend next pass, or the server fails the job after 10 minutes
+    log(`wake: ack for ${job.task} failed (${e.message}); will resend`);
+    const prev = readJson(unackedJobsFile())?.acks ?? [];
+    writeJson(unackedJobsFile(), { acks: [...prev, { id: job.id, result }] });
+    if (e.exitCode === 2) throw e;
+  }
 }
 
 // ---------- cleanup jobs ----------
