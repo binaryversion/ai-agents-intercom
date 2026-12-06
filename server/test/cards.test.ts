@@ -320,3 +320,124 @@ test('body save locks the task row before the card row (same order as the poller
     await holder.end(); await probe.end();
   }
 });
+
+// ---- cleanup jobs ----
+
+const cleanups = async (tok = machineTok) => (((await (await api(`/machines/${machineId}/cleanups`, {}, tok)).json()) as any).cleanups);
+const ackCleanup = (id: string, body: unknown, tok = machineTok) => post(`/cleanups/${id}/ack`, body, tok);
+
+/** Starts card n, runs its start job to done with an agent on terminal t7, then marks that agent gone. */
+async function startedCard(n = 1) {
+  await seed(n); await approve(n); await start(n);
+  const job = (((await (await api(`/machines/${machineId}/jobs`, {}, machineTok)).json()) as any).jobs[0]);
+  const reg = (await (await post('/agents', { task: ID(n), machineId, terminal: 't7', harness: 'claude-code' }, ana)).json()) as any;
+  await post(`/jobs/${job.id}/ack`, { ok: true, terminal: 't7', agentId: reg.id }, machineTok);
+  await t.db.query("UPDATE agents SET state = 'gone' WHERE id = $1", [reg.id]);
+  return reg.id as string;
+}
+const archive = (n = 1, body: unknown = {}) => post(`/cards/${enc(n)}/archive`, body, ana);
+
+test('cleanup: archiving a started card queues one job; keep, or a card never started, queues none', async () => {
+  const agentId = await startedCard(1);
+  assert.equal((await archive(1)).status, 200);
+  assert.deepEqual(await rows('SELECT task, machine_id, terminal, agent_id, branch, state FROM cleanup_jobs'),
+    [{ task: ID(1), machine_id: machineId, terminal: 't7', agent_id: agentId, branch: 'issue-1', state: 'pending' }]);
+  await startedCard(2);
+  assert.equal((await archive(2, { keep: true })).status, 200);
+  await seed(3);
+  assert.equal((await archive(3)).status, 200);
+  assert.equal((await rows('SELECT 1 FROM cleanup_jobs')).length, 1);
+});
+
+test('cleanup: starting a card fails its pending cleanups', async () => {
+  await seed(); await approve();
+  await t.db.query("UPDATE cards SET machine_id = $1, branch = 'issue-1' WHERE task = $2", [machineId, ID(1)]);
+  await t.db.query("INSERT INTO cleanup_jobs(id, task, machine_id, branch) VALUES (gen_random_uuid(), $1, $2, 'issue-1')", [ID(1), machineId]);
+  assert.equal((await start()).status, 200);
+  assert.deepEqual(await rows('SELECT state, error FROM cleanup_jobs'), [{ state: 'failed', error: 'card restarted' }]);
+});
+
+test('cleanup: fetch takes the machine\'s jobs once; a job taken over 10 minutes comes back', async () => {
+  const agentId = await startedCard(1);
+  await archive(1);
+  const other = (await (await post('/machines', { name: 'o' }, ana)).json()) as any;
+  assert.equal((await api(`/machines/${machineId}/cleanups`, {}, other.token)).status, 403);
+  const got = await cleanups();
+  assert.equal(got.length, 1);
+  assert.deepEqual({ ...got[0], id: 'x' }, { id: 'x', task: ID(1), repo: REPO, number: 1, terminal: 't7', agentId, branch: 'issue-1' });
+  assert.equal((await rows('SELECT state FROM cleanup_jobs'))[0].state, 'taken');
+  assert.deepEqual(await cleanups(), []);
+  await t.db.query("UPDATE cleanup_jobs SET taken_at = now() - interval '11 minutes'");
+  assert.equal((await cleanups()).length, 1);
+});
+
+test('cleanup: ack ok records the outcome; only left parts become the card warning', async () => {
+  await startedCard(1); await startedCard(2); await startedCard(3);
+  await archive(1); await archive(2); await archive(3);
+  const jobs = await cleanups();
+  const byTask = (n: number) => jobs.find((j: any) => j.task === ID(n)).id as string;
+  assert.equal((await ackCleanup(byTask(1), { ok: true, terminal: 'left: t7 still runs claude', worktree: 'removed' })).status, 204);
+  assert.equal((await card(1)).warning, 'cleanup: left: t7 still runs claude');
+  assert.equal((await ackCleanup(byTask(2), { ok: true, terminal: 'left: a', worktree: 'left: b' })).status, 204);
+  assert.equal((await card(2)).warning, 'cleanup: left: a; left: b');
+  assert.equal((await ackCleanup(byTask(3), { ok: true, terminal: 'removed', worktree: 'gone' })).status, 204);
+  assert.equal((await card(3)).warning, null);
+  assert.deepEqual((await rows('SELECT DISTINCT state FROM cleanup_jobs')).map((r) => r.state), ['done']);
+  assert.equal((await ackCleanup(byTask(1), { ok: true, terminal: 'removed', worktree: 'removed' })).status, 204); // retried: no-op
+  assert.equal((await card(1)).warning, 'cleanup: left: t7 still runs claude');
+});
+
+test('cleanup: ack ok:false fails the job with a warning; bad ok is 400; other machine and bad id are 404', async () => {
+  await startedCard(1);
+  await archive(1);
+  const [job] = await cleanups();
+  const other = (await (await post('/machines', { name: 'o' }, ana)).json()) as any;
+  assert.equal((await ackCleanup(job.id, { ok: true }, other.token)).status, 404);
+  assert.equal((await ackCleanup('nope', { ok: true })).status, 404);
+  assert.equal((await ackCleanup(job.id, { ok: 'yes' })).status, 400);
+  assert.equal((await ackCleanup(job.id, { ok: false, error: 'hc exploded' })).status, 204);
+  assert.deepEqual(await rows('SELECT state, error FROM cleanup_jobs'), [{ state: 'failed', error: 'hc exploded' }]);
+  assert.equal((await card(1)).warning, 'cleanup: hc exploded');
+  assert.equal((await ackCleanup(job.id, { ok: true, terminal: 'removed', worktree: 'removed' })).status, 204);
+  assert.equal((await rows('SELECT state FROM cleanup_jobs'))[0].state, 'failed');
+  await startedCard(2); await archive(2);
+  const [j2] = await cleanups();
+  await ackCleanup(j2.id, { ok: false });
+  assert.equal((await rows('SELECT error FROM cleanup_jobs WHERE id = $1', [j2.id]))[0].error, 'cleanup failed');
+});
+
+test('cleanup: archiving twice queues one job; a late ack leaves a restarted card without a warning', async () => {
+  await startedCard(1);
+  await archive(1); await archive(1);
+  assert.equal((await rows('SELECT 1 FROM cleanup_jobs')).length, 1);
+  const [job] = await cleanups();
+  await t.db.query("UPDATE cards SET col = 'ready', warning = NULL WHERE task = $1", [ID(1)]); // restarted since
+  assert.equal((await ackCleanup(job.id, { ok: true, terminal: 'left: t7 x', worktree: 'removed' })).status, 204);
+  assert.equal((await rows('SELECT state FROM cleanup_jobs'))[0].state, 'done');
+  assert.equal((await card(1)).warning, null);
+});
+
+test('cleanup: archive reports cleanupQueued only when a job was queued', async () => {
+  await startedCard(1);
+  assert.equal(((await (await archive(1)).json()) as any).cleanupQueued, true);
+  assert.equal(((await (await archive(1)).json()) as any).cleanupQueued, false);
+  await startedCard(2);
+  assert.equal(((await (await archive(2, { keep: true })).json()) as any).cleanupQueued, false);
+});
+
+test('cleanup: a restart fails taken cleanups; a job of a card no longer archived is failed, not handed out', async () => {
+  await startedCard(1);
+  await archive(1);
+  assert.equal((await cleanups()).length, 1); // taken
+  await t.db.query("UPDATE cards SET col = 'ready' WHERE task = $1", [ID(1)]);
+  assert.equal((await start()).status, 200);
+  assert.deepEqual(await rows('SELECT state, error FROM cleanup_jobs'), [{ state: 'failed', error: 'card restarted' }]);
+  // stale taken job, card restarted by other means
+  await startedCard(2);
+  await archive(2);
+  await cleanups();
+  await t.db.query("UPDATE cleanup_jobs SET taken_at = now() - interval '11 minutes' WHERE task = $1", [ID(2)]);
+  await t.db.query("UPDATE cards SET col = 'running' WHERE task = $1", [ID(2)]);
+  assert.deepEqual(await cleanups(), []);
+  assert.deepEqual(await rows('SELECT state, error FROM cleanup_jobs WHERE task = $1', [ID(2)]), [{ state: 'failed', error: 'card restarted' }]);
+});

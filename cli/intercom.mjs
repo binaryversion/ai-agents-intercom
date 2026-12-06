@@ -18,7 +18,7 @@ const printJson = (v) => out(JSON.stringify(v, null, 2));
 
 // ---------- argument parsing ----------
 
-const BOOLEAN_FLAGS = new Set(['json', 'force', 'quiet']);
+const BOOLEAN_FLAGS = new Set(['json', 'force', 'quiet', 'keep']);
 export function parseArgs(argv) {
   const pos = [];
   const flags = {};
@@ -508,9 +508,11 @@ cmd('start', async ({ pos, flags }) => {
 });
 
 cmd('archive', async ({ pos, flags }) => {
-  if (pos.length !== 1) throw new CliError('usage: intercom archive <task>');
+  if (pos.length !== 1) throw new CliError('usage: intercom archive [--keep] <task>');
   const who = personIdentity(flags);
-  printCard(flags, await api('POST', `/cards/${taskPath(pos[0])}/archive`, {}, who.token));
+  const card = await api('POST', `/cards/${taskPath(pos[0])}/archive`, flags.keep ? { keep: true } : {}, who.token);
+  printCard(flags, card);
+  if (!flags.json && card.cleanupQueued) out(`cleanup queued on ${card.machine.name}`);
 });
 
 // ---------- waker ----------
@@ -675,9 +677,11 @@ function whichIn(program, searchPath) {
 const git = (dir, args) => spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 
 /** The worktree for issue-<N>: reused when present, else created (reusing the branch when it exists). */
+const worktreePath = (repoDir, number) => path.join(path.dirname(repoDir), `${path.basename(repoDir)}-worktrees`, `issue-${number}`);
+
 function ensureWorktree(repoDir, number) {
   const branch = `issue-${number}`;
-  const wt = path.join(path.dirname(repoDir), `${path.basename(repoDir)}-worktrees`, branch);
+  const wt = worktreePath(repoDir, number);
   if (fs.existsSync(wt)) return wt;
   fs.mkdirSync(path.dirname(wt), { recursive: true });
   const exists = git(repoDir, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).status === 0;
@@ -787,9 +791,112 @@ async function startJobs(machine) {
   }
 }
 
+// ---------- cleanup jobs ----------
+
+const tilde = (text) => text.replace(new RegExp(`${os.homedir().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=/|$)`, 'g'), '~');
+const IGNORED_OK = new Set(['node_modules', 'dist', 'build', '.next', 'target', '__pycache__', '.venv', 'coverage']);
+
+/**
+ * Removes an archived card's terminal when it is the card's and no longer runs a harness. Never forces.
+ * The card's: labelled with the job's agent, or unlabelled (a SessionEnd hook clears the label) and named and
+ * placed as runJob made it.
+ */
+function cleanTerminal(job, repoDir) {
+  if (!job.terminal) return 'gone';
+  const g = hc(['get', job.terminal, '--json']);
+  if (g.code !== 0) return 'gone';
+  const label = g.json?.labels?.['intercom.agent'];
+  const unlabelledOurs = !label && repoDir && g.json?.name === `issue-${job.number}`.slice(0, 32) && g.json?.cwd === worktreePath(repoDir, job.number);
+  if (label !== job.agentId && !unlabelledOurs) return `left: ${job.terminal} is not this card's terminal`;
+  let program = g.json?.status?.app;
+  if (g.json?.state !== 'finished') {
+    program ??= hc(['ls', '--json']).json?.terminals?.find((t) => t.address === job.terminal)?.agent;
+    if (!isShell(program)) return `left: ${job.terminal} still runs ${program ?? 'a program'}`;
+  }
+  hc(['kill', job.terminal]);
+  const rm = hc(['rm', job.terminal]);
+  if (rm.code !== 0) return `left: hc rm failed: ${rm.detail}`;
+  if (readJson(agentFile(job.terminal))?.agentId === job.agentId) fs.rmSync(agentFile(job.terminal), { force: true });
+  return 'removed';
+}
+
+/** Removes the card's worktree with a plain `git worktree remove` (it refuses a dirty one); the branch stays. */
+function cleanWorktree(job, repoDir) {
+  if (!repoDir) return 'gone';
+  const wt = worktreePath(repoDir, job.number);
+  if (!fs.existsSync(wt)) return 'gone';
+  // git removes ignored files without asking; keep the worktree when they may be someone's (.env.local, ...)
+  const ign = git(wt, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory']);
+  if (ign.status !== 0) return 'left: cannot list ignored files';
+  // rebuildable folders count at any depth (monorepos: pkg/web/node_modules/)
+  // --directory also lists the parents of ignored folders (pkg/, pkg/web/ for pkg/web/node_modules/): skip those
+  const listed = ign.stdout.split('\n').filter(Boolean);
+  const precious = listed.find((f) => !listed.some((o) => o !== f && f.endsWith('/') && o.startsWith(f))
+    && !f.split('/').some((seg) => IGNORED_OK.has(seg)));
+  if (precious) return `left: ignored files present (${precious})`;
+  const r = git(repoDir, ['worktree', 'remove', wt]);
+  git(repoDir, ['worktree', 'prune']);
+  return r.status === 0 ? 'removed' : `left: ${(r.stderr || r.stdout || 'git worktree remove failed').trim().split('\n')[0]}`;
+}
+
+async function runCleanup(machine, job) {
+  const repoDir = readRepos()[job.repo];
+  const terminal = cleanTerminal(job, repoDir);
+  const worktree = / still runs /.test(terminal) ? `left: in use by ${job.terminal}` : cleanWorktree(job, repoDir);
+  const t = (v) => (v.startsWith('left: ') ? tilde(v) : v);
+  return { terminal: t(terminal), worktree: t(worktree) };
+}
+
+const unackedCleanupsFile = () => path.join(home(), 'unacked-cleanups.json');
+
+async function flushCleanupAcks(tok) {
+  const pending = readJson(unackedCleanupsFile())?.acks ?? [];
+  if (pending.length === 0) return;
+  const keep = [];
+  for (const a of pending) {
+    try { await api('POST', `/cleanups/${a.id}/ack`, a.result, tok); } catch (e) {
+      if (e.exitCode === 2) { keep.push(a); continue; }
+      if (e.status >= 400 && e.status < 500) log(`wake: dropping cleanup ack the server refused: ${e.message}`);
+      else keep.push(a);
+    }
+  }
+  if (keep.length) writeJson(unackedCleanupsFile(), { acks: keep });
+  else fs.rmSync(unackedCleanupsFile(), { force: true });
+}
+
+async function cleanupJobs(machine) {
+  const tok = machine.token;
+  await flushCleanupAcks(tok);
+  let jobs;
+  try { jobs = (await api('GET', `/machines/${machine.id}/cleanups`, undefined, tok)).cleanups ?? []; } catch (e) {
+    if (e.exitCode === 2) throw e;
+    if (e.status !== 404 && e.status !== 409) log(`wake: could not fetch cleanup jobs: ${e.message}`); // 409: sync is off on this server
+    return;
+  }
+  for (const job of jobs) {
+    refreshLock();
+    let result;
+    try {
+      const r = await runCleanup(machine, job);
+      log(`wake: cleaned ${job.task}: terminal ${r.terminal}, worktree ${r.worktree}`);
+      result = { ok: true, ...r };
+    } catch (e) {
+      log(`wake: cleanup ${job.task} failed: ${e.message}`);
+      result = { ok: false, error: e.message };
+    }
+    try { await api('POST', `/cleanups/${job.id}/ack`, result, tok); } catch (e) {
+      log(`wake: cleanup ack for ${job.task} failed (${e.message}); will resend`);
+      const prev = readJson(unackedCleanupsFile())?.acks ?? [];
+      writeJson(unackedCleanupsFile(), { acks: [...prev, { id: job.id, result }] });
+      if (e.exitCode === 2) throw e;
+    }
+  }
+}
+
 async function wakePass(machine) {
   const tok = machine.token;
   await flushUnacked(tok);
+  await cleanupJobs(machine); // before start jobs: a restarted card must not meet its old worktree being removed
   await startJobs(machine);
   const listAgents = async () => (await api('GET', `/machines/${machine.id}/agents`, undefined, tok)).agents;
   let agents = await listAgents();
