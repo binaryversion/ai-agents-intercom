@@ -1,0 +1,58 @@
+// One card, drawn the same way in the side panel and in the kanban. `view` is the BoardView that owns the state
+// (open form, inflight actions) and the actions; the card only reads it and calls its methods.
+import { div } from "gpui-kit";
+import { v_flex, h_flex, Input } from "gpui-base";
+import { oneLine } from "./seen.js";
+import { questionFor, cardLine, cardActions, agentTarget, herdrKnows, repoColor, metaLine, statusLines, targetTag, priorityColor } from "./board.js";
+import { theme, machines } from "herdr";
+
+// The theme color for a key from board.js; a key the theme lacks falls back to dim.
+export const themed = (t, key) => t[key] ?? t.dim;
+
+export function renderCard(view, card) {
+  const p = view.panel;
+  const t = theme();
+  const q = questionFor(card, p.data.needsYou);
+  const key = `b-${card.task}`;
+  const replyOpen = p.replyTo?.key === key;
+  const needsYou = card.column === "needs_you";
+  const stripe = themed(t, repoColor(card.repo));
+  const btn = (id, text, action, opts) => p.button(`${id}-${key}`, text, action, opts);
+  const target = agentTarget(card.machine, card.terminal, p.me);
+  const known = target ? herdrKnows(target, machines()) : true;
+  const buttons = cardActions(card, q).map((a) => {
+    if (a === "reply") return btn("reply", "Reply…", (cx) => { view.form = null; p.replyTo = replyOpen ? null : { key, short: q.short }; p.replyInput().set_value(""); cx.notify(); });
+    if (a === "show" && target && known) return btn("show", "Show", (cx) => view.show(card, target, cx), { tip: "Show the agent in Herdr" });
+    if (a === "archive") return btn("archive", "Archive", (cx) => view.act("archive", ["archive", ...p.asArgs(), "--", card.task], card.task, cx));
+    if (a === "open" && /^https?:\/\//.test(card.url ?? "")) return btn("open", "↗", (cx) => cx.open_url(card.url), { tip: "Open on GitHub" });
+    if (a === "start") return btn("start", "Start…", (cx) => view.openStart(card, cx));
+    if (a === "approve") return btn("approve", "Approve…", (cx) => view.openApprove(card, cx));
+    return null;
+  }).filter(Boolean);
+  const prio = priorityColor(card.priority);
+  const lineColor = needsYou ? t.blocked : card.warning ? t.ansi3 : t.muted;
+  const status = statusLines(card);
+  const tag = targetTag(card);
+  const meta = metaLine(card);
+  const body = v_flex().flex_1().min_w(0).gap(3).py(6).px(8)
+    .child(h_flex().gap(6).items_center()
+      .child(div().text_color(stripe).text_size(11.5).font_semibold().flex_shrink_0().child(card.number != null ? `#${card.number}` : card.task))
+      .child(div().flex_1().truncate().text_size(12).font_medium().child(card.title ?? ""))
+      .when(Boolean(prio), (el) => el.child(div().text_size(11).text_color(themed(t, prio)).flex_shrink_0().child(card.priority)))
+      .when(Boolean(card.size), (el) => el.child(div().text_size(11).text_color(t.dim).flex_shrink_0().child(card.size))))
+    .when(Boolean(meta), (el) => el.child(div().text_size(11).text_color(t.dim).child(meta)))
+    .child(div().text_size(12).text_color(lineColor).child(oneLine(cardLine(card, q, known))))
+    .children(status.map((l, i) => div().text_size(11.5).text_color(i === 0 ? t.foreground : i === 2 && l.startsWith("→") ? t.accent : t.muted).child(l)))
+    .when(Boolean(tag), (el) => el.child(div().self_start().px(6).py(1).rounded(8).border_1().border_color(themed(t, tag.color))
+      .text_size(10.5).text_color(themed(t, tag.color)).child(tag.label)))
+    .when(buttons.length > 0, (el) => el.child(h_flex().gap(6).pt(2).children(buttons)))
+    .when(view.form?.card?.task === card.task && view.form.type === "start", (el) => el.child(view.startForm(card)))
+    .when(view.form?.card?.task === card.task && view.form.type === "approve", (el) => el.child(view.approveForm(card)))
+    .when(replyOpen, (el) => el.child(h_flex().gap(6).pt(4).items_center()
+      .child(div().flex_1().child(Input.new(p.replyInput()).h(28).px(8).rounded(6).border_1().border_color(t.accent).bg(t.background).text_size(12).text_color(t.foreground)))
+      .child(p.button(`send-${key}`, "Send", (cx) => p.sendReply(cx), { primary: true }))));
+  return h_flex().id(`row-${key}`).items_stretch().rounded(8).overflow_hidden().bg(t.surface).border_1()
+    .border_color(needsYou ? t.blocked : t.border)
+    .child(div().w(3).flex_shrink_0().bg(stripe))
+    .child(body);
+}

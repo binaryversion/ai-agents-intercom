@@ -3,8 +3,9 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { loadSeen, oneLine } from "./seen.js";
-import { groupCards, questionFor, cardLine, cardActions, boardToastItems, machineChoices, nextBoardSeen, agentTarget, herdrKnows, tabName, spaceChoices, shouldAutoOpen, spaceForCard } from "./board.js";
+import { groupCards, kanbanColumns, headerCounts, needsYouCount, questionFor, cardActions, boardToastItems, machineChoices, nextBoardSeen, agentTarget, herdrKnows, tabName, spaceChoices, shouldAutoOpen, spaceForCard } from "./board.js";
 import { showAgent } from "./show.js";
+import { renderCard, themed } from "./card-view.js";
 import { theme, notify, checking, machines, spaces } from "herdr";
 
 const SEEN_BOARD_KEY = "seenBoard"; // per login: seenBoard:<login>
@@ -40,6 +41,8 @@ export class BoardView {
     let open = false;
     try { open = localStorage.getItem("todoOpen") === "1"; } catch { /* ignore */ }
     this.todoOpen = open;
+    this.todoLimit = 30;    // kanban: To do cards shown, +30 per "more"
+    this.doneLimit = 30;
   }
 
   // called from the panel's init (InputState.new is refused during render)
@@ -73,6 +76,7 @@ export class BoardView {
   // Open the tab of each freshly started agent in the space chosen at Start, once, without moving the screen.
   // One after another: each run moves the screen and puts it back.
   autoOpen(cx) {
+    if (this.panel.quiet) return; // one copy opens tabs (the side panel), never both
     const now = Date.now();
     const jobs = [];
     for (const card of this.cards) {
@@ -123,6 +127,7 @@ export class BoardView {
 
   // A needs-you card with an open question toasts from the Messages poll, so it is left out here.
   toast() {
+    if (this.panel.quiet) return; // the kanban copy: the side panel copy toasts
     const needsYou = this.panel.data.needsYou;
     const cards = this.cards.filter((c) => questionFor(c, needsYou) === null);
     const key = `${SEEN_BOARD_KEY}:${this.panel.login ?? ""}`;
@@ -305,8 +310,8 @@ export class BoardView {
     const field = (state) => Input.new(state).h(28).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground);
     const i = this.approveInputs();
     return v_flex().gap(6).pt(4)
-      .child(h_flex().gap(6).children(TARGETS.map((x) => b(`tg-${x}`, x, (cx) => { f.target = x; cx.notify(); }, { primary: f.target === x }))))
-      .child(h_flex().gap(6).children(HARNESSES.map((x) => b(`hn-${x}`, x, (cx) => { f.harness = x; cx.notify(); }, { primary: f.harness === x }))))
+      .child(h_flex().gap(6).flex_wrap().children(TARGETS.map((x) => b(`tg-${x}`, x, (cx) => { f.target = x; cx.notify(); }, { primary: f.target === x }))))
+      .child(h_flex().gap(6).flex_wrap().children(HARNESSES.map((x) => b(`hn-${x}`, x, (cx) => { f.harness = x; cx.notify(); }, { primary: f.harness === x }))))
       .child(h_flex().gap(6).child(div().flex_1().child(field(i.model))).child(div().flex_1().child(field(i.effort))))
       .child(h_flex().gap(6)
         .child(b("approve-go", "Approve", (cx) => this.doApprove(cx), { primary: true }))
@@ -319,39 +324,7 @@ export class BoardView {
     cx.notify();
   }
 
-  card(card) {
-    const p = this.panel;
-    const t = theme();
-    const q = questionFor(card, p.data.needsYou);
-    const key = `b-${card.task}`;
-    const replyOpen = p.replyTo?.key === key;
-    const blocked = card.column === "needs_you" && !q;
-    const meta = [card.priority, card.size].filter(Boolean).join(" · ");
-    const btn = (id, text, action, opts) => p.button(`${id}-${key}`, text, action, opts);
-    const target = agentTarget(card.machine, card.terminal, p.me);
-    const known = target ? herdrKnows(target, machines()) : true;
-    const buttons = cardActions(card, q).map((a) => {
-      if (a === "reply") return btn("reply", "Reply…", (cx) => { this.form = null; p.replyTo = replyOpen ? null : { key, short: q.short }; p.replyInput().set_value(""); cx.notify(); });
-      if (a === "show" && target && known) return btn("show", "Show", (cx) => this.show(card, target, cx), { tip: "Show the agent in Herdr" });
-      if (a === "archive") return btn("archive", "Archive", (cx) => this.act("archive", ["archive", ...p.asArgs(), "--", card.task], card.task, cx));
-      if (a === "open" && /^https?:\/\//.test(card.url ?? "")) return btn("open", "↗", (cx) => cx.open_url(card.url), { tip: "Open on GitHub" });
-      if (a === "start") return btn("start", "Start…", (cx) => this.openStart(card, cx));
-      if (a === "approve") return btn("approve", "Approve…", (cx) => this.openApprove(card, cx));
-      return null;
-    }).filter(Boolean);
-    return v_flex().id(`row-${key}`).gap(3).py(6).px(10)
-      .child(h_flex().gap(6).items_center()
-        .child(div().text_color(t.dim).text_size(11).flex_shrink_0().child(card.task))
-        .child(div().flex_1().truncate().text_size(12).font_medium().child(card.title ?? ""))
-        .when(Boolean(meta), (el) => el.child(div().text_size(11).text_color(t.dim).flex_shrink_0().child(meta))))
-      .child(div().text_size(12).text_color(blocked ? t.blocked : t.muted).child(oneLine(cardLine(card, q, known))))
-      .when(buttons.length > 0, (el) => el.child(h_flex().gap(6).pt(2).children(buttons)))
-      .when(this.form?.card?.task === card.task && this.form.type === "start", (el) => el.child(this.startForm(card)))
-      .when(this.form?.card?.task === card.task && this.form.type === "approve", (el) => el.child(this.approveForm(card)))
-      .when(replyOpen, (el) => el.child(h_flex().gap(6).pt(4).items_center()
-        .child(div().flex_1().child(Input.new(p.replyInput()).h(28).px(8).rounded(6).border_1().border_color(t.accent).bg(t.background).text_size(12).text_color(t.foreground)))
-        .child(p.button(`send-${key}`, "Send", (cx) => p.sendReply(cx), { primary: true }))));
-  }
+  card(card) { return renderCard(this, card); }
 
   section(g) {
     const t = theme();
@@ -359,7 +332,7 @@ export class BoardView {
       .child(div().flex_1().text_size(10.5).font_semibold().text_color(t.dim).child(`${g.title} (${g.count})`))
       .when(g.key === "todo" && g.folded, (el) => el.child(this.panel.button("todo-show", "Show", (cx) => this.setTodoOpen(true, cx))))
       .when(g.key === "todo" && !g.folded && this.todoOpen, (el) => el.child(this.panel.button("todo-hide", "Hide", (cx) => this.setTodoOpen(false, cx))));
-    const rows = g.cards.map((c) => this.card(c));
+    const rows = g.cards.map((c) => div().px(8).pb(6).child(this.card(c)));
     if (g.more > 0) rows.push(div().px(10).py(4).text_size(11.5).text_color(t.dim).child(`and ${g.more} more`));
     if (!rows.length && !g.folded) rows.push(div().px(10).py(4).text_size(11.5).text_color(t.dim).child("nothing"));
     return v_flex().gap(0).pt(8).child(head).children(rows);
@@ -371,6 +344,44 @@ export class BoardView {
     if (checking()) return div().px(10).pt(8).text_size(11.5).text_color(t.dim).child("Filter by # or title");
     return h_flex().px(10).py(6).flex_shrink_0()
       .child(div().flex_1().child(Input.new(this.filterState()).h(28).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground)));
+  }
+
+  // The kanban tab: header, then the five columns side by side (the row scrolls sideways when narrow,
+  // each column scrolls on its own).
+  renderKanban() {
+    const t = theme();
+    const p = this.panel;
+    const counts = headerCounts(this.cards);
+    const needs = needsYouCount(this.cards, p.data.needsYou);
+    const filter = this.filterInput?.value() ?? "";
+    const cols = kanbanColumns(this.cards, { filter, todoLimit: this.todoLimit, doneLimit: this.doneLimit });
+    const filterBox = checking()
+      ? div().flex_1().text_size(11.5).text_color(t.dim).child("Filter by # or title")
+      : div().flex_1().child(Input.new(this.filterState()).h(28).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground));
+    const header = h_flex().px(10).py(6).gap(8).items_center().flex_shrink_0().border_b_1().border_color(t.border)
+      .child(div().font_semibold().child("Intercom"))
+      .child(div().text_size(11).text_color(t.dim).child(`${counts.running}/${counts.total} running`))
+      .when(needs > 0, (el) => el.child(div().px(8).py(1).rounded(10).bg(t.blocked).text_size(11).text_color(t.background).child(`${needs} needs you`)))
+      .when(Boolean(p.login), (el) => el.child(div().text_size(11).text_color(t.dim).child(`as ${p.login}`)))
+      .child(filterBox)
+      .child(p.button("kanban-refresh", "↻", (cx) => { this.poll(cx); p.poll(cx); }, { tip: "Refresh" }));
+    const column = (c) => {
+      const color = themed(t, c.color);
+      const more = c.more > 0 && (c.key === "todo" || c.key === "done")
+        ? p.button(`more-${c.key}`, `+${c.more} more`, (cx) => { if (c.key === "todo") this.todoLimit += 30; else this.doneLimit += 30; cx.notify(); })
+        : null;
+      return v_flex().id(`col-${c.key}`).flex_1().min_w(260).min_h(0).gap(6)
+        .child(h_flex().gap(6).items_center().px(2).flex_shrink_0()
+          .child(div().text_size(11).font_semibold().text_color(color).child(c.title))
+          .child(div().text_size(11).text_color(t.dim).child(String(c.count))))
+        .child(v_flex().id(`colscroll-${c.key}`).flex_1().min_h(0).gap(8).overflow_y_scrollbar()
+          .children(c.cards.map((card) => this.card(card)))
+          .when(c.cards.length === 0, (el) => el.child(div().px(2).text_size(11.5).text_color(t.dim).child("nothing")))
+          .when(Boolean(more), (el) => el.child(h_flex().child(more))));
+    };
+    return v_flex().flex_1().min_h(0).w_full()
+      .child(header)
+      .child(h_flex().id("kanban-columns").flex_1().min_h(0).items_stretch().gap(8).p(8).overflow_x_scrollbar().children(cols.map(column)));
   }
 
   render(_cx) {

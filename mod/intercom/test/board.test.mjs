@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor, spaceChoices, resolveSpace, shouldAutoOpen, spaceForCard } from "../board.js";
+import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor, spaceChoices, resolveSpace, shouldAutoOpen, spaceForCard, KANBAN_COLUMNS, kanbanColumns, REPO_COLORS, repoColor, metaLine, statusLines, targetTag, priorityColor, headerCounts, needsYouCount } from "../board.js";
 
 const card = (o = {}) => ({ task: `#${o.number ?? 1}`, repo: "o/r", number: 1, title: "A title", url: "https://github.com/o/r/issues/1", column: "todo", doneTarget: "pr", harness: "claude", model: null, machine: null, terminal: null, warning: null, job: null, ghUpdatedAt: null, ...o });
 
@@ -268,3 +268,68 @@ assert.equal(spaceForCard(sfc, card({ machine: null })), null);
 assert.equal(spaceForCard(null, card({ machine: { id: "m1", name: "mac" } })), null);
 
 console.log("PASS");
+
+// kanban columns: order, titles, color keys
+assert.deepEqual(KANBAN_COLUMNS, [["needs_you", "NEEDS YOU", "blocked"], ["running", "RUNNING", "working"], ["ready", "READY", "ansi3"], ["todo", "TO DO", "dim"], ["done", "DONE", "done"]]);
+let kc = kanbanColumns([]);
+assert.deepEqual(kc.map((c) => [c.key, c.title, c.color, c.count, c.cards.length, c.more]), KANBAN_COLUMNS.map(([k, t, c]) => [k, t, c, 0, 0, 0]));
+
+// filter across columns, number sort, unknown column ignored
+kc = kanbanColumns([
+  card({ number: 5, column: "ready", title: "login a" }), card({ number: 3, column: "ready", title: "login b" }),
+  card({ number: 9, column: "running", title: "other" }), card({ number: 7, column: "weird", title: "login" }),
+  card({ number: 4, column: "needs_you", title: "login c" }),
+]);
+assert.deepEqual(kc[2].cards.map((c) => c.number), [3, 5]);
+kc = kanbanColumns([card({ number: 5, column: "ready", title: "login a" }), card({ number: 9, column: "running", title: "other" }), card({ number: 4, column: "needs_you", title: "Login c" })], { filter: "login" });
+assert.deepEqual(kc.map((c) => c.count), [1, 0, 1, 0, 0]);
+
+// todo limit 30 with more; done newest first and limited
+const manyTodo = Array.from({ length: 35 }, (_, i) => card({ number: 100 - i, column: "todo" }));
+kc = kanbanColumns(manyTodo);
+assert.equal(kc[3].count, 35); assert.equal(kc[3].cards.length, 30); assert.equal(kc[3].more, 5);
+assert.equal(kc[3].cards[0].number, 66);
+assert.equal(kanbanColumns(manyTodo, { todoLimit: 60 })[3].more, 0);
+kc = kanbanColumns([card({ number: 1, column: "done", ghUpdatedAt: null }), card({ number: 2, column: "done", ghUpdatedAt: "2026-01-02" }), card({ number: 3, column: "done", ghUpdatedAt: "2026-01-03" })], { doneLimit: 2 });
+assert.deepEqual(kc[4].cards.map((c) => c.number), [3, 2]);
+assert.equal(kc[4].count, 3); assert.equal(kc[4].more, 1);
+
+// repo colors
+assert.deepEqual(REPO_COLORS, ["ansi4", "ansi5", "ansi6", "ansi2", "ansi3", "ansi1"]);
+for (const r of ["acme/api", "acme/web", "o/r", "x"]) { assert.ok(REPO_COLORS.includes(repoColor(r))); assert.equal(repoColor(r), repoColor(r)); }
+assert.equal(repoColor(null), REPO_COLORS[0]);
+assert.ok(new Set(Array.from({ length: 40 }, (_, i) => repoColor(`acme/repo${i}`))).size > 1);
+
+// meta line
+assert.equal(metaLine(card({ repo: "acme/api", harness: "claude-code", model: "opus", effort: "high", doneTarget: "pr-ready" })), "api · claude-code · opus · high · pr-ready");
+assert.equal(metaLine(card({ repo: null, harness: "codex", model: null, effort: null, doneTarget: "local" })), "codex · local");
+assert.equal(metaLine(card({ repo: "api", harness: "", model: "", doneTarget: null })), "api");
+
+// status lines
+assert.deepEqual(statusLines(card()), []);
+assert.deepEqual(statusLines(card({ lastStatus: null })), []);
+assert.deepEqual(statusLines(card({ lastStatus: { body: "\u25ce goal\n\n  \u2713 done  \n", at: "x" } })), ["\u25ce goal", "\u2713 done"]);
+assert.deepEqual(statusLines(card({ lastStatus: { body: "1\n2\n3\n4\n5", at: "x" } })), ["1", "2", "3"]);
+const longLine = statusLines(card({ lastStatus: { body: "a".repeat(200), at: "x" } }))[0];
+assert.equal(longLine.length, 120); assert.ok(longLine.endsWith("\u2026"));
+assert.equal(statusLines(card({ lastStatus: { body: "b".repeat(120), at: "x" } }))[0].length, 120);
+
+// target tags
+const tags = { none: ["None", "dim"], local: ["Local commit", "ansi3"], "draft-pr": ["Draft PR", "ansi6"], "pr-ready": ["PR ready", "ansi4"], merged: ["Merged", "done"] };
+for (const [t, [label, color]] of Object.entries(tags)) assert.deepEqual(targetTag(card({ column: "done", doneTarget: t })), { label, color });
+assert.equal(targetTag(card({ column: "running", doneTarget: "merged" })), null);
+
+// priority colors
+assert.equal(priorityColor("P0"), "blocked"); assert.equal(priorityColor("P1"), "ansi1"); assert.equal(priorityColor("P2"), "ansi3");
+assert.equal(priorityColor("P3"), "dim"); assert.equal(priorityColor(""), null); assert.equal(priorityColor(null), null);
+
+// header counts
+assert.deepEqual(headerCounts([card({ column: "running" }), card({ column: "running" }), card({ column: "needs_you" }), card({ column: "todo" }), card({ column: "done" })]), { running: 2, needsYou: 1, total: 4 });
+assert.deepEqual(headerCounts([]), { running: 0, needsYou: 0, total: 0 });
+
+// needs-you count: cards plus questions without a card
+const nyCards = [card({ task: "#1", column: "needs_you" }), card({ task: "#2", column: "running" }), card({ task: "#3", column: "needs_you" })];
+assert.equal(needsYouCount([], []), 0);
+assert.equal(needsYouCount(nyCards, []), 2);
+assert.equal(needsYouCount(nyCards, [{ kind: "question", task: "#1", short: "a" }, { kind: "request", task: "#2", short: "b" }]), 2);
+assert.equal(needsYouCount(nyCards, [{ kind: "question", task: "#9", short: "c" }, { kind: "request", task: null, short: "d" }, { kind: "status", task: "#8", short: "e" }]), 4);
