@@ -112,19 +112,28 @@ test('start job with missing repo fails and reports', async () => {
   assert.match(c.warning, /no checkout/);
 });
 
-test('start job whose registration fails removes the terminal and reports', async () => {
+test('start job whose owner is not logged in fails before any terminal is created', async () => {
   await startCard();
   fs.rmSync(path.join(h.dir, 'credentials', 'ana.json'));
   const w = await cli(['wake']);
   assert.equal(w.code, 0, w.stderr);
   const s = hc.state();
-  assert.equal(s.runs.length, 1);
-  assert.equal(s.kills.length, 1);
-  assert.deepEqual(s.rms, s.kills);
+  assert.equal(s.runs?.length ?? 0, 0);
   assert.equal(s.terminals.length, 0);
   assert.equal(fs.existsSync(path.join(h.dir, 'agents')) && fs.readdirSync(path.join(h.dir, 'agents')).length, false);
-  assert.equal((await job()).state, 'failed');
+  const j = await job();
+  assert.equal(j.state, 'failed');
+  assert.match(j.error, /ana is not logged in here/);
   assert.equal((await card()).col, 'needs_you');
+});
+
+test('start job passes the card effort to the harness', async () => {
+  assert.equal((await cli(['approve', '#142', '--effort', 'high'])).code, 0);
+  assert.equal((await cli(['start', '#142', '--machine', 'laptop-2'])).code, 0);
+  assert.equal((await cli(['wake'])).code, 0);
+  const cmd = hc.state().runs[0].cmd;
+  const i = cmd.indexOf('--stand-in');
+  assert.deepEqual(cmd.slice(i + 1, i + 3), ['--effort', 'high']);
 });
 
 test('a failed ack does not abort the pass; the next wake resends it and starts nothing twice', async () => {
