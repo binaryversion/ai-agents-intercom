@@ -129,6 +129,8 @@ export async function claim(db: Db, machineId: string, ids: unknown): Promise<st
 }
 
 // Only rows this machine has claimed (lease may have lapsed: the text was typed, so still record it) move to delivered.
+// Known gap, accepted: if the lease lapses and the sweep unbinds the row (its agent is gone) before this ack arrives,
+// the ack finds no row and the message is typed again to the next agent: delivery is at-least-once.
 export async function ack(db: Db, machineId: string, ids: unknown): Promise<void> {
   const list = idList(ids);
   if (list.length === 0) return;
@@ -153,6 +155,7 @@ export async function release(db: Db, machineId: string, ids: unknown): Promise<
        RETURNING a.id AS agent_id`,
       [list, machineId],
     );
+    if (r.rows.length === 0) return;
     // a row still bound to an agent that went gone meanwhile goes back to the task
     await unbindGoneDeliveries(c, [...new Set(r.rows.map((x) => x.agent_id as string))]);
   });

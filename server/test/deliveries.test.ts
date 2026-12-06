@@ -338,3 +338,20 @@ test('a moved delivery never goes to the agent that sent the message', async () 
   assert.equal(rows.length, 1);
   assert.equal(rows[0].recipient_agent_id, null);
 });
+
+test("markGone dedupes only the gone agents' tasks; release of nothing touches nothing", async () => {
+  // two unbound copies of one message on task #9, which no gone agent belongs to
+  const m = await send(bob, { to: 'task:#9', kind: 'status', body: 'x' });
+  await t.db.query("INSERT INTO deliveries(id, message_id, recipient_task) VALUES (gen_random_uuid(), $1, 'acme/api#9')", [m.id]);
+  assert.equal((await pendingOf(m.id)).length, 2);
+  const a1 = await regAgent(ana, '#1', 't1');
+  await report([], [a1.id]);
+  assert.equal((await pendingOf(m.id)).length, 2);
+  // a release that matches no row does no dedup either
+  await post('/deliveries/release', { ids: ['00000000-0000-4000-8000-000000000000'] }, machineTok);
+  assert.equal((await pendingOf(m.id)).length, 2);
+  // but a gone agent on #9 cleans up that task
+  const a9 = await regAgent(ana, '#9', 't9');
+  await report([], [a9.id]);
+  assert.equal((await pendingOf(m.id)).length, 1);
+});

@@ -142,7 +142,7 @@ export async function sendMessage(
             to = `task:${oa.task}`;
             direct = [{ agentId: oa.id, task: oa.task }];
           } else if (task) {
-            to = `task:${oa?.task ?? task}`;
+            to = `task:${task}`; // the delivery below carries the same task
             // the asking agent is gone: the oldest other active agent on the task takes the reply, else it waits
             // unbound for the next agent that registers there
             const next = await c.query(
@@ -252,7 +252,9 @@ export async function getMessage(db: Queryable, idOrShort: string, defaultRepo: 
   if (UUID.test(key)) {
     rows = (await db.query(`${MSG_SELECT} WHERE m.id = $1`, [key])).rows;
   } else if (/^[0-9a-f]{4,32}$/.test(key)) {
-    rows = (await db.query(`${MSG_SELECT} WHERE replace(m.id::text, '-', '') LIKE $1 LIMIT 2`, [`${key}%`])).rows;
+    // a hex prefix is a range of uuids: bounds let the primary key index answer instead of scanning every message
+    const h = (pad: string) => { const x = key.padEnd(32, pad); return `${x.slice(0, 8)}-${x.slice(8, 12)}-${x.slice(12, 16)}-${x.slice(16, 20)}-${x.slice(20)}`; };
+    rows = (await db.query(`${MSG_SELECT} WHERE m.id BETWEEN $1::uuid AND $2::uuid ORDER BY m.id LIMIT 2`, [h('0'), h('f')])).rows;
   } else {
     throw new HttpError(404, 'not_found', 'message not found');
   }

@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type http from 'node:http';
 import type { Config } from './config.ts';
 import type { Db } from './db.ts';
+import type { Queryable } from './tasks.ts';
 import { HttpError, type Auth } from './http.ts';
 
 export type { Auth };
@@ -10,7 +11,7 @@ const PREFIX: Record<Kind, string> = { person: 'icp_', agent: 'ica_', machine: '
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
 
 export async function issueToken(
-  db: Db,
+  db: Queryable,
   kind: Kind,
   opts: { login: string; agentId?: string; machineId?: string; ttlHours?: number },
 ): Promise<string> {

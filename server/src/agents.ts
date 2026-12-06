@@ -56,9 +56,13 @@ export async function unbindGoneDeliveries(c: Queryable, agentIds: string[] | nu
     `DELETE FROM deliveries d USING deliveries k
      WHERE d.state = 'pending' AND d.recipient_agent_id IS NULL AND d.recipient_login IS NULL AND d.recipient_task IS NOT NULL
        AND k.state = 'pending' AND k.recipient_agent_id IS NULL AND k.recipient_login IS NULL
-       AND k.message_id = d.message_id AND k.recipient_task = d.recipient_task AND k.id < d.id`,
+       AND k.message_id = d.message_id AND k.recipient_task = d.recipient_task AND k.id < d.id
+       AND ($1::uuid[] IS NULL OR d.recipient_task IN (SELECT task FROM agents WHERE id = ANY($1::uuid[])))`,
+    [agentIds],
   );
-  await bindUnbound(c, null);
+  if (agentIds === null) return bindUnbound(c, null);
+  const tasks = await c.query('SELECT DISTINCT task FROM agents WHERE id = ANY($1::uuid[])', [agentIds]);
+  for (const r of tasks.rows) await bindUnbound(c, r.task);
 }
 
 // Marks agents gone and releases their unclaimed pending deliveries.
@@ -78,7 +82,10 @@ export async function registerAgent(
   if (typeof input.terminal !== 'string' || !input.terminal.trim()) throw new HttpError(400, 'bad_request', 'terminal is required');
   if (typeof input.machineId !== 'string' || !UUID.test(input.machineId)) throw new HttpError(404, 'not_found', 'unknown machine');
   let id = randomUUID();
+  let token = '';
   await db.tx(async (c) => {
+    // two first registrations of one terminal would both find no active row to lock: serialise them per terminal
+    await c.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`agent-terminal:${input.machineId}:${input.terminal}`]);
     const m = await c.query('SELECT 1 FROM machines WHERE id = $1', [input.machineId]);
     if (m.rowCount === 0) throw new HttpError(404, 'not_found', 'unknown machine');
     await ensureTask(c, input.task);
@@ -102,8 +109,9 @@ export async function registerAgent(
     }
     await bindUnbound(c, input.task);
     await onAgentRegistered(c, id, input.task);
+    // in the same transaction: a failure here must not leave an agent that has no token
+    token = await issueToken(c, 'agent', { login: auth.login, agentId: id, ttlHours: 24 });
   });
-  const token = await issueToken(db, 'agent', { login: auth.login, agentId: id, ttlHours: 24 });
   return { id, token, task: input.task };
 }
 
