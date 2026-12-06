@@ -141,7 +141,7 @@ export async function startCard(db: Db, auth: Auth, task: string, machineId: unk
     if (!card.repo || !(await c.query('SELECT 1 FROM machine_repos WHERE machine_id = $1 AND repo = $2', [machine.id, card.repo])).rowCount) {
       throw new HttpError(400, 'bad_request', `machine ${machine.name} has no checkout of ${card.repo}`);
     }
-    await c.query("UPDATE cleanup_jobs SET state = 'failed', error = 'card restarted' WHERE task = $1 AND state = 'pending'", [task]);
+    await c.query("UPDATE cleanup_jobs SET state = 'failed', error = 'card restarted' WHERE task = $1 AND state IN ('pending','taken')", [task]);
     await c.query(
       'INSERT INTO start_jobs(id, task, machine_id, requested_by) VALUES ($1, $2, $3, $4)',
       [randomUUID(), task, machine.id, auth.login],
@@ -158,13 +158,14 @@ export async function startCard(db: Db, auth: Auth, task: string, machineId: unk
   });
 }
 
-export async function archiveCard(db: Db, auth: Auth, task: string, defaultRepo: string | null = null, keep = false): Promise<Card> {
+export async function archiveCard(db: Db, auth: Auth, task: string, defaultRepo: string | null = null, keep = false): Promise<Card & { cleanupQueued: boolean }> {
   return db.tx(async (c) => {
     const card = await lockCard(c, auth, task);
     if (await hasLiveAgent(c, task)) throw new HttpError(409, 'conflict', 'card is running: stop the agent first');
     // a job nobody ran yet must not start an agent on an archived card
     await c.query("UPDATE start_jobs SET state = 'failed', error = 'card archived' WHERE task = $1 AND state IN ('pending','taken')", [task]);
-    if (!keep && card.col !== 'archived' && card.machine_id && card.branch) {
+    const cleanupQueued = !keep && card.col !== 'archived' && !!card.machine_id && !!card.branch;
+    if (cleanupQueued) {
       await c.query(
         'INSERT INTO cleanup_jobs(id, task, machine_id, terminal, agent_id, branch) VALUES ($1, $2, $3, $4, $5, $6)',
         [randomUUID(), task, card.machine_id, card.terminal, card.agent_id, card.branch],
@@ -172,7 +173,7 @@ export async function archiveCard(db: Db, auth: Auth, task: string, defaultRepo:
     }
     await setColumn(c, task, 'archived', card.done_target);
     if (card.col === 'needs_you') await enqueueLabel(c, task, LABEL, false);
-    return loadCard(c, task, defaultRepo);
+    return { ...(await loadCard(c, task, defaultRepo)), cleanupQueued };
   });
 }
 
@@ -278,11 +279,17 @@ export type CleanupInfo = { id: string; task: string; repo: string; number: numb
 
 export async function machineCleanups(db: Db, machineId: string): Promise<CleanupInfo[]> {
   await db.query("UPDATE cleanup_jobs SET state = 'pending', taken_at = NULL WHERE state = 'taken' AND taken_at < now() - make_interval(mins => $1)", [JOB_TIMEOUT_MINUTES]);
+  // a card that is no longer archived was restarted: its old worktree and terminal belong to the new run
+  await db.query(
+    `UPDATE cleanup_jobs SET state = 'failed', error = 'card restarted'
+     WHERE machine_id = $1 AND state = 'pending' AND task IN (SELECT task FROM cards WHERE col <> 'archived')`,
+    [machineId],
+  );
   const r = await db.query(
     `UPDATE cleanup_jobs j SET state = 'taken', taken_at = now()
-     FROM tasks t
+     FROM tasks t, cards cd
      WHERE j.id IN (SELECT id FROM cleanup_jobs WHERE machine_id = $1 AND state = 'pending' ORDER BY created_at, id FOR UPDATE SKIP LOCKED)
-       AND t.id = j.task
+       AND t.id = j.task AND cd.task = j.task AND cd.col = 'archived'
      RETURNING j.id, j.created_at, j.task, j.terminal, j.agent_id, j.branch, t.repo, t.issue_number`,
     [machineId],
   );

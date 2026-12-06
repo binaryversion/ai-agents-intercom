@@ -86,16 +86,18 @@ test('cleanup leaves a terminal labelled for another agent', async () => {
   assert.equal((await cli(['wake'])).code, 0);
   assert.equal(hc.state().kills, undefined);
   assert.equal(hc.state().terminals.length, 1);
-  assert.equal((await card()).warning, `cleanup: left: ${terminal} belongs to another agent`);
+  assert.equal((await card()).warning, `cleanup: left: ${terminal} is not this card's terminal`);
 });
 
 test('cleanup leaves a terminal that still runs the harness', async () => {
   const { terminal } = await startAndArchive();
-  assert.equal((await cli(['wake'])).code, 0);
+  const w = await cli(['wake']);
+  assert.equal(w.code, 0);
   assert.equal(hc.state().kills, undefined);
   assert.equal(hc.state().terminals.length, 1);
-  assert.equal((await card()).warning, `cleanup: left: ${terminal} still runs claude-code`);
-  assert.equal(fs.existsSync(wt()), false); // the worktree part is independent
+  assert.equal(fs.existsSync(wt()), true); // in use: the worktree is not touched
+  assert.match(w.stderr, /worktree left: in use by/);
+  assert.equal((await card()).warning, `cleanup: left: ${terminal} still runs claude-code; left: in use by ${terminal}`);
 });
 
 test('cleanup of a terminal that is already gone reports gone', async () => {
@@ -132,7 +134,7 @@ test('cleanup runs before a start job in the same pass', async () => {
   // an old worktree exists; a cleanup for it is pending and the card has a new start job
   execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', '-b', 'issue-142', wt()]);
   await startCard();
-  await app.db.query("UPDATE cards SET machine_id = (SELECT id FROM machines LIMIT 1) WHERE task = $1", [TASK]);
+  await app.db.query("UPDATE cards SET col = 'archived', machine_id = (SELECT id FROM machines LIMIT 1) WHERE task = $1", [TASK]);
   await app.db.query("INSERT INTO cleanup_jobs(id, task, machine_id, branch) SELECT gen_random_uuid(), $1, id, 'issue-142' FROM machines", [TASK]);
   const w = await cli(['wake']);
   assert.equal(w.code, 0, w.stderr);
@@ -159,4 +161,73 @@ test('a failed cleanup ack is resent on the next pass', async () => {
   assert.equal((await cleanup()).state, 'done');
   assert.equal(fs.existsSync(path.join(h.dir, 'unacked-cleanups.json')), false);
   assert.deepEqual(hc.state().rms, [terminal]); // removed once, not again
+});
+
+test('cleanup removes an unlabelled terminal that has the card\'s name and worktree', async () => {
+  const { terminal } = await startAndArchive();
+  hc.update((s) => { const t = s.terminals.find((x) => x.address === terminal); t.agent = 'bash'; t.labels = {}; });
+  assert.equal(hc.terminal(terminal).name, 'issue-142');
+  assert.equal(hc.terminal(terminal).cwd, wt());
+  assert.equal((await cli(['wake'])).code, 0);
+  assert.deepEqual(hc.state().rms, [terminal]);
+  assert.equal((await card()).warning, null);
+});
+
+test('cleanup leaves an unlabelled terminal with another name or cwd', async () => {
+  const { terminal } = await startAndArchive();
+  hc.update((s) => { const t = s.terminals.find((x) => x.address === terminal); t.agent = 'bash'; t.labels = {}; t.name = 'mine'; });
+  assert.equal((await cli(['wake'])).code, 0);
+  assert.equal(hc.state().rms, undefined);
+  assert.equal((await card()).warning, `cleanup: left: ${terminal} is not this card's terminal`);
+});
+
+test('cleanup leaves a worktree with ignored files that may matter, removes one with only build output', async () => {
+  const { terminal } = await startAndArchive();
+  hc.update((s) => { s.terminals.find((t) => t.address === terminal).agent = 'bash'; });
+  fs.writeFileSync(path.join(wt(), '.gitignore'), '.env.local\nnode_modules/\n');
+  execFileSync('git', ['-C', wt(), 'add', '.gitignore']);
+  execFileSync('git', ['-C', wt(), '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'ignore']);
+  fs.writeFileSync(path.join(wt(), '.env.local'), 'SECRET=1');
+  fs.mkdirSync(path.join(wt(), 'node_modules'));
+  fs.writeFileSync(path.join(wt(), 'node_modules', 'x.js'), '1');
+  assert.equal((await cli(['wake'])).code, 0);
+  assert.equal(fs.existsSync(path.join(wt(), '.env.local')), true);
+  assert.equal((await card()).warning, 'cleanup: left: ignored files present (.env.local)');
+});
+
+test('cleanup removes a worktree whose only ignored files are build output', async () => {
+  const { terminal } = await startAndArchive();
+  hc.update((s) => { s.terminals.find((t) => t.address === terminal).agent = 'bash'; });
+  fs.writeFileSync(path.join(wt(), '.gitignore'), 'node_modules/\n');
+  execFileSync('git', ['-C', wt(), 'add', '.gitignore']);
+  execFileSync('git', ['-C', wt(), '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'ignore']);
+  fs.mkdirSync(path.join(wt(), 'node_modules'));
+  fs.writeFileSync(path.join(wt(), 'node_modules', 'x.js'), '1');
+  assert.equal((await cli(['wake'])).code, 0);
+  assert.equal(fs.existsSync(wt()), false);
+  assert.equal((await card()).warning, null);
+});
+
+test('cleanup reports a failed hc rm', async () => {
+  const { terminal } = await startAndArchive();
+  hc.update((s) => { s.terminals.find((t) => t.address === terminal).agent = 'bash'; s.rmFails = true; });
+  assert.equal((await cli(['wake'])).code, 0);
+  assert.match((await card()).warning, /^cleanup: left: hc rm failed: rm failed/);
+});
+
+test('left texts show the home folder as ~', async () => {
+  const { terminal } = await startAndArchive();
+  hc.update((s) => { s.terminals.find((t) => t.address === terminal).agent = 'bash'; });
+  fs.writeFileSync(path.join(wt(), 'scratch.txt'), 'unsaved');
+  assert.equal((await cli(['wake'], { HOME: h.dir })).code, 0);
+  const warning = (await card()).warning;
+  assert.match(warning, /left: fatal: '~\/app-worktrees\/issue-142'/);
+  assert.equal(warning.includes(h.dir), false);
+});
+
+test('archiving an archived card prints no cleanup line', async () => {
+  await startAndArchive();
+  const again = await cli(['archive', '#142']);
+  assert.equal(again.code, 0, again.stderr);
+  assert.doesNotMatch(again.stdout, /cleanup queued/);
 });

@@ -512,7 +512,7 @@ cmd('archive', async ({ pos, flags }) => {
   const who = personIdentity(flags);
   const card = await api('POST', `/cards/${taskPath(pos[0])}/archive`, flags.keep ? { keep: true } : {}, who.token);
   printCard(flags, card);
-  if (!flags.json && card.machine && !flags.keep) out(`cleanup queued on ${card.machine.name}`);
+  if (!flags.json && card.cleanupQueued) out(`cleanup queued on ${card.machine.name}`);
 });
 
 // ---------- waker ----------
@@ -793,36 +793,53 @@ async function startJobs(machine) {
 
 // ---------- cleanup jobs ----------
 
-/** Removes an archived card's terminal when it is the job's agent's and no longer runs a harness. Never forces. */
-function cleanTerminal(job) {
+const tilde = (text) => text.split(os.homedir()).join('~');
+const IGNORED_OK = new Set(['node_modules', 'dist', 'build', '.next', 'target', '__pycache__', '.venv', 'coverage']);
+
+/**
+ * Removes an archived card's terminal when it is the card's and no longer runs a harness. Never forces.
+ * The card's: labelled with the job's agent, or unlabelled (a SessionEnd hook clears the label) and named and
+ * placed as runJob made it.
+ */
+function cleanTerminal(job, repoDir) {
   if (!job.terminal) return 'gone';
   const g = hc(['get', job.terminal, '--json']);
   if (g.code !== 0) return 'gone';
-  if (g.json?.labels?.['intercom.agent'] !== job.agentId) return `left: ${job.terminal} belongs to another agent`;
+  const label = g.json?.labels?.['intercom.agent'];
+  const unlabelledOurs = !label && repoDir && g.json?.name === `issue-${job.number}`.slice(0, 32) && g.json?.cwd === worktreePath(repoDir, job.number);
+  if (label !== job.agentId && !unlabelledOurs) return `left: ${job.terminal} is not this card's terminal`;
+  let program = g.json?.status?.app;
   if (g.json?.state !== 'finished') {
-    const ls = hc(['ls', '--json']);
-    const program = g.json?.status?.app ?? ls.json?.terminals?.find((t) => t.address === job.terminal)?.agent;
+    program ??= hc(['ls', '--json']).json?.terminals?.find((t) => t.address === job.terminal)?.agent;
     if (!isShell(program)) return `left: ${job.terminal} still runs ${program ?? 'a program'}`;
   }
   hc(['kill', job.terminal]);
-  hc(['rm', job.terminal]);
+  const rm = hc(['rm', job.terminal]);
+  if (rm.code !== 0) return `left: hc rm failed: ${rm.detail}`;
   if (readJson(agentFile(job.terminal))?.agentId === job.agentId) fs.rmSync(agentFile(job.terminal), { force: true });
   return 'removed';
 }
 
 /** Removes the card's worktree with a plain `git worktree remove` (it refuses a dirty one); the branch stays. */
-function cleanWorktree(job) {
-  const repoDir = readRepos()[job.repo];
+function cleanWorktree(job, repoDir) {
   if (!repoDir) return 'gone';
   const wt = worktreePath(repoDir, job.number);
   if (!fs.existsSync(wt)) return 'gone';
+  // git removes ignored files without asking; keep the worktree when they may be someone's (.env.local, ...)
+  const ign = git(wt, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory']);
+  const precious = ign.status === 0 ? ign.stdout.split('\n').filter(Boolean).find((f) => !IGNORED_OK.has(f.split('/')[0])) : null;
+  if (precious) return `left: ignored files present (${precious})`;
   const r = git(repoDir, ['worktree', 'remove', wt]);
   git(repoDir, ['worktree', 'prune']);
   return r.status === 0 ? 'removed' : `left: ${(r.stderr || r.stdout || 'git worktree remove failed').trim().split('\n')[0]}`;
 }
 
 async function runCleanup(machine, job) {
-  return { terminal: cleanTerminal(job), worktree: cleanWorktree(job) };
+  const repoDir = readRepos()[job.repo];
+  const terminal = cleanTerminal(job, repoDir);
+  const worktree = / still runs /.test(terminal) ? `left: in use by ${job.terminal}` : cleanWorktree(job, repoDir);
+  const t = (v) => (v.startsWith('left: ') ? tilde(v) : v);
+  return { terminal: t(terminal), worktree: t(worktree) };
 }
 
 const unackedCleanupsFile = () => path.join(home(), 'unacked-cleanups.json');

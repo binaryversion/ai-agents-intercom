@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Fake `hc` for tests. State lives in the JSON file named by FAKE_HC_STATE:
 // { terminals: [{ address, agent, status, labels, sendFails? }], sends: [{ terminal, text, if }] }
-// Supports: run --bg --json (records runs, adds a terminal; runFails; runFinishes {exit_code,text} makes it finished at once), read <t> --json, kill, rm, ls --json, get <t> --json, label <t> k=v..., send [--if idle] [--json] <t> <text>.
+// Supports: run --bg --json (records runs, adds a terminal; runFails; runFinishes {exit_code,text} makes it finished at once; rmFails makes rm fail), read <t> --json, kill, rm, ls --json, get <t> --json, label <t> k=v..., send [--if idle] [--json] <t> <text>.
 // Statuses as real hc: idle, working, done (turn ended, waiting for input), blocked, error; plain send refuses blocked.
 import fs from 'node:fs';
 
@@ -37,7 +37,7 @@ state.sends ??= [];
 const find = (t) => state.terminals.find((x) => x.address === t);
 
 if (cmd === 'ls') {
-  const terminals = state.terminals.map((t) => ({ address: t.address, agent: t.agent, state: 'live', status: t.status ?? null }));
+  const terminals = state.terminals.map((t) => ({ address: t.address, agent: t.agent, name: t.name ?? null, cwd: t.cwd ?? null, state: 'live', status: t.status ?? null }));
   process.stdout.write(JSON.stringify({ hidden_finished: 0, terminals }) + '\n');
 } else if (cmd === 'get') {
   const t = find(pos[0]);
@@ -45,7 +45,7 @@ if (cmd === 'ls') {
   // like real hc: `get` gives the status as an object, `ls` as a string
   const status = t.status ? { app: t.agent, state: t.status } : null;
   const fin = t.finished ? { exit_code: t.finished.exit_code } : {};
-  process.stdout.write(JSON.stringify({ address: t.address, state: t.finished ? 'finished' : 'live', status, labels: t.labels ?? {}, ...fin }) + '\n');
+  process.stdout.write(JSON.stringify({ address: t.address, name: t.name ?? null, cwd: t.cwd ?? null, state: t.finished ? 'finished' : 'live', status, labels: t.labels ?? {}, ...fin }) + '\n');
 } else if (cmd === 'read') {
   const t = find(pos[0]);
   if (!t) fail(1, 'not_found', `no terminal ${pos[0]}`);
@@ -79,11 +79,12 @@ if (cmd === 'ls') {
   const n = state.terminals.reduce((m, t) => Math.max(m, Number(t.address.slice(1)) || 0), 100) + 1;
   // like hc, report the program `env VAR=x prog` runs, not env
   const program = (runCmd[0] === 'env' ? runCmd.find((w, i) => i > 0 && !w.includes('=')) : runCmd[0])?.split('/').pop();
-  state.terminals.push({ address: `t${n}`, agent: program === 'claude' ? 'claude-code' : program, status: 'idle', labels: {}, ...(finished ? { finished } : {}) });
+  state.terminals.push({ address: `t${n}`, agent: program === 'claude' ? 'claude-code' : program, status: 'idle', labels: {}, name: opts.name ?? null, cwd: opts.cwd ?? null, ...(finished ? { finished } : {}) });
   save(state);
   process.stdout.write(JSON.stringify({ address: `t${n}` }) + '\n');
 } else if (cmd === 'kill' || cmd === 'rm') {
   if (!find(pos[0])) fail(1, 'not_found', `no terminal ${pos[0]}`);
+  if (cmd === 'rm' && state.rmFails) fail(1, 'failed', 'rm failed');
   (state[cmd === 'kill' ? 'kills' : 'rms'] ??= []).push(pos[0]);
   if (cmd === 'rm') state.terminals = state.terminals.filter((x) => x.address !== pos[0]);
   save(state);
