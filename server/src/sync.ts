@@ -12,7 +12,10 @@ const SYSTEM: Auth = { kind: 'person', login: 'intercom' };
 const LOCK_KEY = 727275;
 const LIVE: Column[] = ['running', 'needs_you'];
 
-type Notice = { to: string; task: string; key: string; body: string };
+type Notice = { to: string; task: string; key: string; body: string; tries?: number };
+
+/** A notice whose delivery fails this many times (a poll tries twice) (not a 404) is dropped, so one bad notice cannot be retried for ever. */
+export const NOTICE_MAX_TRIES = 10;
 
 // Server-originated notices go through sendMessage as sender `intercom`; the clientId is derived from the
 // change that caused the notice, so a repeated poll cannot send it twice.
@@ -31,19 +34,31 @@ async function drain(db: Db): Promise<void> {
   const r = await db.query("SELECT value FROM sync_state WHERE key = 'notices'");
   const pending: Notice[] = r.rows[0]?.value ?? [];
   const sent = new Set<string>();
+  const failed = new Set<string>();
   for (const n of pending) {
     try {
       await sendMessage(db, SYSTEM, { clientId: `sync:${n.key}`, to: n.to, kind: 'status', body: n.body, task: n.task });
       sent.add(n.key);
     } catch (e) {
       if (e instanceof HttpError && e.status === 404) sent.add(n.key); // the person is not registered here
-      else console.error('sync notice failed, will retry', (e as Error).message);
+      else {
+        failed.add(n.key);
+        console.error('sync notice failed, will retry', (e as Error).message);
+      }
     }
   }
-  if (sent.size === 0) return;
+  if (sent.size === 0 && failed.size === 0) return;
   await db.tx(async (c) => {
     const cur = (await c.query("SELECT value FROM sync_state WHERE key = 'notices' FOR UPDATE")).rows[0]?.value ?? [];
-    await c.query("UPDATE sync_state SET value = $1::jsonb WHERE key = 'notices'", [JSON.stringify(cur.filter((n: Notice) => !sent.has(n.key)))]);
+    const next = (cur as Notice[])
+      .filter((n) => !sent.has(n.key))
+      .map((n) => (failed.has(n.key) ? { ...n, tries: (n.tries ?? 0) + 1 } : n))
+      .filter((n) => {
+        if ((n.tries ?? 0) < NOTICE_MAX_TRIES) return true;
+        console.error(`sync notice to ${n.to} dropped after ${NOTICE_MAX_TRIES} failed tries`);
+        return false;
+      });
+    await c.query("UPDATE sync_state SET value = $1::jsonb WHERE key = 'notices'", [JSON.stringify(next)]);
   });
 }
 
@@ -97,6 +112,7 @@ async function applyItem(db: Db, item: ProjectItem): Promise<boolean> {
     const restored = cur === 'archived' && item.state === 'open' && item.assignees.length > 0 && ((t.assignees as string[]).length === 0 || !t.in_project);
     let next = columnFromGithub(restored ? null : cur, { status: item.status, state: item.state }, prevState);
     // a board change not yet written to GitHub wins over the stale Status; closing and reopening still apply
+    // Done (and closing) are exempt on purpose: finished on GitHub wins over a board change still waiting to be written
     const finished = item.state === 'closed' || item.status === 'Done';
     const reopened = prevState === 'closed' && item.state === 'open';
     if (!finished && !reopened && !restored && (await c.query("SELECT 1 FROM outbox WHERE task = $1 AND op = 'set_status' AND state = 'pending' LIMIT 1", [task])).rowCount) {
@@ -139,10 +155,13 @@ export async function syncOnce(db: Db, gh: Github, _config?: Config): Promise<{ 
       [seen],
     )).rows;
     const notices: Notice[] = [];
+    rows.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)); // lock the cards in one order, as other transactions do
     for (const t of rows) {
       const card = (await c.query('SELECT col FROM cards WHERE task = $1 FOR UPDATE', [t.id])).rows[0];
       if (!card) continue;
       if (LIVE.includes(card.col)) {
+        // Date.now() on purpose: the same task can be removed, re-added and removed again, and each removal must notify
+        // (the key is computed once and queued in this transaction, so one removal can never notify twice)
         const key = `${t.id}:removed:${Date.now()}`;
         const body = `${t.repo}#${t.issue_number} was removed from the GitHub Project. Its card stays ${card.col === 'running' ? 'running' : 'needs you'}; you were not stopped.`;
         notices.push({ to: `task:${t.id}`, task: t.id, key: `${key}:t`, body });

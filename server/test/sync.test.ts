@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { startTestApp, resetDb, testKeyPair } from './helpers.ts';
 import { createGithub, type GhError } from '../src/github.ts';
-import { syncOnce, startSync, backoffMs } from '../src/sync.ts';
+import { syncOnce, startSync, backoffMs, NOTICE_MAX_TRIES } from '../src/sync.ts';
 
 let t: Awaited<ReturnType<typeof startTestApp>>;
 let gh: ReturnType<typeof createGithub>;
@@ -348,4 +348,28 @@ test('sync: every assignee removed from a running card tells each of them once a
     assert.match(m[0].body, /unassigned/);
   }
   assert.equal((await msgs(`task:${ID(1)}`)).length, 2);
+});
+
+test('sync: a notice that keeps failing is dropped after a bounded number of polls', async () => {
+  await runningCard(1, ['ana', 'bo']);
+  await t.db.query(`CREATE FUNCTION boom() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected'; END $$`);
+  await t.db.query("CREATE TRIGGER boom BEFORE INSERT ON messages FOR EACH ROW WHEN (NEW.to_addr = 'person:ana') EXECUTE FUNCTION boom()");
+  const queued = async () => ((await t.db.query("SELECT value FROM sync_state WHERE key = 'notices'")).rows[0]?.value ?? []).length;
+  const log = console.error;
+  console.error = () => {};
+  try {
+    t.github.setIssue(REPO, 1, { assignees: ['bo'] });
+    await sync();
+    assert.equal(await queued(), 1);
+    let polls = 1;
+    while ((await queued()) > 0 && polls <= NOTICE_MAX_TRIES) { await sync(); polls++; } // each poll tries it up to twice
+    assert.equal(await queued(), 0);
+    assert.ok(polls <= NOTICE_MAX_TRIES, `dropped after ${polls} polls`);
+  } finally {
+    console.error = log;
+    await t.db.query('DROP TRIGGER boom ON messages');
+    await t.db.query('DROP FUNCTION boom()');
+  }
+  await sync();
+  assert.equal((await msgs('person:ana')).length, 0);
 });
