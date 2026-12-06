@@ -910,8 +910,14 @@ async function runCleanup(machine, job) {
   const terminal = cleanTerminal(job, repoDir);
   // belt and braces: any terminal other than the job's own (cleanTerminal judged that one) whose cwd is the worktree keeps it
   const wtDir = repoDir ? worktreePath(repoDir, job.number) : null;
-  const user = wtDir ? hc(['ls', '--json']).json?.terminals?.find((t) => t.cwd && t.address !== job.terminal && path.resolve(t.cwd) === wtDir)?.address : null;
+  const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+  const ls = wtDir ? hc(['ls', '--json']) : null;
+  const listed = ls && ls.code === 0 && Array.isArray(ls.json?.terminals);
+  const wtReal = wtDir ? real(wtDir) : null;
+  const inside = (cwd) => { const c = real(cwd); return c === wtReal || c.startsWith(wtReal + path.sep); };
+  const user = listed ? ls.json.terminals.find((t) => t.cwd && t.address !== job.terminal && inside(t.cwd))?.address : null;
   const worktree = / still runs /.test(terminal) ? `left: in use by ${job.terminal}`
+    : wtDir && !listed ? 'left: cannot list terminals'
     : user ? `left: in use by ${user}`
     : cleanWorktree(job, repoDir);
   const t = (v) => (v.startsWith('left: ') ? tilde(v) : v);

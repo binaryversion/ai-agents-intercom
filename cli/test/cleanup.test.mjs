@@ -234,6 +234,26 @@ test('archiving an archived card prints no cleanup line', async () => {
   assert.doesNotMatch(again.stdout, /cleanup queued/);
 });
 
+test('cleanup keeps the worktree when another terminal works in a folder inside it', async () => {
+  const { terminal } = await startAndArchive();
+  fs.mkdirSync(path.join(wt(), 'sub'));
+  hc.update((s) => {
+    s.terminals.find((t) => t.address === terminal).finished = { exit_code: 0 };
+    s.terminals.push({ address: 't78', agent: 'zsh', status: 'idle', labels: {}, name: 'other', cwd: path.join(wt(), 'sub') });
+  });
+  assert.equal((await cli(['wake'])).code, 0);
+  assert.equal(fs.existsSync(wt()), true);
+  assert.match((await card()).warning, /in use by t78/);
+});
+
+test('cleanup keeps the worktree when the terminal list cannot be read', async () => {
+  const { terminal } = await startAndArchive();
+  hc.update((s) => { s.terminals.find((t) => t.address === terminal).finished = { exit_code: 0 }; s.lsFailsOnce = true; });
+  assert.equal((await cli(['wake'])).code, 0);
+  assert.equal(fs.existsSync(wt()), true);
+  assert.match((await card()).warning, /left: cannot list terminals/);
+});
+
 test('cleanup keeps the worktree when another terminal has it as its cwd', async () => {
   const { terminal } = await startAndArchive();
   hc.update((s) => {

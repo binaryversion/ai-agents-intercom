@@ -214,12 +214,14 @@ export function startSync(db: Db, gh: Github, config: Config): { stop(): void } 
   // The lock lives on its own connection, so it is released if this process dies.
   const hasLock = async (): Promise<boolean> => {
     if (lock) return true;
+    if (stopped) return false;
     const cl = new pg.Client({ connectionString: config.databaseUrl });
     cl.on('error', () => { if (lock === cl) lock = null; });
     try {
       await cl.connect();
       const ok = (await cl.query('SELECT pg_try_advisory_lock($1) AS ok', [LOCK_KEY])).rows[0].ok;
-      if (!ok) { await cl.end(); return false; }
+      // stop() may have run while this connected: then nobody would ever release this lock
+      if (!ok || stopped) { await cl.end(); return false; }
       lock = cl;
       return true;
     } catch (e) {
