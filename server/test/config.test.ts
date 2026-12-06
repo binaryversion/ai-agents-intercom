@@ -97,3 +97,11 @@ test('config: project number must be a whole number', () => {
     assert.throws(() => loadConfig({ ...base, ...project, INTERCOM_GITHUB_BOT_TOKEN: 'tok', INTERCOM_GITHUB_PROJECT_NUMBER: bad }), /INTERCOM_GITHUB_PROJECT_NUMBER must be a positive integer/);
   }
 });
+
+test('compose: every INTERCOM_ variable the server reads is passed through by deploy/compose.yml', () => {
+  const src = fs.readFileSync(new URL('../src/config.ts', import.meta.url), 'utf8');
+  const compose = fs.readFileSync(new URL('../../deploy/compose.yml', import.meta.url), 'utf8');
+  const names = [...new Set([...src.matchAll(/\b(INTERCOM_[A-Z_]+)\b/g)].map((m) => m[1]))];
+  assert.ok(names.length > 5);
+  for (const n of names) assert.match(compose, new RegExp(`^\\s+${n}:`, 'm'), `${n} is read by config.ts but not set in deploy/compose.yml`);
+});

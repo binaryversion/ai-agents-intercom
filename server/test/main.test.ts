@@ -13,13 +13,16 @@ const syncEnv = { INTERCOM_GITHUB_BOT_TOKEN: 't', INTERCOM_GITHUB_PROJECT_OWNER:
 function run(env: Record<string, string>) {
   const started: string[] = [];
   const stopped: string[] = [];
-  const mk = (name: string) => () => { started.push(name); return { stop() { stopped.push(name); } }; };
-  const app = { db: {} } as never;
-  const bg = startBackground(app, loadConfig(env), {
+  const args: Record<string, unknown[]> = {};
+  const mk = (name: string) => (...a: unknown[]) => { started.push(name); args[name] = a; return { stop() { stopped.push(name); } }; };
+  const db = { marker: 'db' };
+  const config = loadConfig(env);
+  const app = { db } as never;
+  const bg = startBackground(app, config, {
     fetch: (async () => new Response('{}')) as typeof fetch, log() {},
     startSweep: mk('sweep') as never, startSync: mk('sync') as never, startOutbox: mk('outbox') as never,
   });
-  return { started, stopped, bg };
+  return { started, stopped, bg, args, db, config };
 }
 
 test('main: sync loops start only when sync is configured', () => {
@@ -30,6 +33,13 @@ test('main: sync loops start only when sync is configured', () => {
 
   const on = run({ ...base, ...syncEnv });
   assert.deepEqual(on.started, ['sweep', 'sync', 'outbox']);
+  // each loop gets the app's database; sync and outbox share one GitHub client; sweep and sync get the config
+  assert.deepEqual(on.args.sweep, [on.db, on.config]);
+  assert.equal(on.args.sync[0], on.db);
+  assert.equal(on.args.sync[2], on.config);
+  assert.equal(on.args.outbox[0], on.db);
+  assert.equal(on.args.outbox[1], on.args.sync[1]);
+  assert.equal(typeof (on.args.sync[1] as { projectItems: unknown }).projectItems, 'function');
   on.bg.stop();
   assert.deepEqual(on.stopped, ['sweep', 'sync', 'outbox']);
 });
