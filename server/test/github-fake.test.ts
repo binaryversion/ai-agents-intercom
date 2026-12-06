@@ -1,10 +1,15 @@
-import { test, before, after } from 'node:test';
+import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { FakeGithub } from './helpers.ts';
 
 let gh: FakeGithub;
-before(async () => { gh = new FakeGithub(); await gh.start(); });
-after(async () => { await gh.close(); });
+// a fresh fake per test: no test depends on what an earlier one left behind
+beforeEach(async () => {
+  gh = new FakeGithub(); await gh.start();
+  gh.addIssue({ repo: 'acme/app', number: 1, title: 'One', body: 'b1', assignees: ['ana'], status: 'Ready', priority: 'P1', size: 'M' });
+  gh.addIssue({ repo: 'acme/app', number: 2, title: 'Two', body: '', assignees: [] });
+});
+afterEach(async () => { await gh.close(); });
 
 const PROJECT_ITEMS = 'query ProjectItems($login: String!, $number: Int!, $cursor: String) { repositoryOwner(login: $login) { ... } }';
 
@@ -17,8 +22,6 @@ function gql(query: string, variables: unknown, token = gh.botToken) {
 }
 
 test('fake github: project query returns added issues with Status field values', async () => {
-  gh.addIssue({ repo: 'acme/app', number: 1, title: 'One', body: 'b1', assignees: ['ana'], status: 'Ready', priority: 'P1', size: 'M' });
-  gh.addIssue({ repo: 'acme/app', number: 2, title: 'Two', body: '', assignees: [] });
   const res = await gql(PROJECT_ITEMS, { login: 'acme', number: 1, cursor: null });
   assert.equal(res.status, 200);
   const j: any = await res.json();
@@ -104,4 +107,11 @@ test('fake github: comments, labels and issue patch over REST', async () => {
   await rest('PATCH', '/repos/acme/app/issues/1', { body: 'new body' });
   assert.equal(gh.issue('acme/app', 1)!.body, 'new body');
   assert.equal((await rest('GET', '/repos/acme/app/issues/1/comments', undefined, 'bad')).status, 401);
+});
+
+test('fake github: a label put on an issue is created in the repo when missing', async () => {
+  await rest('POST', '/repos/acme/app/issues/1/labels', { labels: ['bug'] });
+  const all: any = await (await rest('GET', '/repos/acme/app/labels')).json();
+  assert.deepEqual(all.map((x: any) => x.name), ['bug']);
+  assert.equal((await rest('POST', '/repos/acme/app/labels', { name: 'bug', color: 'f97316' })).status, 422);
 });

@@ -307,7 +307,11 @@ export class FakeGithub {
       return json(201, { id: c.id, body: c.body, created_at: c.createdAt });
     }
     if (sub === '/labels' && method === 'POST') {
-      for (const l of body.labels ?? []) if (!issue.labels.includes(l)) issue.labels.push(l);
+      for (const l of body.labels ?? []) {
+        if (!issue.labels.includes(l)) issue.labels.push(l);
+        // like GitHub: a label that does not exist yet is created (default color) when first put on an issue
+        this.repoLabels.set(issue.repo, (this.repoLabels.get(issue.repo) ?? new Set<string>()).add(l));
+      }
       return json(200, issue.labels.map((name) => ({ name })));
     }
     if (sub === '/labels/:name' && method === 'DELETE') {
