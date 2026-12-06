@@ -238,6 +238,13 @@ A new GitHub Project has a Status field with the options **Todo, In Progress, Do
 rename `In Progress` to `In progress`, add `Ready` and `In review`, and keep `Done`. Put them in that order if you like.
 Renaming keeps the items that already have the option. Run the check again: `status options: ok`.
 
+## Archive cleanup
+
+Archiving a started card queues a cleanup on its machine: the terminal and a clean worktree are removed, never a running
+harness, and the branch stays. If the archive happens while a machine is still starting the card's agent, the machine's
+late "started" answer queues the cleanup. If that answer says the start failed, or the job expires, no cleanup is queued
+for a worktree the start may have created; remove it by hand (`git worktree remove`).
+
 ## Tokens
 
 - Person tokens (from `intercom login`) last 90 days; then run `intercom login` again on that computer.

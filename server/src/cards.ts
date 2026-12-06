@@ -304,7 +304,7 @@ export async function ackJob(db: Db, machineId: string, jobId: string, result: {
     // moves a job back to pending. Refused rather than trusted, since this ack would start a card nobody handed out.
     if (ok && cur.state === 'pending') throw new HttpError(409, 'conflict', 'job was not handed out to this machine yet');
     if (ok) {
-      const agent = (await c.query('SELECT 1 FROM agents WHERE id = $1 AND machine_id = $2', [result.agentId, machineId])).rowCount;
+      const agent = (await c.query('SELECT 1 FROM agents WHERE id = $1 AND machine_id = $2 AND task = $3', [result.agentId, machineId, job.task])).rowCount;
       if (!agent) throw new HttpError(400, 'bad_request', 'agentId is not registered on this machine');
       await c.query("UPDATE start_jobs SET state = 'done', terminal = $2 WHERE id = $1", [jobId, result.terminal]);
       await c.query('UPDATE cards SET terminal = $2, agent_id = $3, updated_at = now() WHERE task = $1', [job.task, result.terminal, result.agentId]);
@@ -321,11 +321,14 @@ export type CleanupInfo = { id: string; task: string; repo: string; number: numb
 export async function machineCleanups(db: Db, machineId: string): Promise<CleanupInfo[]> {
   await db.query("UPDATE cleanup_jobs SET state = 'pending', taken_at = NULL WHERE state = 'taken' AND taken_at < now() - make_interval(mins => $1)", [JOB_TIMEOUT_MINUTES]);
   // a start job created after the cleanup job is a restart: the old worktree and terminal belong to the new run.
+  // Another active agent on the task (the card was restored and used) also cancels it; the orphan job's own agent does not.
   // (A card that is merely not archived any more, e.g. restored by a reassignment, keeps its cleanup.)
   await db.query(
-    `UPDATE cleanup_jobs cj SET state = 'failed', error = 'card restarted'
+    `UPDATE cleanup_jobs cj SET state = 'failed',
+       error = CASE WHEN EXISTS (SELECT 1 FROM start_jobs sj WHERE sj.task = cj.task AND sj.created_at > cj.created_at) THEN 'card restarted' ELSE 'card in use' END
      WHERE cj.machine_id = $1 AND cj.state = 'pending'
-       AND EXISTS (SELECT 1 FROM start_jobs sj WHERE sj.task = cj.task AND sj.created_at > cj.created_at)`,
+       AND (EXISTS (SELECT 1 FROM start_jobs sj WHERE sj.task = cj.task AND sj.created_at > cj.created_at)
+            OR EXISTS (SELECT 1 FROM agents a WHERE a.task = cj.task AND a.state = 'active' AND a.id IS DISTINCT FROM cj.agent_id))`,
     [machineId],
   );
   const r = await db.query(

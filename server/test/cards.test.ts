@@ -536,3 +536,30 @@ test('cleanup: a card restored by reassignment keeps its pending cleanup, which 
   assert.equal(jobs[0].task, ID(1));
   assert.deepEqual(await rows('SELECT state FROM cleanup_jobs'), [{ state: 'taken' }]);
 });
+
+test('cleanup: a restored card with another active agent has its pending cleanup failed, not handed out', async () => {
+  await startedCard(1);
+  await archive(1);
+  t.github.setIssue(REPO, 1, { assignees: ['bob'] });
+  await syncOnce(t.db, gh, t.config);
+  assert.equal((await card()).col, 'todo');
+  await post('/agents', { task: ID(1), machineId, terminal: 't9', harness: 'claude-code' }, ana); // someone works on it again
+  assert.deepEqual(await cleanups(), []);
+  assert.deepEqual(await rows('SELECT state, error FROM cleanup_jobs'), [{ state: 'failed', error: 'card in use' }]);
+});
+
+test('cleanup: the orphan job\'s own active agent does not cancel it', async () => {
+  const job = await takenJob();
+  await archive(1);
+  const reg = await lateAgent();
+  await post(`/jobs/${job.id}/ack`, { ok: true, terminal: 't7', agentId: reg.id }, machineTok);
+  assert.equal((await cleanups()).length, 1);
+});
+
+test('jobs: an ok ack naming an agent of another task is refused', async () => {
+  await seed(2);
+  const job = await takenJob();
+  const other = (await (await post('/agents', { task: ID(2), machineId, terminal: 't8', harness: 'claude-code' }, ana)).json()) as any;
+  assert.equal((await post(`/jobs/${job.id}/ack`, { ok: true, terminal: 't8', agentId: other.id }, machineTok)).status, 400);
+  assert.equal((await rows('SELECT state FROM start_jobs'))[0].state, 'taken');
+});

@@ -233,3 +233,15 @@ test('archiving an archived card prints no cleanup line', async () => {
   assert.equal(again.code, 0, again.stderr);
   assert.doesNotMatch(again.stdout, /cleanup queued/);
 });
+
+test('cleanup keeps the worktree when another terminal has it as its cwd', async () => {
+  const { terminal } = await startAndArchive();
+  hc.update((s) => {
+    s.terminals.find((t) => t.address === terminal).finished = { exit_code: 0 };
+    s.terminals.push({ address: 't77', agent: 'zsh', status: 'idle', labels: {}, name: 'other', cwd: wt() });
+  });
+  const w = await cli(['wake']);
+  assert.equal(w.code, 0, w.stderr);
+  assert.equal(fs.existsSync(wt()), true);
+  assert.match((await card()).warning, /worktree|in use by t77/);
+});
