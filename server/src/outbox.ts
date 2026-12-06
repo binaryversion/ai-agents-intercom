@@ -6,6 +6,10 @@ import { backoffMs } from './sync.ts';
 const LOCK_KEY = 727276;
 const LABEL_COLOR = 'f97316';
 const PER_PAGE = 100;
+/** Attempts after which a failure that is not a GitHub error (a bug, a bad row) is given up on and shown on the card. */
+export const UNEXPECTED_MAX_ATTEMPTS = 10;
+// repos whose needs-you label is known to exist, per client: the label is created once, not on every add_label
+const labelsKnown = new WeakMap<Github, Set<string>>();
 
 // ---- enqueue helpers: call them with the transaction client so they commit with the card change ----
 
@@ -15,6 +19,9 @@ async function enqueue(c: Queryable, task: string, op: string, args: object): Pr
 
 /** Skipped when the Status GitHub will end up with already is this one: the newest pending set_status, else tasks.status. */
 export async function enqueueStatus(c: Queryable, task: string, status: string): Promise<void> {
+  // two transactions moving one task must not both read the same "newest pending" row; a transaction-scoped
+  // advisory lock (not a row lock) cannot join a lock cycle with the cards/tasks row locks callers hold
+  await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`outbox-status:${task}`]);
   const pending = (await c.query(
     "SELECT args->>'status' AS status FROM outbox WHERE task = $1 AND op = 'set_status' AND state = 'pending' ORDER BY id DESC LIMIT 1",
     [task],
@@ -82,10 +89,15 @@ async function send(db: Db, gh: Github, row: Row, task: TaskRow): Promise<{ also
     }
     case 'add_label': {
       const path = issuePath();
-      try {
-        await gh.rest('POST', `/repos/${task.repo}/labels`, { name: row.args.name, color: LABEL_COLOR });
-      } catch (e) {
-        if (!isStatus(e, 422)) throw e; // already exists
+      const known = labelsKnown.get(gh) ?? new Set<string>();
+      const labelKey = `${task.repo}\n${row.args.name}`;
+      if (!known.has(labelKey)) {
+        try {
+          await gh.rest('POST', `/repos/${task.repo}/labels`, { name: row.args.name, color: LABEL_COLOR });
+        } catch (e) {
+          if (!isStatus(e, 422)) throw e; // already exists
+        }
+        labelsKnown.set(gh, known.add(labelKey));
       }
       await gh.rest('POST', `${path}/labels`, { labels: [row.args.name] });
       return {};
@@ -166,10 +178,12 @@ export async function outboxOnce(db: Db, gh: Github): Promise<number> {
       n += alsoDone.length;
     } catch (e) {
       const err = e as Partial<GhError> & Error;
-      if (err.kind === 'fatal' && !err.credential) {
+      // not a GhError at all (no kind): retried, but not for ever
+      const unexpected = err.kind === undefined && row.attempts + 1 >= UNEXPECTED_MAX_ATTEMPTS;
+      if ((err.kind === 'fatal' && !err.credential) || unexpected) {
         await db.tx(async (c) => {
           await c.query("UPDATE outbox SET state = 'failed', last_error = $2 WHERE id = $1", [row.id, err.message]);
-          await c.query('UPDATE cards SET warning = $2, updated_at = now() WHERE task = $1', [row.task, `GitHub refused: ${err.message}`]);
+          await c.query('UPDATE cards SET warning = $2, updated_at = now() WHERE task = $1', [row.task, `${unexpected ? 'GitHub update failed' : 'GitHub refused'}: ${err.message}`]);
         });
       } else {
         // retry-kind errors, GitHub App credential errors (not this write's fault: the admin may fix the installation) and anything unexpected are retried with backoff
