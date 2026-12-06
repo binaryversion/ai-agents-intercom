@@ -2,10 +2,23 @@
 
 Stack: Caddy (TLS, the only public service), the app, Postgres, and a nightly backup job.
 
-## Provision
+## Where each command runs
+
+| Where | What | Sections |
+|---|---|---|
+| **The server** (one Linux host with Docker), in the `deploy/` folder of a checkout of this repo | `docker compose …`, `.env`, the GitHub App key, `github-check`, backups, upgrades | Provision, Backups, Restore, Upgrade, GitHub Project sync |
+| **Each developer machine** (every computer that runs agents or shows the Herdr panel), in a checkout of this repo | `integrations/install.sh`, `intercom repo add`, `intercom login` | Installing the CLI on a machine |
+| **Your DNS provider** | the A record for the domain | Provision, step 2 |
+
+The installer needs `node` and never runs on the server (unless the server is also a developer machine). The server
+never needs `node` on the host: the app runs in its container.
+
+## Provision (on the server)
 
 1. Create a small Linux host with Docker and the compose plugin.
-2. Add a DNS A record for your domain pointing at the host.
+2. Add a DNS A record for your domain pointing at the host. With Cloudflare, set the record to **DNS only** (grey
+   cloud), not Proxied: behind the proxy, Let's Encrypt cannot reach Caddy and no certificate is issued (Caddy logs
+   show the ACME challenge failing). Keep it DNS only; the proxy is not needed in front of Caddy.
 3. Firewall: allow only inbound 22, 80 and 443. Postgres and the app are not published.
 4. `cp .env.example .env` and set `INTERCOM_DOMAIN`, a strong `POSTGRES_PASSWORD`, and at least one of `INTERCOM_GITHUB_ORG` / `INTERCOM_ALLOWED_USERS`.
 5. `docker compose up -d --build`
@@ -17,13 +30,13 @@ The app runs migrations on start. Caddy obtains the certificate automatically.
 
 Set `INTERCOM_DOMAIN=localhost` in `.env`; Caddy uses its internal CA, so use `curl -k`.
 
-## Backups
+## Backups (on the server)
 
 The `backup` service writes `intercom-<timestamp>.sql.gz` to the `backups` volume daily at 02:00 UTC and keeps the newest 14.
 Run one now: `docker compose exec backup /bin/sh /backup.sh once`; list: `docker compose exec backup ls /backups`.
 Copy off-host: `docker compose cp backup:/backups ./backups-copy`.
 
-## Restore
+## Restore (on the server)
 
 ```
 docker compose stop app
@@ -35,16 +48,21 @@ docker compose start app
 
 ## Upgrade
 
+On the server, in the checkout:
+
 ```
 git pull
-docker compose up -d --build
+cd deploy && docker compose up -d --build
 ```
 
 Migrations run on app start; Postgres data and backups persist in named volumes. Never use `down -v` in production (it deletes the volumes).
 
-## Installing the CLI on a machine
+Then on each developer machine, in its checkout: `git pull` and re-run the installer (next section) so the CLI,
+hooks, waker and panel match the server.
 
-On each computer that runs agents (needs `node` and `jq`), from a checkout of this repo:
+## Installing the CLI on a machine (on each developer machine, not the server)
+
+On each computer that runs agents or shows the Herdr panel (needs `node` and `jq`), from a checkout of this repo:
 
 ```
 bash integrations/install.sh --server https://intercom.example.com --machine <name>
@@ -58,7 +76,7 @@ It records your shell's PATH for agents started from cards; re-run it after inst
 On a remote machine reached through `hc` (the installer needs the `integrations/`, `cli/` and panel files, so ship them over stdin):
 
 ```
-tar c integrations cli/intercom.mjs mod/intercom/mod.json mod/intercom/main.js mod/intercom/seen.js | hc exec --on <machine> -i -- bash -c \
+tar c integrations cli/intercom.mjs mod/intercom | hc exec --on <machine> -i -- bash -c \
   'd=$(mktemp -d) && tar x -C "$d" && bash "$d/integrations/install.sh" --server https://intercom.example.com --machine <name>'
 ```
 
@@ -72,7 +90,7 @@ an entry). The map is reported to the server with the waker's next report.
 The installer pins the absolute paths of `node` and `hc` into the wrapper (`INTERCOM_HC`), because the systemd user
 manager's PATH has no `~/.local/bin`. If `hc` moves, re-run the installer.
 
-## GitHub Project sync
+## GitHub Project sync (on the server)
 
 Optional. With it, issues in a GitHub Project become cards on their assignee's board (`intercom board`), and a
 card's progress flows back as Status, a `needs-you` label and milestone comments. The server needs a GitHub
