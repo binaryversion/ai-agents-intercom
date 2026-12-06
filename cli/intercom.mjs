@@ -705,7 +705,18 @@ async function abortStarted(terminal, agentId, token) {
 }
 
 /** The program a harness command runs: `env FOO=1 claude` is claude, not env. */
-const programName = (base) => (base[0].split('/').pop() === 'env' ? base.find((w, i) => i > 0 && !w.includes('=') && !w.startsWith('-')) : base[0])?.split('/').pop() ?? base[0];
+export function programName(base) {
+  if (base[0].split('/').pop() !== 'env') return base[0].split('/').pop();
+  // skip env's own options (-u/-C/-S/--unset/--chdir/--split-string take a value) and VAR=val words
+  const withValue = new Set(['-u', '-C', '-S', '--unset', '--chdir', '--split-string']);
+  for (let i = 1; i < base.length; i++) {
+    const w = base[i];
+    if (withValue.has(w)) { i++; continue; }
+    if (w.startsWith('-') || w.includes('=')) continue;
+    return w.split('/').pop();
+  }
+  return base[0].split('/').pop();
+}
 
 /** Throws (after cleaning up) when the started harness has already exited. */
 async function checkStillRunning(s) {
@@ -801,11 +812,12 @@ async function startJobs(machine) {
   const keepLock = () => { if (!refreshLock() && !lockLost) { lockLost = true; log('wake: lost wake.lock to another wake; finishing the fetched start jobs, then stopping'); } };
   // start every job first, then give the harnesses one shared moment to die before checking them
   const started = [];
+  const acks = { unreachable: null }; // set when the server cannot be reached: later acks are only saved
   for (const job of jobs) {
     keepLock();
     try { started.push({ job, s: await runJob(machine, job) }); } catch (e) {
       log(`wake: start ${job.task} failed: ${e.message}`);
-      await ackJob(job, { ok: false, error: e.message }, tok);
+      await ackJob(job, { ok: false, error: e.message }, tok, acks);
     }
   }
   if (started.length) await sleep(Number(process.env.INTERCOM_START_CHECK_MS ?? 2000));
@@ -820,19 +832,22 @@ async function startJobs(machine) {
       log(`wake: start ${job.task} failed: ${e.message}`);
       result = { ok: false, error: e.message };
     }
-    await ackJob(job, result, tok);
+    await ackJob(job, result, tok, acks);
   }
+  if (acks.unreachable) throw acks.unreachable; // every result is saved in unacked-jobs.json for the next pass
   return !lockLost;
 }
 
-async function ackJob(job, result, tok) {
-  try { await api('POST', `/jobs/${job.id}/ack`, result, tok); } catch (e) {
-    // the agent is running: remember the ack and resend next pass, or the server fails the job after 10 minutes
-    log(`wake: ack for ${job.task} failed (${e.message}); will resend`);
-    const prev = readJson(unackedJobsFile())?.acks ?? [];
-    writeJson(unackedJobsFile(), { acks: [...prev, { id: job.id, result }] });
-    if (e.exitCode === 2) throw e;
+async function ackJob(job, result, tok, st) {
+  if (!st.unreachable) {
+    try { await api('POST', `/jobs/${job.id}/ack`, result, tok); return; } catch (e) {
+      // the agent is running: remember the ack and resend next pass, or the server fails the job after 10 minutes
+      log(`wake: ack for ${job.task} failed (${e.message}); will resend`);
+      if (e.exitCode === 2) st.unreachable = e; // keep going: finish and save every other job, then fail the pass
+    }
   }
+  const prev = readJson(unackedJobsFile())?.acks ?? [];
+  writeJson(unackedJobsFile(), { acks: [...prev, { id: job.id, result }] });
 }
 
 // ---------- cleanup jobs ----------

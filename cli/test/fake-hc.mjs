@@ -83,7 +83,9 @@ if (cmd === 'ls') {
   if (Array.isArray(finished)) { finished = state.runFinishes.shift() ?? undefined; }
   const n = state.terminals.reduce((m, t) => Math.max(m, Number(t.address.slice(1)) || 0), 100) + 1;
   // like hc, report the program `env VAR=x prog` runs, not env
-  const program = (runCmd[0] === 'env' ? runCmd.find((w, i) => i > 0 && !w.includes('=')) : runCmd[0])?.split('/').pop();
+  // (same rule as programName in cli/intercom.mjs: skip env options, their values and VAR=val words)
+  const envProgram = () => { for (let i = 1; i < runCmd.length; i++) { const w = runCmd[i]; if (['-u', '-C', '-S', '--unset', '--chdir', '--split-string'].includes(w)) { i++; continue; } if (!w.startsWith('-') && !w.includes('=')) return w; } return undefined; };
+  const program = (runCmd[0] === 'env' ? envProgram() : runCmd[0])?.split('/').pop();
   state.terminals.push({ address: `t${n}`, agent: program === 'claude' ? 'claude-code' : program, status: 'idle', labels: {}, name: opts.name ?? null, cwd: opts.cwd ?? null, ...(finished ? { finished } : {}) });
   save(state);
   if (garbled) { process.stderr.write('hc: something odd\n'); process.exit(1); }
