@@ -6,7 +6,7 @@ import { createAdhoc, normalizeTask, displayTask } from './tasks.ts';
 import { registerAgent, markGone } from './agents.ts';
 import { sendMessage, getMessage, listMessages } from './messages.ts';
 import { inbox, machineAgents, machineReport, claim, ack, release, markRead } from './deliveries.ts';
-import { board, approveCard, startCard, archiveCard, saveBody, machineJobs, ackJob } from './cards.ts';
+import { board, approveCard, startCard, archiveCard, saveBody, machineJobs, ackJob, machineCleanups, ackCleanup } from './cards.ts';
 import { overview } from './overview.ts';
 import { attachWs } from './ws.ts';
 import { githubLogin, headerAuthenticator, issueToken, registerMachine } from './auth.ts';
@@ -167,7 +167,7 @@ export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
   router.route('POST', '/api/v1/cards/:task/archive', async (req) => {
     const a = requireAuth(req, 'person');
     syncOn();
-    return { status: 200, body: await archiveCard(db, a, cardTask(req), config.defaultRepo) };
+    return { status: 200, body: await archiveCard(db, a, cardTask(req), config.defaultRepo, req.body?.keep === true) };
   }, ['person']);
 
   router.route('PATCH', '/api/v1/cards/:task/body', async (req) => {
@@ -186,6 +186,19 @@ export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
     const a = machineOnly(req);
     syncOn();
     await ackJob(db, a.machineId!, req.params.id, req.body ?? {});
+    return { status: 204 };
+  }, ['machine']);
+
+  router.route('GET', '/api/v1/machines/:id/cleanups', async (req) => {
+    const id = ownMachine(req);
+    syncOn();
+    return { status: 200, body: { cleanups: await machineCleanups(db, id) } };
+  }, ['machine']);
+
+  router.route('POST', '/api/v1/cleanups/:id/ack', async (req) => {
+    const a = machineOnly(req);
+    syncOn();
+    await ackCleanup(db, a.machineId!, req.params.id, req.body ?? {});
     return { status: 204 };
   }, ['machine']);
 

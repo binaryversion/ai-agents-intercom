@@ -141,6 +141,7 @@ export async function startCard(db: Db, auth: Auth, task: string, machineId: unk
     if (!card.repo || !(await c.query('SELECT 1 FROM machine_repos WHERE machine_id = $1 AND repo = $2', [machine.id, card.repo])).rowCount) {
       throw new HttpError(400, 'bad_request', `machine ${machine.name} has no checkout of ${card.repo}`);
     }
+    await c.query("UPDATE cleanup_jobs SET state = 'failed', error = 'card restarted' WHERE task = $1 AND state = 'pending'", [task]);
     await c.query(
       'INSERT INTO start_jobs(id, task, machine_id, requested_by) VALUES ($1, $2, $3, $4)',
       [randomUUID(), task, machine.id, auth.login],
@@ -157,12 +158,18 @@ export async function startCard(db: Db, auth: Auth, task: string, machineId: unk
   });
 }
 
-export async function archiveCard(db: Db, auth: Auth, task: string, defaultRepo: string | null = null): Promise<Card> {
+export async function archiveCard(db: Db, auth: Auth, task: string, defaultRepo: string | null = null, keep = false): Promise<Card> {
   return db.tx(async (c) => {
     const card = await lockCard(c, auth, task);
     if (await hasLiveAgent(c, task)) throw new HttpError(409, 'conflict', 'card is running: stop the agent first');
     // a job nobody ran yet must not start an agent on an archived card
     await c.query("UPDATE start_jobs SET state = 'failed', error = 'card archived' WHERE task = $1 AND state IN ('pending','taken')", [task]);
+    if (!keep && card.machine_id && card.branch) {
+      await c.query(
+        'INSERT INTO cleanup_jobs(id, task, machine_id, terminal, agent_id, branch) VALUES ($1, $2, $3, $4, $5, $6)',
+        [randomUUID(), task, card.machine_id, card.terminal, card.agent_id, card.branch],
+      );
+    }
     await setColumn(c, task, 'archived', card.done_target);
     if (card.col === 'needs_you') await enqueueLabel(c, task, LABEL, false);
     return loadCard(c, task, defaultRepo);
@@ -262,6 +269,48 @@ export async function ackJob(db: Db, machineId: string, jobId: string, result: {
     } else {
       await failJob(c, job, error);
     }
+  });
+}
+
+// ---- cleanup jobs ----
+
+export type CleanupInfo = { id: string; task: string; repo: string; number: number; terminal: string | null; agentId: string | null; branch: string };
+
+export async function machineCleanups(db: Db, machineId: string): Promise<CleanupInfo[]> {
+  await db.query("UPDATE cleanup_jobs SET state = 'pending', taken_at = NULL WHERE state = 'taken' AND taken_at < now() - make_interval(mins => $1)", [JOB_TIMEOUT_MINUTES]);
+  const r = await db.query(
+    `UPDATE cleanup_jobs j SET state = 'taken', taken_at = now()
+     FROM tasks t
+     WHERE j.id IN (SELECT id FROM cleanup_jobs WHERE machine_id = $1 AND state = 'pending' ORDER BY created_at, id FOR UPDATE SKIP LOCKED)
+       AND t.id = j.task
+     RETURNING j.id, j.created_at, j.task, j.terminal, j.agent_id, j.branch, t.repo, t.issue_number`,
+    [machineId],
+  );
+  return r.rows
+    .sort((a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : 1))
+    .map((x) => ({ id: x.id, task: x.task, repo: x.repo, number: x.issue_number, terminal: x.terminal, agentId: x.agent_id, branch: x.branch }));
+}
+
+export async function ackCleanup(db: Db, machineId: string, id: string, result: { ok?: unknown; terminal?: unknown; worktree?: unknown; error?: unknown }): Promise<void> {
+  if (!UUID.test(id)) throw new HttpError(404, 'not_found', 'no such job');
+  const job = (await db.query('SELECT id, task FROM cleanup_jobs WHERE id = $1 AND machine_id = $2', [id, machineId])).rows[0];
+  if (!job) throw new HttpError(404, 'not_found', 'no such job');
+  if (typeof result.ok !== 'boolean') throw new HttpError(400, 'bad_request', 'ok must be true or false');
+  await db.tx(async (c) => {
+    await c.query('SELECT 1 FROM cards WHERE task = $1 FOR UPDATE', [job.task]);
+    const cur = (await c.query('SELECT state FROM cleanup_jobs WHERE id = $1 FOR UPDATE', [id])).rows[0];
+    if (cur.state === 'done' || cur.state === 'failed') return; // a retried ack
+    let warning: string | null = null;
+    if (result.ok) {
+      await c.query("UPDATE cleanup_jobs SET state = 'done' WHERE id = $1", [id]);
+      const left = [result.terminal, result.worktree].filter((p): p is string => typeof p === 'string' && p.startsWith('left: '));
+      if (left.length) warning = `cleanup: ${left.join('; ')}`;
+    } else {
+      const error = typeof result.error === 'string' && result.error ? result.error : 'cleanup failed';
+      await c.query("UPDATE cleanup_jobs SET state = 'failed', error = $2 WHERE id = $1", [id, error]);
+      warning = `cleanup: ${error}`;
+    }
+    if (warning) await c.query('UPDATE cards SET warning = $2, updated_at = now() WHERE task = $1', [job.task, warning]);
   });
 }
 
