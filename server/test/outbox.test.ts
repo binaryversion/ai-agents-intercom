@@ -244,3 +244,19 @@ test('outbox: a failure that is not a GitHub error is retried a bounded number o
   assert.equal(r.state, 'failed');
   assert.match((await t.db.query('SELECT warning FROM cards WHERE task = $1', [ID(1)])).rows[0].warning, /^GitHub update failed: boom/);
 });
+
+test('outbox: sending an older body save does not put the old text back while a newer save is queued', async () => {
+  await seed();
+  await tx(async (c) => {
+    await c.query("UPDATE tasks SET body = 'first' WHERE id = $1", [ID(1)]);
+    await enqueueBody(c, ID(1), 'first');
+    await c.query("UPDATE tasks SET body = 'second' WHERE id = $1", [ID(1)]);
+    await enqueueBody(c, ID(1), 'second');
+  });
+  await outboxOnce(t.db, gh); // one row per task per pass: only 'first' is sent
+  assert.equal(t.github.issue(REPO, 1)!.body, 'first');
+  assert.equal((await t.db.query('SELECT body FROM tasks WHERE id = $1', [ID(1)])).rows[0].body, 'second');
+  await outboxOnce(t.db, gh);
+  assert.equal((await t.db.query('SELECT body FROM tasks WHERE id = $1', [ID(1)])).rows[0].body, 'second');
+  assert.equal(t.github.issue(REPO, 1)!.body, 'second');
+});
