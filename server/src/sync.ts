@@ -89,7 +89,9 @@ async function applyItem(db: Db, item: ProjectItem): Promise<boolean> {
     const moved = (await c.query(
       'UPDATE tasks SET item_id = NULL WHERE item_id = $1 AND id <> $2 RETURNING id', [item.itemId, task],
     )).rows;
-    moved.sort((a, b) => (a.id < b.id ? -1 : 1));
+    // lock the old cards in SQL order (task), the order onAgentsGone locks in
+    const movedOrder: string[] = (await c.query('SELECT task FROM cards WHERE task = ANY($1::text[]) ORDER BY task FOR UPDATE', [moved.map((m) => m.id)])).rows.map((r) => r.task);
+    moved.sort((a, b) => movedOrder.indexOf(a.id) - movedOrder.indexOf(b.id));
     const movedNotices: Notice[] = [];
     for (const m of moved) {
       const old = (await c.query(
@@ -171,7 +173,9 @@ export async function syncOnce(db: Db, gh: Github, _config?: Config): Promise<{ 
       [seen],
     )).rows;
     const notices: Notice[] = [];
-    rows.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)); // lock the cards in one order, as other transactions do
+    // lock the cards in SQL order (task), the order onAgentsGone locks in
+    const order: string[] = (await c.query('SELECT task FROM cards WHERE task = ANY($1::text[]) ORDER BY task FOR UPDATE', [rows.map((r) => r.id)])).rows.map((r) => r.task);
+    rows.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
     for (const t of rows) {
       const card = (await c.query('SELECT col FROM cards WHERE task = $1 FOR UPDATE', [t.id])).rows[0];
       if (!card) continue;

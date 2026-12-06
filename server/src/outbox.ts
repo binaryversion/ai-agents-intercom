@@ -6,7 +6,7 @@ import { backoffMs } from './sync.ts';
 const LOCK_KEY = 727276;
 const LABEL_COLOR = 'f97316';
 const PER_PAGE = 100;
-/** Attempts after which a failure that is not a GitHub error (a bug, a bad row) is given up on and shown on the card. */
+/** Attempts (counted apart from `attempts`, which GitHub retries also use) after which a failure that is not a GitHub error (a bug, a bad row) is given up on and shown on the card. */
 export const UNEXPECTED_MAX_ATTEMPTS = 10;
 // repos whose needs-you label is known to exist, per client: the label is created once, not on every add_label
 const labelsKnown = new WeakMap<Github, Set<string>>();
@@ -19,9 +19,6 @@ async function enqueue(c: Queryable, task: string, op: string, args: object): Pr
 
 /** Skipped when the Status GitHub will end up with already is this one: the newest pending set_status, else tasks.status. */
 export async function enqueueStatus(c: Queryable, task: string, status: string): Promise<void> {
-  // two transactions moving one task must not both read the same "newest pending" row; a transaction-scoped
-  // advisory lock (not a row lock) cannot join a lock cycle with the cards/tasks row locks callers hold
-  await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`outbox-status:${task}`]);
   const pending = (await c.query(
     "SELECT args->>'status' AS status FROM outbox WHERE task = $1 AND op = 'set_status' AND state = 'pending' ORDER BY id DESC LIMIT 1",
     [task],
@@ -59,7 +56,7 @@ export async function enqueueBody(c: Queryable, task: string, body: string): Pro
 
 // ---- worker ----
 
-type Row = { id: string; task: string; op: string; args: any; attempts: number };
+type Row = { id: string; task: string; op: string; args: any; attempts: number; unexpected_attempts: number };
 type TaskRow = { repo: string | null; issue_number: number | null; item_id: string | null };
 
 function fatal(message: string): GhError {
@@ -171,7 +168,7 @@ async function send(db: Db, gh: Github, row: Row, task: TaskRow): Promise<{ also
 export async function outboxOnce(db: Db, gh: Github): Promise<number> {
   // the head (oldest pending) row of each task; a head that is not yet due holds back its task's later rows
   const heads: (Row & { due: boolean })[] = (await db.query(
-    `SELECT id, task, op, args, attempts, next_at <= now() AS due FROM (
+    `SELECT id, task, op, args, attempts, unexpected_attempts, next_at <= now() AS due FROM (
        SELECT DISTINCT ON (task) * FROM outbox WHERE state = 'pending' ORDER BY task, id
      ) h ORDER BY id`,
   )).rows;
@@ -187,7 +184,7 @@ export async function outboxOnce(db: Db, gh: Github): Promise<number> {
     } catch (e) {
       const err = e as Partial<GhError> & Error;
       // not a GhError at all (no kind): retried, but not for ever
-      const unexpected = err.kind === undefined && row.attempts + 1 >= UNEXPECTED_MAX_ATTEMPTS;
+      const unexpected = err.kind === undefined && row.unexpected_attempts + 1 >= UNEXPECTED_MAX_ATTEMPTS;
       if ((err.kind === 'fatal' && !err.credential) || unexpected) {
         await db.tx(async (c) => {
           await c.query("UPDATE outbox SET state = 'failed', last_error = $2 WHERE id = $1", [row.id, err.message]);
@@ -198,8 +195,8 @@ export async function outboxOnce(db: Db, gh: Github): Promise<number> {
         if (err.credential) console.error(`outbox: GitHub App credential problem; ${row.op} for ${row.task} (row ${row.id}) stays pending and is retried: ${err.message}`);
         const delay = backoffMs(err.kind === 'retry' ? err : { kind: 'retry', retryAfterMs: null }, row.attempts, 30);
         await db.query(
-          "UPDATE outbox SET attempts = attempts + 1, last_error = $2, next_at = now() + ($3 || ' milliseconds')::interval WHERE id = $1",
-          [row.id, err.message, String(delay)],
+          "UPDATE outbox SET attempts = attempts + 1, unexpected_attempts = unexpected_attempts + $4, last_error = $2, next_at = now() + ($3 || ' milliseconds')::interval WHERE id = $1",
+          [row.id, err.message, String(delay), err.kind === undefined ? 1 : 0],
         );
       }
     }

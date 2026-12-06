@@ -260,3 +260,17 @@ test('outbox: sending an older body save does not put the old text back while a 
   assert.equal((await t.db.query('SELECT body FROM tasks WHERE id = $1', [ID(1)])).rows[0].body, 'second');
   assert.equal(t.github.issue(REPO, 1)!.body, 'second');
 });
+
+test('outbox: many GitHub retries do not count towards giving up on an unexpected error', async () => {
+  await seed();
+  await tx((c) => enqueueLabel(c, ID(1), 'needs-you', true));
+  await t.db.query("UPDATE outbox SET attempts = 50 WHERE state = 'pending'");
+  const broken = { ...gh, rest: async () => { throw new TypeError('boom'); } } as typeof gh;
+  const err = console.error;
+  console.error = () => {};
+  try { await outboxOnce(t.db, broken); } finally { console.error = err; }
+  const [r] = await rows();
+  assert.equal(r.state, 'pending');
+  assert.equal(r.attempts, 51);
+  assert.equal(r.unexpected_attempts, 1);
+});
