@@ -7,9 +7,10 @@ import { groupCards, kanbanColumns, backlogCount, headerCounts, needsYouCount, q
 import { showAgent } from "./show.js";
 import { renderCard, renderGroup, themed } from "./card-view.js";
 import { IssueDrawer } from "./issue-view.js";
-import { applyFilters, emptyFilters, kanbanKey } from "./board.js";
+import { applyFilters, emptyFilters, kanbanKey, parseTableSort } from "./board.js";
 import { loadPrefs, filterButtons, menuPanel, closeMenu } from "./filters-view.js";
 import { makeNavInputs, keyRoot, selectable, helpPanel } from "./keys-view.js";
+import { loadTableState, tableCards, renderTable, viewSwitch } from "./table-view.js";
 import { theme, notify, checking, machines, spaces } from "herdr";
 
 const SEEN_BOARD_KEY = "seenBoard"; // per login: seenBoard:<login>
@@ -64,6 +65,10 @@ export class BoardView {
     this.typing = new Set(); // text boxes that have the keyboard: keys do nothing meanwhile
     this.scrolls = {};      // kanban column key -> ScrollHandle
     this.limits = {};       // kanban: cards shown per column, +30 per "more" (board.js default 30)
+    this.tableMode = false; // the kanban tab shows the table instead of the columns (table-view.js), remembered
+    this.tableSortState = null; // the table's own sort once a header was clicked; null follows the board sort
+    loadTableState(this);
+    try { this.tableSortState = parseTableSort(localStorage.getItem("tableSort")); } catch { /* ignore */ }
   }
 
   // called from the panel's init (InputState.new is refused during render)
@@ -90,6 +95,7 @@ export class BoardView {
     loadPrefs(this);
     const filter = this.filterInput?.value() ?? "";
     const shown = applyFilters(this.cards, this.filters);
+    if (this.panel.kanban && this.tableMode) return [{ key: "table", cards: tableCards(this) }];
     if (this.panel.kanban) return kanbanColumns(shown, { filter, limits: this.limits, sort: this.sort }).map((c) => ({ key: c.key, cards: c.cards }));
     // a folded group draws no cards (the TO DO group already comes back empty when folded), unless the text filter is on
     const filtering = filter.trim() !== "";
@@ -543,6 +549,7 @@ export class BoardView {
       .child(div().flex_1())
       .when(Boolean(syncText), (el) => el.child(syncText))
       .when(Boolean(p.login), (el) => el.child(div().text_size(11).text_color(t.dim).child(`as ${p.login}`)))
+      .child(viewSwitch(this))
       .child(filterBox)
       .child(h_flex().gap(6).items_center().flex_shrink_0().child(filterButtons(this, onBoard)))
       .child(p.button("kanban-help", "?", (cx) => { this.help = !this.help; cx.notify(); }, { tip: "Keys" }))
@@ -575,7 +582,8 @@ export class BoardView {
         .when(Boolean(this.menu), (m) => m.child(menuPanel(this, onBoard)))
         .when(this.help, (m) => m.child(helpPanel(this)))))
       .child(h_flex().flex_1().min_h(0).w_full()
-        .child(h_flex().id("kanban-columns").flex_1().min_w(0).min_h(0).items_stretch().gap(12).p(12).overflow_x_scrollbar().children(cols.map(column)))
+        .child(this.tableMode ? renderTable(this)
+          : h_flex().id("kanban-columns").flex_1().min_w(0).min_h(0).items_stretch().gap(12).p(12).overflow_x_scrollbar().children(cols.map(column)))
         .when(Boolean(this.drawer.task), (el) => el.child(this.drawer.render("kanban"))));
   }
 

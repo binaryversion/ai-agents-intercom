@@ -640,3 +640,69 @@ export function syncLine(sync, now = Date.now(), maxError = 80) {
   if (Number.isFinite(ok)) return { text: `synced ${agoText(sync.lastOkAt, now)}`, failed: false };
   return { text: "not synced yet", failed: false };
 }
+
+// ---------- table view (#119) ----------
+
+// Table columns: [sort key, title, width in px]. Every column sorts. The first (the # key) is "number".
+export const TABLE_COLUMNS = [
+  ["number", "#", 64], ["title", "Title", 360], ["column", "Column", 120], ["assignee", "Assignees", 100], ["labels", "Labels", 220],
+  ["priority", "Priority", 70], ["size", "Size", 56], ["agent", "Agent", 190], ["updated", "Updated", 90],
+];
+export const TABLE_WIDTH = TABLE_COLUMNS.reduce((n, c) => n + c[2], 0) + 3; // + the 3 px repo stripe of a row
+export const TABLE_ROW_HEIGHT = 28;
+const SIZE_ORDER = ["XS", "S", "M", "L", "XL"];
+
+/** "claude-code · opus" for a card that has an agent, else "machine / terminal", else "". A card nobody started shows nothing. */
+export function agentText(card) {
+  if (!card.agentId && !card.terminal && !card.machine) return "";
+  const a = [card.harness, card.model].filter((x) => x).join(" · ");
+  if (a) return a;
+  return card.machine ? `${card.machine.name}${card.terminal ? ` / ${card.terminal}` : ""}` : String(card.terminal ?? "");
+}
+
+const columnRank = (c) => KANBAN_COLUMNS.findIndex((k) => k[0] === kanbanKey(c));
+
+// The value a table sort compares: null sorts last whatever the direction.
+const TABLE_VALUE = {
+  column: columnRank,
+  assignee: (c) => cardAssignees(c).join(",").toLowerCase() || null,
+  labels: (c) => cardLabels(c, Infinity).shown.map((l) => l.name.toLowerCase()).sort()[0] ?? null,
+  priority: (c) => c.priority || null,
+  size: (c) => (c.size ? (SIZE_ORDER.indexOf(String(c.size).toUpperCase()) + 1 || 100) : null),
+  agent: (c) => agentText(c).toLowerCase() || null,
+};
+
+/**
+ * The rows of the table: `cards` (already filtered) without the cards the kanban does not show (backlog), sorted.
+ * sort = { key, dir }; "board" (or none) is the kanban order: column by column, Done and In review newest first.
+ */
+export function tableRows(cards, sort) {
+  const rows = cards.filter((c) => kanbanKey(c) !== null);
+  const key = sort?.key ?? "board";
+  const sign = sort?.dir === "desc" ? -1 : 1;
+  if (key === "board") {
+    const newest = (c) => ["done", "in_review"].includes(kanbanKey(c));
+    return rows.sort((a, b) => columnRank(a) - columnRank(b) || (newest(a) ? newestFirst(a, b) : 0) || byNumber(a, b));
+  }
+  const get = TABLE_VALUE[key];
+  if (!get) return sortCards(rows, sort);
+  return rows.sort((a, b) => {
+    const x = get(a), y = get(b);
+    if (x == null || y == null) return (x == null) - (y == null) || byNumber(a, b);
+    return x === y ? byNumber(a, b) : (x < y ? -1 : 1) * sign;
+  });
+}
+
+/** The sort after a click on the header of column `key`: a second click on the same one reverses; a new one starts ascending (newest first for Updated). */
+export function tableSort(sort, key) {
+  if (sort?.key === key) return { key, dir: sort.dir === "desc" ? "asc" : "desc" };
+  return { key, dir: key === "updated" ? "desc" : "asc" };
+}
+
+/** A stored table sort back into shape; null (follow the board's sort) for anything unknown. */
+export function parseTableSort(raw) {
+  let o = null;
+  try { o = JSON.parse(raw); } catch { /* none */ }
+  if (!TABLE_COLUMNS.some((c) => c[0] === o?.key)) return null;
+  return { key: o.key, dir: o.dir === "desc" ? "desc" : "asc" };
+}
