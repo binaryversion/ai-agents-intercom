@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { startTestApp, resetDb, tempHome, run } from './helpers.mjs';
 
 let app, h, polls;
+let clock = 1_000_000; // the server's forced-poll limit runs on this clock; each test starts 1 min later
 before(async () => {
-  app = await startTestApp({}, { pollNow: () => { polls++; } });
+  app = await startTestApp({}, { pollNow: () => { polls++; }, now: () => clock });
   app.config.sync = { auth: { kind: 'token', token: app.github.botToken }, projectOwner: 'acme', projectNumber: 1, pollSeconds: 30 };
   app.github.addUser('gh-ana', 'ana', { member: true });
 });
@@ -12,6 +13,7 @@ after(() => app.close());
 beforeEach(async () => {
   await resetDb(app.db);
   polls = 0;
+  clock += 60_000;
   h = tempHome();
   for (const a of [['setup', app.url], ['login', '--token', 'gh-ana']]) assert.equal((await cli(a)).code, 0);
 });
@@ -22,6 +24,14 @@ test('sync asks the server to poll GitHub now', async () => {
   const r = await cli(['sync']);
   assert.equal(r.code, 0, r.stderr);
   assert.match(r.stdout, /sync requested/);
+  assert.equal(polls, 1);
+});
+
+test('a second sync within 10 s says it was already requested', async () => {
+  assert.match((await cli(['sync'])).stdout, /sync requested/);
+  const r = await cli(['sync']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /sync already requested in the last 10 s/);
   assert.equal(polls, 1);
 });
 

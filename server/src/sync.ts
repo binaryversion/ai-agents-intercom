@@ -316,15 +316,19 @@ export function startSync(db: Db, gh: Github, config: Config): { stop(): void; p
   };
 
   const tick = async (): Promise<void> => {
+    if (stopped) return;
     running = true;
     again = false;
     let delay = pollMs;
+    let ran = false; // this instance held the lock for this tick: only then does it write the status
+    const patch: Partial<SyncStatus> = {};
     try {
       if (await hasLock()) {
+        ran = true;
         const r = await syncOnce(db, gh, config);
         console.log(`sync: ${r.items} items`);
         attempts = 0;
-        await writeSyncStatus(db, { lastOkAt: new Date().toISOString() });
+        patch.lastOkAt = new Date().toISOString();
       }
     } catch (e) {
       attempts++;
@@ -334,14 +338,18 @@ export function startSync(db: Db, gh: Github, config: Config): { stop(): void; p
       } else {
         console.error('github sync failed', (e as Error).message);
       }
-      if (lock) await writeSyncStatus(db, { lastErrorAt: new Date().toISOString(), lastError: String((e as Error).message).slice(0, 300) });
+      // `ran` stays true when the lock connection died during the poll (lock is null then): this instance did poll
+      if (ran) { patch.lastErrorAt = new Date().toISOString(); patch.lastError = String((e as Error).message).slice(0, 300); }
     }
+    if (ran) {
+      patch.nextAt = new Date(Date.now() + delay).toISOString();
+      // `running` stays true over this write, so a pollNow() meanwhile only sets `again`
+      await writeSyncStatus(db, patch);
+    }
+    // no await below: nothing can interleave between clearing `running` and arming the timer
     running = false;
     if (stopped) return;
-    if (again) return tick(); // a poll was asked for while this one ran
-    if (lock) await writeSyncStatus(db, { nextAt: new Date(Date.now() + delay).toISOString() });
-    if (stopped) return;
-    if (again) return tick();
+    if (again) { void tick(); return; } // a poll was asked for while this one ran
     timer = setTimeout(tick, delay); timer.unref();
   };
   timer = setTimeout(tick, 0);

@@ -212,28 +212,30 @@ export class BoardView {
   // ↻ Fetch now: asks the server to poll GitHub at once, then looks at the board again after a few seconds.
   fetchButton() {
     if (!syncLine(this.sync)) return null;
-    return this.panel.button("fetch-now", "↻ Fetch now", (cx) => this.fetchNow(cx), { tip: "Ask the server to fetch from GitHub now" });
+    return this.panel.button("fetch-now", this.fetching ? "Fetching…" : "↻ Fetch now", (cx) => this.fetchNow(cx), { tip: "Ask the server to fetch from GitHub now" });
   }
 
   fetchNow(cx) {
     if (this.fetching) return;
     this.fetching = true;
     this.actionError = null;
+    cx.notify(); // the button shows "Fetching…"
     cx.spawn(async (cx) => {
       try {
         const r = await this.panel.cli(["sync", ...this.panel.asArgs()]);
         if (!r.ok) { this.actionError = `fetch failed: ${r.err}`; return; }
         await cx.sleep(FETCH_RECHECK_MS);
-      } finally { this.fetching = false; }
-      try { cx.notify(); } catch { /* the view was reloaded meanwhile */ }
+      } finally {
+        this.fetching = false;
+        try { cx.notify(); } catch { /* the view was reloaded meanwhile */ }
+      }
       this.poll(cx);
       this.panel.poll(cx);
     });
   }
 
   // The side panel's row under the view switch: sync text and Fetch now; null when sync is not configured.
-  syncRow() {
-    const text = this.syncText();
+  syncRow(text = this.syncText()) {
     if (!text) return null;
     return h_flex().h(26).px(10).gap(8).items_center().flex_shrink_0()
       .child(div().flex_1().min_w(0).child(text))

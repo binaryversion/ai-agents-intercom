@@ -594,3 +594,41 @@ test('sync: pollNow polls at once, and calls during a poll run exactly one more 
     assert.equal(maxActive, 1);
   } finally { s.stop(); }
 });
+
+test('sync: pollNow during the status write gives no overlap, and no tick runs after stop()', async () => {
+  const cfg = { ...t.config, sync: { ...t.config.sync!, pollSeconds: 600 } };
+  let started = 0, active = 0, maxActive = 0;
+  let writing = 0, releaseWrite: (() => void) | null = null, hold = false;
+  const slowDb = { ...t.db, query: async (sql: string, params?: unknown[]) => {
+    if (hold && sql.includes("'status'") && sql.includes('INSERT')) {
+      writing++;
+      await new Promise<void>((r) => { releaseWrite = r; });
+    }
+    return t.db.query(sql, params);
+  } } as typeof t.db;
+  const counting = { ...gh, projectItems: async () => { started++; active++; maxActive = Math.max(maxActive, active); await new Promise((r) => setTimeout(r, 10)); active--; return []; } };
+  const s = startSync(slowDb, counting, cfg);
+  try {
+    await until(async () => started === 1 && !!(await status())?.nextAt);
+    hold = true;
+    s.pollNow();
+    await until(() => writing === 1);
+    s.pollNow(); // lands during the status write
+    hold = false;
+    (releaseWrite as (() => void) | null)?.();
+    await until(() => started === 3);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(started, 3, 'the queued poll ran once; no timer was doubled');
+    assert.equal(maxActive, 1);
+    // stop() while a status write is pending: nothing ticks afterwards
+    hold = true;
+    s.pollNow();
+    await until(() => writing === 2);
+    s.stop();
+    hold = false;
+    (releaseWrite as (() => void) | null)?.();
+    s.pollNow();
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(started, 4);
+  } finally { s.stop(); }
+});

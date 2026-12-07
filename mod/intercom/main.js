@@ -333,6 +333,7 @@ export default class Intercom extends View {
     const people = this.me?.people ?? [];
     try { setMonoFont(cx.theme().typography.mono); } catch { /* no theme tokens: markdown-view picks a font itself */ }
     const drawer = this.view === "board" && Boolean(this.board.drawer.task); // the issue drawer replaces the list
+    const boardSync = this.view === "board" ? this.board.syncText() : null; // built once per render
     if (this.kanban) {
       return this.board.keyRoot(v_flex().id("intercom").size_full().bg(t.surface).text_color(t.foreground).text_size(12)
         .child(this.bars())
@@ -359,7 +360,7 @@ export default class Intercom extends View {
             this.poll(cx); this.board.poll(cx); cx.notify();
           }, { tip: "Act as the next logged-in person" })))))
       .child(this.bars())
-      .when(this.view === "board" && !drawer && Boolean(this.board.syncText()), (el) => el.child(this.board.syncRow()))
+      .when(Boolean(boardSync) && !drawer, (el) => el.child(this.board.syncRow(boardSync)))
       .when(this.view === "board" && !drawer, (el) => el.child(this.board.filterRow()))
       .when(drawer, (el) => el.child(this.board.drawer.render("panel")))
       .when(!drawer, (el) => el.child(v_flex().id("intercom-scroll").flex_1().min_h(0).overflow_y_scrollbar().pb(8)

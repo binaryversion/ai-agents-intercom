@@ -164,9 +164,12 @@ export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
   let lastForced = -Infinity;
   router.route('POST', '/api/v1/sync', async (req) => {
     requireAuth(req, 'person');
-    if (!config.sync || !deps.pollNow) throw new HttpError(503, 'sync_off', 'GitHub sync is not configured on this server');
+    syncOn();
+    if (!deps.pollNow) throw new HttpError(409, 'sync_off', 'GitHub sync is not running on this server');
     const t = (deps.now ?? Date.now)();
-    if (t - lastForced >= FORCED_POLL_GAP_MS) { lastForced = t; deps.pollNow(); }
+    if (t - lastForced < FORCED_POLL_GAP_MS) return { status: 202, body: { ok: true, throttled: true } };
+    lastForced = t;
+    deps.pollNow();
     return { status: 202, body: { ok: true } };
   }, ['person']);
 
