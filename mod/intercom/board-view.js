@@ -420,6 +420,24 @@ export class BoardView {
       .child(buttons);
   }
 
+  // The folded "Archive (N)" well at the bottom of the Done column: a click opens it, "Earlier" adds 30 more.
+  // The fold state is kept in localStorage ("archiveOpen").
+  archiveWell(a) {
+    const t = theme();
+    const p = this.panel;
+    const open = store("archiveOpen") === "1";
+    const head = h_flex().id("archive-done").h(28).px(8).gap(6).items_center().cursor_pointer()
+      .hover((s) => s.bg(t.surface))
+      .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); store("archiveOpen", open ? "0" : "1"); cx.notify(); })
+      .child(div().w(10).flex_shrink_0().text_size(10).text_color(t.dim).child(open ? "▾" : "▸"))
+      .child(div().flex_1().text_size(11).font_semibold().text_color(t.muted).child(`Archive (${a.count})`));
+    return v_flex().id("archive-well").mt(4).rounded(8).border_1().border_color(t.border).bg(t.background).overflow_hidden()
+      .child(head)
+      .when(open, (el) => el.child(v_flex().gap(8).p(6)
+        .children(a.cards.map((card) => this.card(card)))
+        .when(a.more > 0, (e) => e.child(h_flex().child(p.button("archive-earlier", `Earlier (${a.more})`, (cx) => { this.limits.archive = a.cards.length + 30; cx.notify(); }))))));
+  }
+
   setTodoOpen(open, cx) {
     this.todoOpen = open;
     try { localStorage.setItem("todoOpen", open ? "1" : "0"); } catch { /* ignore */ }
@@ -498,8 +516,9 @@ export class BoardView {
         .child(v_flex().id(`colscroll-${c.key}`).flex_1().min_h(0).gap(8).p(8).overflow_y_scrollbar()
           .when(Boolean(this.scrolls[c.key]), (el) => el.track_scroll(this.scrolls[c.key]))
           .children(c.cards.map((card) => this.card(card)))
-          .when(c.cards.length === 0, (el) => el.child(div().px(2).py(4).text_size(11.5).text_color(t.dim).child("nothing")))
-          .when(Boolean(more), (el) => el.child(h_flex().child(more))));
+          .when(c.cards.length === 0 && !(c.archived?.count > 0), (el) => el.child(div().px(2).py(4).text_size(11.5).text_color(t.dim).child("nothing")))
+          .when(Boolean(more), (el) => el.child(h_flex().child(more)))
+          .when(c.archived?.count > 0, (el) => el.child(this.archiveWell(c.archived))));
     };
     return v_flex().flex_1().min_h(0).w_full().bg(t.background)
       .child(header)

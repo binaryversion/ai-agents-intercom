@@ -120,12 +120,27 @@ export function kanbanKey(card) {
 }
 
 // `limits` maps a column key to how many cards it shows (default 30); NEEDS YOU and RUNNING show all.
-export function kanbanColumns(cards, { filter = "", limits = {}, sort = null } = {}) {
+// Done shows only the cards that entered it today (local time); the older ones are `archived` on that column:
+// { count, cards, more }, `limits.archive` of them (default 30). The split comes after the filter and the sort, so
+// both columns keep the sorted order. A card without `colSince` (an older server) counts as today.
+export function kanbanColumns(cards, { filter = "", limits = {}, sort = null, now = Date.now() } = {}) {
+  const midnight = new Date(now);
+  midnight.setHours(0, 0, 0, 0);
+  const isOlder = (c) => { const ms = Date.parse(c.colSince); return Number.isFinite(ms) && ms < midnight.getTime(); };
   return KANBAN_COLUMNS.map(([key, title, color, hint]) => {
     const newest = key === "done" || key === "in_review";
-    const list = sortCards(cards.filter((c) => kanbanKey(c) === key && matchesFilter(c, filter)).sort(newest ? newestFirst : byNumber), sort);
+    let list = sortCards(cards.filter((c) => kanbanKey(c) === key && matchesFilter(c, filter)).sort(newest ? newestFirst : byNumber), sort);
+    let archived;
+    if (key === "done") {
+      const old = list.filter(isOlder);
+      list = list.filter((c) => !isOlder(c));
+      const alimit = limits.archive ?? KANBAN_LIMIT;
+      archived = { count: old.length, cards: old.slice(0, alimit), more: Math.max(0, old.length - alimit) };
+    }
     const limit = key === "needs_you" || key === "running" ? Infinity : (limits[key] ?? KANBAN_LIMIT);
-    return { key, title, color, hint, count: list.length, cards: list.slice(0, limit), more: Math.max(0, list.length - limit) };
+    const col = { key, title, color, hint, count: list.length, cards: list.slice(0, limit), more: Math.max(0, list.length - limit) };
+    if (archived) col.archived = archived;
+    return col;
   });
 }
 
@@ -141,6 +156,42 @@ export function repoColor(repo) {
   for (const ch of String(repo ?? "")) h = (h * 31 + ch.codePointAt(0)) >>> 0;
   return repo == null ? REPO_COLORS[0] : REPO_COLORS[h % REPO_COLORS.length];
 }
+
+// A stable theme color key for a person, from their login (the same hash as repoColor).
+export function loginColor(login) {
+  let h = 0;
+  for (const ch of String(login ?? "").toLowerCase()) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  return REPO_COLORS[h % REPO_COLORS.length];
+}
+
+// The assignee avatars of a card: up to `max` circles ({ login, text, color }) and how many more there are.
+export function assigneeAvatars(card, max = 3) {
+  const all = Array.isArray(card.assignees) ? card.assignees : [];
+  return { shown: all.slice(0, max).map((login) => ({ login, text: initials(login), color: loginColor(login) })), more: Math.max(0, all.length - max) };
+}
+
+// How long ago an ISO time was, short: "now", "5m", "3h", "2d", "3w" (then "11mo", "2y"); "" when it cannot be read.
+export function sinceText(iso, now = Date.now()) {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const s = Math.max(0, (now - ms) / 1000);
+  if (s < 60) return "now";
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h`;
+  if (s < 86400 * 7) return `${Math.floor(s / 86400)}d`;
+  if (s < 86400 * 365) return `${Math.floor(s / (86400 * 7))}w`;
+  return `${Math.floor(s / (86400 * 365))}y`;
+}
+
+// Sub-issue progress for the card: { text: "2/5", fraction: 0.4 }, or null when there are no sub-issues.
+export function subIssueProgress(card) {
+  const s = card.subIssues;
+  if (!s || !(s.total > 0)) return null;
+  const done = Math.min(Math.max(0, s.done ?? 0), s.total);
+  return { text: `${done}/${s.total}`, fraction: done / s.total };
+}
+
+export const isClosed = (card) => card.issueState === "closed";
 
 export function metaLine(card) {
   const repo = card.repo ? String(card.repo).split("/").pop() : "";

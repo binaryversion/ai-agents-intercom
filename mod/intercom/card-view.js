@@ -3,7 +3,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Input } from "gpui-base";
 import { oneLine } from "./seen.js";
-import { questionFor, cardLine, cardActions, agentTarget, herdrKnows, repoColor, metaLine, statusLines, targetTag, priorityColor, cardLabels, labelStyle, isLightTheme } from "./board.js";
+import { questionFor, cardLine, cardActions, agentTarget, herdrKnows, repoColor, metaLine, statusLines, targetTag, priorityColor, cardLabels, labelStyle, isLightTheme, assigneeAvatars, sinceText, subIssueProgress, isClosed } from "./board.js";
 import { theme, machines } from "herdr";
 
 // The theme color for a key from board.js; a key the theme lacks falls back to dim.
@@ -23,6 +23,26 @@ function labelRow(t, { shown, more }) {
     .when(more > 0, (el) => el.child(h_flex().h(18).items_center().child(div().text_size(11).text_color(t.dim).child(`+${more}`))));
 }
 
+// The card's bottom row: the meta line at the left; at the right the time in the column ("⟶ 3d"), the sub-issue
+// progress ("2/5" and a 40 px bar) and up to 3 assignee circles with initials, then "+N".
+function footerRow(t, card, meta) {
+  const since = sinceText(card.colSince);
+  const sub = subIssueProgress(card);
+  const { shown, more } = assigneeAvatars(card, 3);
+  if (!meta && !since && !sub && shown.length === 0) return null;
+  const avatar = (a) => div().w(18).h(18).flex_shrink_0().rounded(9).bg(themed(t, a.color)).border_1().border_color(t.raised)
+    .flex().items_center().justify_center()
+    .child(div().text_size(9).font_semibold().text_color(t.background).child(a.text));
+  return h_flex().gap(8).items_center()
+    .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(meta))
+    .when(Boolean(since), (el) => el.child(div().flex_shrink_0().text_size(11).text_color(t.dim).child(`⟶ ${since}`)))
+    .when(Boolean(sub), (el) => el.child(h_flex().gap(4).items_center().flex_shrink_0()
+      .child(div().text_size(11).text_color(t.dim).child(sub.text))
+      .child(div().w(40).h(4).rounded(2).bg(t.border).overflow_hidden().child(div().w(Math.round(40 * sub.fraction)).h(4).bg(t.done)))))
+    .when(shown.length > 0, (el) => el.child(h_flex().gap(2).items_center().flex_shrink_0()
+      .children(shown.map(avatar))
+      .when(more > 0, (e) => e.child(div().text_size(10.5).text_color(t.dim).child(`+${more}`)))));
+}
 
 // The card's action buttons (the card and the issue drawer draw the same ones). `idPrefix` keeps element ids unique
 // when the card and the drawer are on screen together; `except` leaves actions out.
@@ -62,15 +82,18 @@ export function renderCard(view, card) {
   const tag = targetTag(card);
   const meta = metaLine(card);
   const labels = cardLabels(card, 3);
+  const closed = isClosed(card);
+  const footer = footerRow(t, card, meta);
   // a press on the title or the empty area opens the issue drawer; the buttons and forms below stay clear of it
   const head = v_flex().id(`open-${key}`).gap(3).cursor_pointer()
     .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); view.openIssue(card, cx); })
     .child(h_flex().gap(6).items_center()
+      .when(closed, (el) => el.child(div().text_color(t.done).text_size(11.5).font_semibold().flex_shrink_0().child("✓")))
       .child(div().text_color(stripe).text_size(11.5).font_semibold().flex_shrink_0().child(card.number != null ? `#${card.number}` : card.task))
-      .child(div().flex_1().truncate().text_size(12).font_medium().child(card.title ?? ""))
+      .child(div().flex_1().truncate().text_size(12).font_medium().when(closed, (el) => el.text_color(t.muted)).child(card.title ?? ""))
       .when(Boolean(prio), (el) => el.child(div().text_size(11).text_color(themed(t, prio)).flex_shrink_0().child(card.priority)))
       .when(Boolean(card.size), (el) => el.child(div().text_size(11).text_color(t.dim).flex_shrink_0().child(card.size))))
-    .when(Boolean(meta), (el) => el.child(div().text_size(11).text_color(t.dim).child(meta)))
+    .when(Boolean(footer), (el) => el.child(footer))
     .when(labels.shown.length > 0, (el) => el.child(labelRow(t, labels)))
     .child(div().text_size(12).text_color(lineColor).child(oneLine(cardLine(card, q, known))))
     .children(status.map((l, i) => div().text_size(11.5).text_color(i === 0 ? t.foreground : i === 2 && l.startsWith("→") ? t.accent : t.muted).child(l)))
