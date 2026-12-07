@@ -27,7 +27,8 @@ archiving cards are a person's acts: the server records them as that person, so 
 - `intercom reply <msg> "<text>"`: answer a question; the agent that asked is woken with it.
 - `intercom send '#N' "<text>"` (or `@login`, or `all`): tell an agent or a person something.
 - `intercom status "<text>"`: say what you are doing.
-- `intercom ask "<question>"`: ask a person, then end your turn; the answer is typed in here.
+- `intercom ask "<question>" [--option "<answer>"]...`: ask a person, then end your turn; the answer is typed in
+  here. Offer the likely answers with `--option`: the person can pick one with one click.
 - `intercom archive '#N'`: only with a person's go-ahead (see the limits).
 
 ## Do

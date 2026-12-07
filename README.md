@@ -144,9 +144,18 @@ Agents (told how by the skill / `AGENTS.md`):
 ```bash
 intercom register --task '#42'
 intercom ask "Redis or in-memory cache?"   # then end the turn; the answer is typed in later
+intercom ask "Cache?" --option "Redis" --option "In-memory"   # proposed answers: the person picks one or writes another
 intercom status "Tests green, writing docs"
 intercom done "Added cache; PR #57"
 ```
+
+**Options.** `intercom ask`, `intercom request` and `intercom send --kind question|request` take `--option <text>`,
+repeated (at most 10, each non-empty and at most 200 characters; the server refuses more). They are stored with the
+message and returned in its JSON as `options` (an empty list when none). In the Herdr panel, each item under Needs you
+has a **Respond** button: it opens a drawer with the whole message, its task, who sent it and from where, the thread
+so far, the proposed options as buttons, and a free-text box. Picking an option or sending text is the same as
+`intercom reply <msg> <text>` (the option's text is the reply, and it closes the question); Esc or ✕ closes the drawer.
+`intercom ls` shows the options after a needs-you item.
 
 Text that starts with `--` is read as a flag. Put `--` before such text: `intercom ask -- "--force no longer works, why?"`.
 
