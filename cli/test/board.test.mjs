@@ -73,3 +73,30 @@ test('approve and start call the server', async () => {
   const ar = await cli(['archive', '#2', '--json']);
   assert.equal(ar.json().column, 'archived');
 });
+
+test('issue prints the GitHub issue and timeline; --json is the server answer', async () => {
+  await seed(1, 'First', 'Backlog');
+  const issue = app.github.issue(REPO, 1);
+  issue.author = 'carol';
+  issue.timeline = [{ __typename: 'IssueComment', createdAt: '2024-03-02T10:00:00Z', author: { login: 'bob' }, body: 'hello there' }];
+  const j = await cli(['issue', '#1', '--json']);
+  assert.equal(j.code, 0, j.stderr);
+  assert.equal(j.json().title, 'First');
+  assert.equal(j.json().timeline[0].body, 'hello there');
+  const r = await cli(['issue', '#1']);
+  assert.match(r.stdout, /acme\/api#1  First  \[open\]  opened by carol/);
+  assert.match(r.stdout, /bob  comment\nhello there/);
+  assert.equal((await cli(['issue', '#99'])).code, 1);
+  assert.equal((await cli(['issue'])).code, 1);
+});
+
+test('comment queues a comment with the (via intercom) attribution', async () => {
+  await seed(1, 'First', 'Backlog');
+  const r = await cli(['comment', '#1', 'looks', 'good']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /comment queued/);
+  const [row] = (await app.db.query('SELECT body FROM gh_comments')).rows;
+  assert.equal(row.body, '**ana (via intercom)**\nlooks good');
+  assert.equal((await cli(['comment', '#1'])).code, 1);
+  assert.equal((await cli(['comment', '#99', 'x'])).code, 1);
+});

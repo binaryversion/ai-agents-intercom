@@ -516,6 +516,23 @@ cmd('archive', async ({ pos, flags }) => {
   if (!flags.json && card.cleanupQueued) out(`cleanup queued on ${card.machine.name}`);
 });
 
+cmd('issue', async ({ pos, flags }) => {
+  if (pos.length !== 1) throw new CliError('usage: intercom issue <task> [--json]');
+  const who = personIdentity(flags);
+  const i = await api('GET', `/tasks/${taskPath(pos[0])}/issue`, undefined, who.token);
+  if (flags.json) return printJson(i);
+  out(`${i.repo}#${i.number}  ${i.title}  [${i.state}${i.stateReason ? `: ${i.stateReason}` : ''}]  opened by ${i.author ?? 'unknown'} ${i.createdAt}`);
+  if (i.body) out(`\n${i.body}`);
+  for (const e of i.timeline) out(`\n${e.at}  ${e.actor ?? 'someone'}  ${e.kind}${e.body ? `\n${e.body}` : ''}`);
+});
+
+cmd('comment', async ({ pos, flags }) => {
+  if (pos.length < 2) throw new CliError('usage: intercom comment <task> <text>');
+  const who = personIdentity(flags);
+  const r = await api('POST', `/tasks/${taskPath(pos[0])}/comment`, { body: pos.slice(1).join(' ') }, who.token);
+  flags.json ? printJson(r) : out(`comment queued on ${pos[0]}`);
+});
+
 // ---------- waker ----------
 
 const log = (s) => process.stderr.write(s + '\n');
