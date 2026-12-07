@@ -92,7 +92,12 @@ export class IssueDrawer {
     this.typing = false;
     this.comment?.set_value(this.drafts.get(card.task) ?? "");
     this.fetch(cx);
-    try { this.focus?.focus(); } catch { /* not drawn yet: Esc works after the first click inside */ }
+    try { this.focus?.focus(); } catch { /* not drawn yet: taken again below */ }
+    // the handle only takes the keyboard once the drawer is drawn: ask again after the first frame
+    const task = this.task;
+    cx.timer.after(50, () => {
+      try { if (this.task === task && !this.typing) this.focus?.focus(); } catch { /* reloaded */ }
+    });
     cx.notify();
   }
 
@@ -254,16 +259,17 @@ export class IssueDrawer {
     return v_flex().gap(5).p(10).rounded(8).border_1().border_color(t.border).bg(t.raised).children(rows);
   }
 
-  // The drawer's top bar: ← Back (side panel) or ✕ (kanban), then Open on GitHub and Copy link.
+  // The drawer's top bar: ← Back on the left (side panel); Open on GitHub, Copy link and ✕ (kanban) on the right.
   bar(layout, url) {
     const t = theme();
     const b = (id, text, action, opts) => this.p.button(`issue-${id}`, text, action, opts);
     const copied = Date.now() - this.copiedAt < 2000;
     return h_flex().gap(6).px(10).h(34).items_center().flex_shrink_0().border_b_1().border_color(t.border)
-      .child(layout === "panel" ? b("back", "← Back", (cx) => this.close(cx), { tip: "Back to the list (Esc)" }) : b("close", "✕", (cx) => this.close(cx), { tip: "Close (Esc)" }))
+      .when(layout === "panel", (el) => el.child(b("back", "← Back", (cx) => this.close(cx), { tip: "Back to the list (Esc)" })))
       .child(div().flex_1())
       .when(Boolean(url), (el) => el.child(b("github", "Open on GitHub", (cx) => cx.open_url(url))))
-      .when(Boolean(url), (el) => el.child(b("copy", copied ? "Copied" : "Copy link", (cx) => this.copyLink(url, cx))));
+      .when(Boolean(url), (el) => el.child(b("copy", copied ? "Copied" : "Copy link", (cx) => this.copyLink(url, cx))))
+      .when(layout === "kanban", (el) => el.child(b("close", "✕", (cx) => this.close(cx), { tip: "Close (Esc)" })));
   }
 
   // layout: "kanban" (a 480 px pane) or "panel" (fills the side panel)
@@ -273,7 +279,7 @@ export class IssueDrawer {
     const issue = this.issue;
     const url = card?.url ?? (issue ? `https://github.com/${issue.repo}/issues/${issue.number}` : null);
     let root = v_flex().id("issue-drawer").min_h(0).bg(t.surface).text_color(t.foreground).text_size(12)
-      .when(layout === "kanban", (el) => el.w(DRAWER_WIDTH).flex_shrink_0().border_l_1().border_color(t.border))
+      .when(layout === "kanban", (el) => el.w(DRAWER_WIDTH).h_full().flex_shrink_0().border_l_1().border_color(t.border))
       .when(layout === "panel", (el) => el.flex_1().w_full())
       .when(Boolean(this.focus), (el) => el.track_focus(this.focus))
       .on_key_down((e, cx) => { if (e.key === "escape" && !this.typing) { cx.stop_propagation(); this.close(cx); } });
