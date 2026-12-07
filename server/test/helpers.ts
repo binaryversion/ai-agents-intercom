@@ -62,6 +62,8 @@ export type FakeIssue = {
   updatedAt: string;
   comments: { id: number; body: string; createdAt: string }[];
   labels: string[];
+  /** subIssuesSummary of the project item content. */
+  subIssues?: { total: number; completed: number };
   /** IssueTimeline: author login, createdAt, stateReason (COMPLETED|NOT_PLANNED), label colors by name (default ededed). */
   author?: string; createdAt?: string; stateReason?: string; labelColors?: Record<string, string>;
   /** IssueTimeline: raw GraphQL timeline nodes (with __typename and createdAt), served `first` at a time. */
@@ -309,6 +311,7 @@ export class FakeGithub {
         repository: { nameWithOwner: i.repo },
         assignees: { nodes: i.assignees.map((login) => ({ login })) },
         labels: { nodes: i.labels.map((name) => ({ name })) },
+        subIssuesSummary: { total: i.subIssues?.total ?? 0, completed: i.subIssues?.completed ?? 0 },
       },
     };
   }
@@ -407,7 +410,7 @@ export class FakeGithub {
     if (i) i.itemId = null;
   }
 
-  setIssue(repo: string, number: number, patch: Partial<Pick<FakeIssue, 'title' | 'body' | 'assignees' | 'state' | 'status' | 'priority' | 'size' | 'labels'>>): FakeIssue {
+  setIssue(repo: string, number: number, patch: Partial<Pick<FakeIssue, 'title' | 'body' | 'assignees' | 'state' | 'status' | 'priority' | 'size' | 'labels' | 'subIssues'>>): FakeIssue {
     const i = this.issue(repo, number);
     if (!i) throw new Error(`no issue ${repo}#${number}`);
     Object.assign(i, patch);

@@ -41,6 +41,7 @@ function itemNode(i) {
       repository: { nameWithOwner: i.repo },
       assignees: { nodes: i.assignees.map((login) => ({ login })) },
       labels: { nodes: (i.labels ?? []).map((name) => ({ name })) },
+      subIssuesSummary: { total: i.subIssues?.total ?? 0, completed: i.subIssues?.completed ?? 0 },
     },
   };
 }
@@ -185,7 +186,7 @@ http.createServer((req, res) => {
         repo: body.repo, number: body.number, nodeId: `I_kwDOAbCdEf${String(n).padStart(6, '0')}`,
         itemId: `PVTI_lADOAbCdEf4AAWxyzgAb${String(n).padStart(4, '0')}`,
         title: body.title, body: body.body ?? '', assignees: body.assignees ?? [], state: 'open',
-        status: body.status ?? null, priority: null, size: null, updatedAt: now(), comments: [], labels: [],
+        status: body.status ?? null, priority: null, size: null, updatedAt: now(), comments: [], labels: [], subIssues: body.subIssues,
       };
       issues.push(issue);
       return json(201, { number: issue.number });

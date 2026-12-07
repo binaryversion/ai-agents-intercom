@@ -96,13 +96,14 @@ async function applyItem(db: Db, item: ProjectItem): Promise<boolean> {
   const at = new Date(item.updatedAt);
   return db.tx(async (c) => {
     await c.query('INSERT INTO tasks(id) VALUES ($1) ON CONFLICT DO NOTHING', [task]);
-    const t = (await c.query('SELECT gh_updated_at, issue_state, status, assignees, in_project, labels FROM tasks WHERE id = $1 FOR UPDATE', [task])).rows[0];
+    const t = (await c.query('SELECT gh_updated_at, issue_state, status, assignees, in_project, labels, sub_total, sub_done FROM tasks WHERE id = $1 FOR UPDATE', [task])).rows[0];
     const card = (await c.query(
       'SELECT c.col, c.agent_id, (a.state = \'active\') AS agent_active FROM cards c LEFT JOIN agents a ON a.id = c.agent_id WHERE c.task = $1 FOR UPDATE OF c',
       [task],
     )).rows[0];
     const unchanged = t.gh_updated_at && new Date(t.gh_updated_at).getTime() === at.getTime() && t.in_project
-      && (t.labels as string[]).join('\n') === item.labels.join('\n');
+      && (t.labels as string[]).join('\n') === item.labels.join('\n')
+      && t.sub_total === item.subTotal && t.sub_done === item.subDone;
     if (unchanged && (card || item.state === 'closed' || item.assignees.length === 0)) {
       await c.query('UPDATE tasks SET in_project = true WHERE id = $1', [task]);
       return false;
@@ -119,7 +120,7 @@ async function applyItem(db: Db, item: ProjectItem): Promise<boolean> {
       const old = (await c.query(
         "SELECT c.col, (a.state = 'active') AS agent_active FROM cards c LEFT JOIN agents a ON a.id = c.agent_id WHERE c.task = $1 FOR UPDATE OF c", [m.id],
       )).rows[0];
-      await c.query("UPDATE cards SET col = 'archived', updated_at = now() WHERE task = $1 AND col <> 'archived'", [m.id]);
+      await c.query("UPDATE cards SET col = 'archived', col_since = now(), updated_at = now() WHERE task = $1 AND col <> 'archived'", [m.id]);
       if (old && old.col !== 'archived' && LIVE.includes(old.col)) {
         // its agent keeps running under the old id: say so, and take the needs-you label off the old card
         if (old.col === 'needs_you') await enqueueLabel(c, m.id, 'needs-you', false);
@@ -132,8 +133,8 @@ async function applyItem(db: Db, item: ProjectItem): Promise<boolean> {
     await queue(c, movedNotices);
     await c.query(
       `UPDATE tasks SET repo=$2, issue_number=$3, issue_node_id=$4, item_id=$5, title=$6, body=$7, assignees=$8, status=$9,
-         priority=$10, size=$11, issue_state=$12, gh_updated_at=$13, in_project=true, labels=$14 WHERE id=$1`,
-      [task, item.repo, item.number, item.issueNodeId, item.itemId, item.title, item.body, item.assignees, item.status, item.priority, item.size, item.state, at.toISOString(), item.labels],
+         priority=$10, size=$11, issue_state=$12, gh_updated_at=$13, in_project=true, labels=$14, sub_total=$15, sub_done=$16 WHERE id=$1`,
+      [task, item.repo, item.number, item.issueNodeId, item.itemId, item.title, item.body, item.assignees, item.status, item.priority, item.size, item.state, at.toISOString(), item.labels, item.subTotal, item.subDone],
     );
     const notices: Notice[] = [];
     const key = `${task}@${at.toISOString()}`;
@@ -165,7 +166,7 @@ async function applyItem(db: Db, item: ProjectItem): Promise<boolean> {
     if (LIVE.includes(cur)) {
       for (const login of (t.assignees as string[]).filter((l) => !item.assignees.includes(l))) notices.push(...lostAssignee(task, login, display, key));
     }
-    if (col !== cur) await c.query('UPDATE cards SET col = $2, updated_at = now() WHERE task = $1', [task, col]);
+    if (col !== cur) await c.query('UPDATE cards SET col = $2, col_since = now(), updated_at = now() WHERE task = $1', [task, col]);
     // the label is not a Status, so leaving needs_you from GitHub still has to take it off
     if (cur === 'needs_you' && col !== 'needs_you') await enqueueLabel(c, task, 'needs-you', false);
     await queue(c, notices);
@@ -248,7 +249,7 @@ export async function syncOnce(db: Db, gh: Github, _config?: Config): Promise<{ 
         notices.push({ to: `task:${t.id}`, task: t.id, key: `${key}:t`, body });
         for (const login of t.assignees as string[]) notices.push({ to: `person:${login}`, task: t.id, key: `${key}:p:${login}`, body });
       } else if (card.col !== 'archived') {
-        await c.query("UPDATE cards SET col = 'archived', updated_at = now() WHERE task = $1", [t.id]);
+        await c.query("UPDATE cards SET col = 'archived', col_since = CASE WHEN col <> 'archived' THEN now() ELSE col_since END, updated_at = now() WHERE task = $1", [t.id]);
       }
     }
     await queue(c, notices);

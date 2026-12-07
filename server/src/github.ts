@@ -11,6 +11,8 @@ export type ProjectItem = {
   itemId: string; projectId: string; issueNodeId: string; repo: string; number: number; title: string; body: string;
   url: string; state: 'open' | 'closed'; assignees: string[]; status: string | null; priority: string | null; size: string | null;
   updatedAt: string; labels: string[];
+  /** subIssuesSummary: how many sub-issues, how many completed (0/0 when none). */
+  subTotal: number; subDone: number;
 };
 
 export type RepoLabel = { name: string; color: string; description: string | null };
@@ -71,6 +73,7 @@ const ITEMS_QUERY = `query ProjectItems($login: String!, $number: Int!, $cursor:
                 repository { nameWithOwner }
                 assignees(first: 20) { nodes { login } }
                 labels(first: 50) { nodes { name } }
+                subIssuesSummary { total completed }
               }
             }
           }
@@ -205,6 +208,7 @@ export function createGithub(config: Config, fetchFn: typeof fetch, opts: { time
           status: field('Status'), priority: field('Priority'), size: field('Size'),
           // only the first 50 labels of an issue are read; an issue with more shows those 50
           labels: (c.labels?.nodes ?? []).filter((l: any) => typeof l?.name === 'string').map((l: any) => l.name as string).sort(),
+          subTotal: Number(c.subIssuesSummary?.total) || 0, subDone: Number(c.subIssuesSummary?.completed) || 0,
           updatedAt: Date.parse(itemAt) >= Date.parse(issueAt) ? itemAt : issueAt,
         });
       }
