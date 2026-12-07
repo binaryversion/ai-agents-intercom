@@ -8,7 +8,7 @@ import { showAgent } from "./show.js";
 import { renderCard, renderGroup, themed } from "./card-view.js";
 import { IssueDrawer } from "./issue-view.js";
 import { applyFilters, emptyFilters, kanbanKey } from "./board.js";
-import { loadPrefs, filterButtons, menuPanel } from "./filters-view.js";
+import { loadPrefs, filterButtons, menuPanel, closeMenu } from "./filters-view.js";
 import { makeNavInputs, keyRoot, selectable, helpPanel } from "./keys-view.js";
 import { theme, notify, checking, machines, spaces } from "herdr";
 
@@ -75,6 +75,7 @@ export class BoardView {
     if (!q) return;
     const key = `b-${card.task}`;
     this.form = null;
+    closeMenu(this);
     p.replyTo = p.replyTo?.key === key ? null : { key, short: q.short };
     p.replyInput().set_value("");
     if (p.replyTo) cx.timer.after(60, () => { try { p.replyInput().focus(); } catch { /* not drawn */ } });
@@ -87,7 +88,10 @@ export class BoardView {
     const filter = this.filterInput?.value() ?? "";
     const shown = applyFilters(this.cards, this.filters);
     if (this.panel.kanban) return kanbanColumns(shown, { filter, limits: this.limits, sort: this.sort }).map((c) => ({ key: c.key, cards: c.cards }));
-    return groupCards(shown, { filter, todoOpen: this.todoOpen, sort: this.sort }).map((g) => ({ key: g.key, cards: g.cards }));
+    // a folded group draws no cards (the TO DO group already comes back empty when folded), unless the text filter is on
+    const filtering = filter.trim() !== "";
+    return groupCards(shown, { filter, todoOpen: this.todoOpen, sort: this.sort })
+      .map((g) => ({ key: g.key, cards: g.key !== "todo" && !filtering && this.panel.folded(`board:${g.key}`) ? [] : g.cards }));
   }
 
   filterState() {

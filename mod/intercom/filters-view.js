@@ -3,7 +3,7 @@
 // Approve drop-downs, and close on a press outside them, on Esc, or on a second press of their button.
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { filterOptions, filterSummary, parsePrefs, FILTER_KINDS, SORT_KEYS, labelStyle, isLightTheme } from "./board.js";
+import { filterOptions, filterSummary, parsePrefs, FILTER_KINDS, SORT_KEYS, sortChoices, labelStyle, isLightTheme } from "./board.js";
 import { theme, checking } from "herdr";
 
 const prefsKey = (view) => `filters:${view.panel.login ?? ""}`;
@@ -22,6 +22,7 @@ export function loadPrefs(view) {
 }
 
 function savePrefs(view) {
+  if (!view.panel.login) return; // who the choices belong to is not known yet
   try { localStorage.setItem(prefsKey(view), JSON.stringify({ filters: view.filters, sort: view.sort })); } catch { /* ignore */ }
 }
 
@@ -125,7 +126,7 @@ export function menuPanel(view, cards) {
       .child(h_flex().gap(6).pb(4)
         .child(dirBtn("asc", "↑ Ascending", asc, "asc"))
         .child(dirBtn("desc", "↓ Descending", !asc, "desc")))
-      .children(SORT_KEYS.map(([key, label]) => h_flex().id(`sortkey-${key}`).gap(6).px(4).py(2).rounded(4).cursor_pointer()
+      .children(sortChoices(cards).map(([key, label]) => h_flex().id(`sortkey-${key}`).gap(6).px(4).py(2).rounded(4).cursor_pointer()
         .hover((s) => s.bg(t.surface))
         .on_mouse_down("left", (_e, cx) => {
           cx.stop_propagation();

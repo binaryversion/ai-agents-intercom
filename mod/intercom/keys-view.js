@@ -24,7 +24,8 @@ export const KEY_HELP = [
 export function makeNavInputs(view, cx) {
   makeMenuInput(view);
   view.keys = cx.focus_handle();
-  for (const [key] of KANBAN_COLUMNS) view.scrolls[key] = ScrollHandle.new();
+  // kanban columns scroll to the selection; the side panel list is one scroll area and is not moved
+  if (view.panel.kanban) for (const [key] of KANBAN_COLUMNS) view.scrolls[key] = ScrollHandle.new();
   const watch = (state, name) => {
     if (!state) return;
     state.on("focus", () => { view.typing.add(name); });
@@ -67,18 +68,36 @@ export function helpPanel(view) {
       .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.dim).child(what))));
 }
 
+// The selected card, only if it is drawn now (not hidden by a filter, a column limit or a fold); else no selection.
 function selectedCard(view) {
-  return view.sel ? view.cards.find((c) => c.task === view.sel) ?? null : null;
+  if (!view.sel) return null;
+  for (const c of view.navColumns()) {
+    const card = c.cards.find((x) => x.task === view.sel);
+    if (card) return card;
+  }
+  view.sel = null;
+  return null;
 }
 
 function moveTo(view, key) {
   const cols = view.navColumns();
-  const next = moveSelection(cols.map((c) => c.cards.map((x) => x.task)), view.sel, key);
+  let ids = cols.map((c) => c.cards.map((x) => x.task));
+  // the side panel is one vertical list: up and down run through all groups, left and right jump between them
+  const vertical = ["up", "down", "j", "k"].includes(key);
+  if (!view.panel.kanban && vertical) ids = [ids.flat()];
+  const next = moveSelection(ids, view.sel, key);
   view.sel = next;
-  // bring the card into view in its kanban column
-  const col = cols.find((c) => c.cards.some((x) => x.task === next));
+  const col = view.panel.kanban ? cols.find((c) => c.cards.some((x) => x.task === next)) : null;
   const h = col && view.scrolls[col.key];
   if (h) { try { h.scroll_to_item(col.cards.findIndex((x) => x.task === next)); } catch { /* not attached yet */ } }
+}
+
+// Whether a text box has the keyboard; a flag whose box is not drawn any more is dropped.
+function typingNow(view) {
+  if (!view.panel.replyTo) view.typing.delete("reply");
+  if (!view.menu) view.typing.delete("menu");
+  if (!view.form) { view.typing.delete("model"); view.typing.delete("effort"); }
+  return view.typing.size > 0;
 }
 
 const ARROWS = { up: "up", arrowup: "up", down: "down", arrowdown: "down", left: "left", arrowleft: "left", right: "right", arrowright: "right" };
@@ -89,11 +108,14 @@ export function onKey(view, e, cx) {
   if (view.drawer.typing) return; // the comment box has the keyboard
   const name = String(e.key ?? "").toLowerCase();
   if (name === "escape") {
-    // the open menu, else the help, else the open form or reply box; either way the keyboard returns to the board
-    if (view.menu) closeMenu(view);
-    else if (view.help) view.help = false;
-    else if (view.form) view.form = null;
-    else if (p.replyTo) p.replyTo = null;
+    // typing: only leave the box. Else the open menu, help, form, reply box, then the drawer.
+    if (!typingNow(view)) {
+      if (view.menu) closeMenu(view);
+      else if (view.help) view.help = false;
+      else if (view.form) view.form = null;
+      else if (p.replyTo) p.replyTo = null;
+      else if (view.drawer.task) view.drawer.close(cx);
+    }
     view.typing.clear();
     try { view.keys.focus(); } catch { /* ignore */ }
     cx.stop_propagation();
@@ -102,7 +124,7 @@ export function onKey(view, e, cx) {
   }
   if (m.control || m.alt || m.platform || m.function) return;
   try { if (view.keys.is_focused()) view.typing.clear(); } catch { /* ignore */ } // no box has it: a flag left by a box that went away
-  if (view.typing.size) return;
+  if (typingNow(view)) return;
   if (!p.kanban && view.drawer.task) return; // the side panel's drawer replaces the list
   const ch = e.key_char || e.key;
   const done = () => { cx.stop_propagation(); cx.notify(); };

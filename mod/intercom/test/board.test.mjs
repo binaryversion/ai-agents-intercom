@@ -484,7 +484,7 @@ assert.equal(labelStyle("zz", true).ring, true);
 
 // ---------- filters, sort, selection ----------
 {
-  const { filterOptions, applyFilters, sortCards, moveSelection, parsePrefs, filterSummary, NO_LABELS, emptyFilters } = await import("../board.js");
+  const { sortChoices, filterOptions, applyFilters, sortCards, moveSelection, parsePrefs, filterSummary, NO_LABELS, emptyFilters } = await import("../board.js");
   const L = (name, color = "ff0000") => ({ name, color });
   const cs = [
     card({ number: 1, title: "b one", repo: "o/a", assignees: ["ann", "bob"], labels: [L("bug"), L("needs-you")], ghUpdatedAt: "2026-01-03" }),
@@ -521,10 +521,12 @@ assert.equal(labelStyle("zz", true).ring, true);
   assert.deepEqual(nums(sortCards(cs, { key: "updated", dir: "desc" })), [1, 10, 2, 3]); // no time: last both ways
   assert.deepEqual(nums(sortCards(cs, { key: "title", dir: "asc" })), [2, 1, 3, 10]); // case-insensitive
   assert.deepEqual(nums(sortCards(cs, { key: "title", dir: "desc" })), [10, 3, 1, 2]);
-  assert.deepEqual(nums(sortCards(cs, { key: "created", dir: "desc" })), [10, 3, 2, 1]); // no created time: number
+  assert.deepEqual(nums(sortCards(cs, { key: "created", dir: "desc" })), [1, 2, 3, 10]); // no creation time: by number
+  assert.deepEqual(sortChoices(cs).map((k) => k[0]), ["board", "updated", "number", "title"]);
   const cr = [card({ number: 1, ghCreatedAt: "2026-02-01" }), card({ number: 2, ghCreatedAt: "2026-01-01" })];
   assert.deepEqual(nums(sortCards(cr, { key: "created", dir: "asc" })), [2, 1]);
   assert.deepEqual(nums(sortCards(cr, { key: "created", dir: "desc" })), [1, 2]);
+  assert.ok(sortChoices(cr).some((k) => k[0] === "created"));
   assert.deepEqual(nums(cs), [1, 2, 3, 10]); // the input is not changed
   // kanban and panel apply the sort inside each column
   const kc = kanbanColumns([card({ number: 1, column: "running" }), card({ number: 2, column: "running" })], { sort: { key: "number", dir: "desc" } });

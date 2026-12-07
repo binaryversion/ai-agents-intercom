@@ -35,7 +35,7 @@ export function cardButtons(view, card, { idPrefix = "", except = [] } = {}) {
   const target = agentTarget(card.machine, card.terminal, p.me);
   const known = target ? herdrKnows(target, machines()) : true;
   return cardActions(card, q).filter((a) => !except.includes(a)).map((a) => {
-    if (a === "reply") return btn("reply", "Reply…", (cx) => { view.form = null; p.replyTo = replyOpen ? null : { key, short: q.short }; p.replyInput().set_value(""); cx.notify(); });
+    if (a === "reply") return btn("reply", "Reply…", (cx) => view.openReply(card, cx));
     if (a === "show" && target && known) return btn("show", "Show", (cx) => view.show(card, target, cx), { tip: "Show the agent in Herdr" });
     if (a === "archive") return btn("archive", "Archive", (cx) => view.act("archive", ["archive", ...p.asArgs(), "--", card.task], card.task, cx));
     if (a === "open" && /^https?:\/\//.test(card.url ?? "")) return btn("open", "↗", (cx) => cx.open_url(card.url), { tip: "Open on GitHub" });

@@ -448,7 +448,7 @@ export function propertyRows(card) {
 
 // ---------- filters, sort and keyboard selection (#115, #117) ----------
 
-export const NO_LABELS = "\u0000no-labels"; // the "No labels" option of the Label filter
+export const NO_LABELS = "(no labels)"; // the "No labels" option of the Label filter
 export const FILTER_KINDS = ["assignee", "label", "repo"];
 export const emptyFilters = () => ({ assignee: [], label: [], repo: [] });
 
@@ -496,12 +496,14 @@ export function applyFilters(cards, filters) {
 
 export const SORT_KEYS = [["board", "Board order"], ["updated", "Updated"], ["created", "Created"], ["number", "Number"], ["title", "Title"]];
 
-const createdOf = (c) => c.ghCreatedAt ?? c.createdAt ?? null;
+const createdOf = (c) => c.ghCreatedAt ?? null; // cards carry no creation time yet: the menu offers Created only when one does
+
+/** The sort choices to offer for these cards (Created only when a card has a GitHub creation time). */
+export const sortChoices = (cards) => SORT_KEYS.filter(([k]) => k !== "created" || cards.some((c) => createdOf(c) != null));
 
 /**
  * A sorted copy of `cards` (a column's cards). sort = { key, dir: "asc"|"desc" }. "board" keeps the order given.
- * A card without the time sorts last whatever the direction. Created uses the creation time when every card has
- * one, else the issue number (numbers grow with time). Ties fall back to the number.
+ * A card without the time sorts last whatever the direction. Ties fall back to the number.
  */
 export function sortCards(cards, sort) {
   const key = sort?.key ?? "board";
@@ -515,7 +517,7 @@ export function sortCards(cards, sort) {
   };
   let cmp;
   if (key === "updated") cmp = time((c) => c.ghUpdatedAt ?? null);
-  else if (key === "created") cmp = cards.every((c) => createdOf(c) != null) ? time(createdOf) : (a, b) => byNum(a, b) * sign;
+  else if (key === "created") cmp = time(createdOf);
   else if (key === "number") cmp = (a, b) => byNum(a, b) * sign;
   else if (key === "title") cmp = (a, b) => (String(a.title ?? "").toLowerCase().localeCompare(String(b.title ?? "").toLowerCase()) * sign) || byNum(a, b);
   else return cards;
