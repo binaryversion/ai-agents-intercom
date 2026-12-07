@@ -43,7 +43,7 @@ export async function resetDb(db: Db): Promise<void> {
  *   { data: { updateProjectV2ItemFieldValue: { projectV2Item: { id } } } }
  *
  * RepoLabels  variables { owner, name }
- *   { data: { repository: { labels: { nodes: [{ name, color, description }] } } } }
+ *   { data: { repository: { labels: { pageInfo: { hasNextPage, endCursor }, nodes: [{ name, color, description }] } } } }  (variables also cursor)
  *   Colours come from setLabelColor (default ededed); repos in `unreadableRepos` answer repository null plus a NOT_FOUND error.
  *   Items carry labels: { nodes: [{ name }] }.
  *
@@ -81,6 +81,8 @@ export class FakeGithub {
   labelInfo = new Map<string, Map<string, { color: string; description: string | null }>>();
   /** Repos the App cannot read: the RepoLabels query answers repository null. */
   unreadableRepos = new Set<string>();
+  /** Labels per RepoLabels page (GitHub allows 100). */
+  labelPageSize = 100;
   server: http.Server;
   url = '';
   /** Project items whose content is not an Issue (DraftIssue, PullRequest, or null). */
@@ -235,10 +237,16 @@ export class FakeGithub {
       const repo = `${v.owner}/${v.name}`;
       if (this.unreadableRepos.has(repo)) return json(200, { data: { repository: null }, errors: [{ type: 'NOT_FOUND', path: ['repository'], message: `Could not resolve to a Repository with the name '${repo}'.` }] });
       const names = new Set([...(this.repoLabels.get(repo) ?? []), ...(this.labelInfo.get(repo)?.keys() ?? []), ...this.issues.filter((i) => i.repo === repo).flatMap((i) => i.labels)]);
-      return json(200, { data: { repository: { labels: { nodes: [...names].map((name) => {
+      const all = [...names].map((name) => {
         const info = this.labelInfo.get(repo)?.get(name);
         return { name, color: info?.color ?? 'ededed', description: info?.description ?? null };
-      }) } } } });
+      });
+      const start = v.cursor ? Number(Buffer.from(String(v.cursor), 'base64').toString('utf8')) : 0;
+      const page = all.slice(start, start + this.labelPageSize);
+      const end = start + page.length;
+      return json(200, { data: { repository: { labels: {
+        pageInfo: { hasNextPage: end < all.length, endCursor: Buffer.from(String(end)).toString('base64') }, nodes: page,
+      } } } });
     }
     if (/\bSetStatus\b/.test(q)) {
       const issue = this.issues.find((i) => i.itemId === v.item);

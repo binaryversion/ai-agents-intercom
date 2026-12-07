@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { startTestApp, resetDb, testKeyPair } from './helpers.ts';
 import { createGithub, ghError, type GhError } from '../src/github.ts';
-import { syncOnce, startSync, backoffMs, reposDue, NOTICE_MAX_TRIES, LABELS_REFRESH_MS, LABELS_RETRY_MS } from '../src/sync.ts';
+import { syncOnce, startSync, backoffMs, reposDue, NOTICE_MAX_TRIES, LABELS_REFRESH_MS } from '../src/sync.ts';
 
 let t: Awaited<ReturnType<typeof startTestApp>>;
 let gh: ReturnType<typeof createGithub>;
@@ -19,7 +19,7 @@ before(async () => {
 after(async () => { await t.close(); });
 beforeEach(async () => {
   await resetDb(t.db); t.github.issues = []; t.github.calls = [];
-  t.github.repoLabels.clear(); t.github.labelInfo.clear(); t.github.unreadableRepos.clear();
+  t.github.repoLabels.clear(); t.github.labelInfo.clear(); t.github.unreadableRepos.clear(); t.github.labelPageSize = 100;
 });
 
 const sync = () => syncOnce(t.db, gh, t.config);
@@ -421,41 +421,84 @@ test('sync: a label change on an item whose updatedAt did not move is still stor
   assert.deepEqual((await t.db.query('SELECT labels FROM tasks WHERE id = $1', [ID(1)])).rows[0].labels, ['late']);
 });
 
-test('sync: label colours are read on first sight, then only after 10 minutes or for a label not stored yet', async () => {
+const ago = (ms: number) => t.db.query("UPDATE sync_state SET value = (SELECT jsonb_object_agg(k, jsonb_set(v, '{at}', to_jsonb((extract(epoch FROM now()) * 1000)::bigint - $1::bigint))) FROM jsonb_each(value) e(k, v)) WHERE key = 'repo_labels_tried'", [ms]);
+
+test('sync: label colours are read on first sight, then after 10 minutes or for a label the repo had not shown', async () => {
   t.github.addIssue({ repo: REPO, number: 1, title: 'One', body: '', assignees: ['ana'] }).labels.push('bug');
   t.github.setLabelColor(REPO, 'bug', 'ff0000');
   await sync();
   const after1 = labelCalls();
   await sync();
   assert.equal(labelCalls() - after1, 1, 'second poll: only the project items request');
-  // a label unknown to repo_labels, but the last try is under a minute old: wait
+  // a label the repo did not have before: read at once
   t.github.issue(REPO, 1)!.labels.push('new');
   t.github.setLabelColor(REPO, 'new', '00ff00');
-  await sync();
-  assert.deepEqual(await colors(), { bug: 'ff0000' });
-  // an hour-old try is not needed: a minute is
-  await t.db.query("UPDATE sync_state SET value = jsonb_set(value, '{acme/app}', to_jsonb((extract(epoch FROM now()) * 1000)::bigint - 61000)) WHERE key = 'repo_labels_tried'");
   await sync();
   assert.deepEqual(await colors(), { bug: 'ff0000', new: '00ff00' });
   // a colour change is picked up after 10 minutes
   t.github.setLabelColor(REPO, 'bug', '0000FF');
   await sync();
   assert.equal((await colors()).bug, 'ff0000');
-  await t.db.query("UPDATE sync_state SET value = jsonb_set(value, '{acme/app}', to_jsonb((extract(epoch FROM now()) * 1000)::bigint - 601000)) WHERE key = 'repo_labels_tried'");
+  await ago(601_000);
   await sync();
   assert.equal((await colors()).bug, '0000ff');
 });
 
-test('reposDue: first sight, 10 minutes, unknown label after a minute', () => {
+test('sync: a label still missing after a read is settled until the next 10-minute read', async () => {
+  const i = t.github.addIssue({ repo: REPO, number: 1, title: 'One', body: '', assignees: ['ana'] });
+  i.labels.push('a', 'b', 'c');
+  t.github.labelPageSize = 1;
+  // a repo with more labels than the read cap: 'zz' is on the issue but never comes back
+  for (let n = 0; n < 510; n++) t.github.setLabelColor(REPO, `l${String(n).padStart(3, '0')}`, 'aaaaaa');
+  i.labels.push('zz');
+  await sync();
+  assert.equal((await colors()).zz, undefined);
+  const n = labelCalls();
+  await sync();
+  await sync();
+  assert.equal(labelCalls() - n, 2, 'one items request per poll, no label reads');
+  await ago(601_000);
+  const m = labelCalls();
+  await sync();
+  assert.ok(labelCalls() - m > 1, 'read again after 10 minutes');
+});
+
+test('sync: repoLabels reads every page up to 500 labels', async () => {
+  t.github.addIssue({ repo: REPO, number: 1, title: 'One', body: '', assignees: ['ana'] });
+  for (let n = 0; n < 130; n++) t.github.setLabelColor(REPO, `l${n}`, 'AAAAAA');
+  t.github.labelPageSize = 50;
+  await sync();
+  assert.equal(Object.keys(await colors()).length, 130);
+  for (let n = 130; n < 700; n++) t.github.setLabelColor(REPO, `l${n}`, 'aaaaaa');
+  await ago(601_000);
+  await sync();
+  assert.equal(Object.keys(await colors()).length, 500);
+});
+
+test('sync: tried entries of repos that left the project are dropped', async () => {
+  t.github.addIssue({ repo: REPO, number: 1, title: 'One', body: '', assignees: ['ana'] });
+  t.github.addIssue({ repo: 'acme/other', number: 1, title: 'Two', body: '', assignees: ['ana'] });
+  await sync();
+  const keys = async () => Object.keys((await t.db.query("SELECT value FROM sync_state WHERE key = 'repo_labels_tried'")).rows[0].value).sort();
+  assert.deepEqual(await keys(), ['acme/app', 'acme/other']);
+  t.github.removeFromProject('acme/other', 1);
+  await sync();
+  assert.deepEqual(await keys(), ['acme/app']);
+});
+
+test('reposDue: first sight, 10 minutes, a label neither stored nor already found missing', () => {
   const known = new Map([['a/b', new Set(['bug'])]]);
   const items = [{ repo: 'a/b', labels: ['bug'] }, { repo: 'c/d', labels: [] }];
   const now = 10_000_000;
   assert.deepEqual(reposDue(items, {}, known, now), ['a/b', 'c/d']);
-  assert.deepEqual(reposDue(items, { 'a/b': now - 1000, 'c/d': now - 1000 }, known, now), []);
-  assert.deepEqual(reposDue(items, { 'a/b': now - LABELS_REFRESH_MS, 'c/d': now - 1000 }, known, now), ['a/b']);
+  assert.deepEqual(reposDue(items, { 'a/b': { at: now - 1000 }, 'c/d': { at: now - 1000 } }, known, now), []);
+  assert.deepEqual(reposDue(items, { 'a/b': { at: now - LABELS_REFRESH_MS }, 'c/d': { at: now - 1000 } }, known, now), ['a/b']);
   const unknown = [{ repo: 'a/b', labels: ['bug', 'other'] }];
-  assert.deepEqual(reposDue(unknown, { 'a/b': now - 1000 }, known, now), []);
-  assert.deepEqual(reposDue(unknown, { 'a/b': now - LABELS_RETRY_MS }, known, now), ['a/b']);
+  assert.deepEqual(reposDue(unknown, { 'a/b': { at: now - 1000 } }, known, now), ['a/b']);
+  assert.deepEqual(reposDue(unknown, { 'a/b': { at: now - 1000, unknown: ['other'] } }, known, now), []);
+  // a failed read waits the full 10 minutes whatever the labels
+  assert.deepEqual(reposDue(unknown, { 'a/b': { at: now - 1000, failed: true } }, known, now), []);
+  assert.deepEqual(reposDue(unknown, { 'a/b': { at: now - LABELS_REFRESH_MS, failed: true } }, known, now), ['a/b']);
 });
 
 test('sync: a repo whose labels cannot be read does not stall the poll', async () => {
@@ -472,11 +515,25 @@ test('sync: a repo whose labels cannot be read does not stall the poll', async (
   const n = labelCalls();
   await sync();
   assert.equal(labelCalls() - n, 1);
+  await ago(59_000 * 9);
+  await sync();
+  assert.equal(labelCalls() - n, 2, 'still waiting');
+  await ago(601_000);
+  await sync();
+  assert.equal(labelCalls() - n, 5, 'the unreadable repo and the open one are read again');
 });
 
-test('sync: a rate-limited label read is thrown for the back-off, after the items are stored', async () => {
+test('sync: any retryable label error (GraphQL RATE_LIMITED without retry-after, 5xx) is thrown for the back-off, after the items are stored', async () => {
   t.github.addIssue({ repo: REPO, number: 1, title: 'One', body: '', assignees: ['ana'] });
-  const limited = { ...gh, repoLabels: async () => { throw ghError('retry', 429, 'rate limited', 5000); } };
-  await assert.rejects(syncOnce(t.db, limited, t.config), (e: any) => e.kind === 'retry' && backoffMs(e, 1, 30) === 5000);
+  // the project items come through; the label read right after is answered with the injected error
+  const limited = { ...gh, projectItems: async () => { const r = await gh.projectItems(); t.github.failNextGraphql([{ type: 'RATE_LIMITED', message: 'API rate limit exceeded' }]); return r; } };
+  await assert.rejects(syncOnce(t.db, limited, t.config), (e: any) => e.kind === 'retry' && e.retryAfterMs === null && backoffMs(e, 1, 30) === 10_000);
   assert.equal((await card(1)).col, 'todo');
+  // not noted as tried: read at the next poll
+  await sync();
+  assert.deepEqual(Object.keys(await colors()), []);
+  assert.ok((await t.db.query("SELECT 1 FROM sync_state WHERE key = 'repo_labels_tried' AND value ? 'acme/app'")).rowCount === 1);
+  const down = { ...gh, repoLabels: async () => { throw ghError('retry', 502, 'bad gateway'); } };
+  await t.db.query("DELETE FROM sync_state WHERE key = 'repo_labels_tried'");
+  await assert.rejects(syncOnce(t.db, down, t.config), (e: any) => e.status === 502);
 });

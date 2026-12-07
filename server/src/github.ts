@@ -80,9 +80,12 @@ const ITEMS_QUERY = `query ProjectItems($login: String!, $number: Int!, $cursor:
   }
 }`;
 
-const LABELS_QUERY = `query RepoLabels($owner: String!, $name: String!) {
+/** The most labels of one repo that are read (5 pages of 100). */
+const MAX_REPO_LABELS = 500;
+
+const LABELS_QUERY = `query RepoLabels($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
-    labels(first: 100) { nodes { name color description } }
+    labels(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { name color description } }
   }
 }`;
 
@@ -200,7 +203,8 @@ export function createGithub(config: Config, fetchFn: typeof fetch, opts: { time
           title: c.title, body: c.body ?? '', url: c.url, state: c.state === 'CLOSED' ? 'closed' : 'open',
           assignees: (c.assignees?.nodes ?? []).map((a: any) => a.login),
           status: field('Status'), priority: field('Priority'), size: field('Size'),
-          labels: (c.labels?.nodes ?? []).map((l: any) => String(l?.name)).filter((l: string) => l !== 'undefined').sort(),
+          // only the first 50 labels of an issue are read; an issue with more shows those 50
+          labels: (c.labels?.nodes ?? []).filter((l: any) => typeof l?.name === 'string').map((l: any) => l.name as string).sort(),
           updatedAt: Date.parse(itemAt) >= Date.parse(issueAt) ? itemAt : issueAt,
         });
       }
@@ -211,13 +215,25 @@ export function createGithub(config: Config, fetchFn: typeof fetch, opts: { time
 
   async function repoLabels(repo: string): Promise<RepoLabel[]> {
     const [owner, name] = repo.split('/');
-    const data = await graphql<{ repository: null | { labels: { nodes: any[] } } }>('RepoLabels', LABELS_QUERY, { owner, name });
-    if (!data?.repository) throw ghError('fatal', 200, `GitHub repository ${repo} not found`);
-    return (data.repository.labels?.nodes ?? []).filter((l) => typeof l?.name === 'string').map((l) => ({
-      name: l.name as string,
-      color: typeof l.color === 'string' && /^[0-9a-f]{6}$/i.test(l.color) ? l.color.toLowerCase() : 'ededed',
-      description: typeof l.description === 'string' ? l.description : null,
-    }));
+    const out: RepoLabel[] = [];
+    let cursor: string | null = null;
+    while (out.length < MAX_REPO_LABELS) {
+      const data: { repository: null | { labels: { pageInfo?: { hasNextPage: boolean; endCursor: string | null }; nodes: any[] } } } =
+        await graphql('RepoLabels', LABELS_QUERY, { owner, name, cursor });
+      if (!data?.repository) throw ghError('fatal', 200, `GitHub repository ${repo} not found`);
+      const l = data.repository.labels;
+      for (const n of l?.nodes ?? []) {
+        if (typeof n?.name !== 'string') continue;
+        out.push({
+          name: n.name,
+          color: typeof n.color === 'string' && /^[0-9a-f]{6}$/i.test(n.color) ? n.color.toLowerCase() : 'ededed',
+          description: typeof n.description === 'string' ? n.description : null,
+        });
+      }
+      if (!l?.pageInfo?.hasNextPage) break;
+      cursor = l.pageInfo.endCursor;
+    }
+    return out.slice(0, MAX_REPO_LABELS);
   }
 
   async function statusField() {

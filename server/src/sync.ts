@@ -12,21 +12,23 @@ const SYSTEM: Auth = { kind: 'person', login: 'intercom' };
 const LOCK_KEY = 727275;
 const LIVE: Column[] = ['running', 'needs_you'];
 
-/** A repo's label colours are read when first seen, then at most this often. */
+/** A repo's label colours are read when first seen, then at most this often (also the wait after a failed read). */
 export const LABELS_REFRESH_MS = 10 * 60_000;
-/** A label missing from repo_labels, or a failed read, is tried again after this long at the earliest. */
-export const LABELS_RETRY_MS = 60_000;
+
+/** What was last done for a repo: when (ms), whether the read failed, and the item labels the repo did not have after a good read. */
+export type LabelsTried = { at: number; failed?: true; unknown?: string[] };
 
 /**
- * Repos whose label colours to read now. `lastTry` is when each repo was last tried (ms); `known` the label names stored
- * per repo. Due: never tried, or tried 10 minutes ago, or an item carries a label not stored yet (and the last try is over a minute old).
+ * Repos whose label colours to read now. `tried` is what was last done per repo; `known` the label names stored per repo.
+ * Due: never tried, or tried 10 minutes ago (a failed read too), or, after a good read, an item carries a label that
+ * neither the repo has nor an earlier read already found missing.
  */
-export function reposDue(items: { repo: string; labels: string[] }[], lastTry: Record<string, number>, known: Map<string, Set<string>>, now: number): string[] {
+export function reposDue(items: { repo: string; labels: string[] }[], tried: Record<string, LabelsTried>, known: Map<string, Set<string>>, now: number): string[] {
   const due = new Set<string>();
   for (const it of items) {
-    const at = lastTry[it.repo];
-    if (at === undefined || now - at >= LABELS_REFRESH_MS) due.add(it.repo);
-    else if (now - at >= LABELS_RETRY_MS && it.labels.some((l) => !known.get(it.repo)?.has(l))) due.add(it.repo);
+    const t = tried[it.repo];
+    if (t === undefined || now - t.at >= LABELS_REFRESH_MS) due.add(it.repo);
+    else if (!t.failed && it.labels.some((l) => !known.get(it.repo)?.has(l) && !t.unknown?.includes(l))) due.add(it.repo);
   }
   return [...due].sort();
 }
@@ -171,17 +173,19 @@ async function applyItem(db: Db, item: ProjectItem): Promise<boolean> {
   });
 }
 
-/** Reads the label colours of the repos that are due. A repo that cannot be read is logged and skipped; a rate limit stops the reads and is thrown. */
+/** Reads the label colours of the repos that are due. A repo that cannot be read is logged and left for 10 minutes; a retryable error (rate limit, 5xx, network) stops the reads and is thrown for the back-off. */
 async function refreshLabels(db: Db, gh: Github, items: ProjectItem[]): Promise<void> {
-  const state = (await db.query("SELECT value FROM sync_state WHERE key = 'repo_labels_tried'")).rows[0]?.value ?? {};
+  const stored: Record<string, LabelsTried | number> = (await db.query("SELECT value FROM sync_state WHERE key = 'repo_labels_tried'")).rows[0]?.value ?? {};
+  // repos no longer in the project are forgotten; an entry from before this format is just a time
+  const inProject = new Set(items.map((i) => i.repo));
+  const tried: Record<string, LabelsTried> = {};
+  for (const [repo, v] of Object.entries(stored)) if (inProject.has(repo)) tried[repo] = typeof v === 'number' ? { at: v } : v;
   const known = new Map<string, Set<string>>();
   for (const r of (await db.query('SELECT repo, name FROM repo_labels')).rows) known.set(r.repo, (known.get(r.repo) ?? new Set()).add(r.name));
   const now = Date.now();
-  const due = reposDue(items, state, known, now);
-  let rateLimited: unknown = null;
+  const due = reposDue(items, tried, known, now);
+  let retry: unknown = null;
   for (const repo of due) {
-    // the attempt is noted first, so a repo the App cannot read is tried again after a minute at the earliest, not every poll
-    state[repo] = now;
     try {
       const labels = await gh.repoLabels(repo);
       await db.tx(async (c) => {
@@ -190,21 +194,22 @@ async function refreshLabels(db: Db, gh: Github, items: ProjectItem[]): Promise<
           await c.query('INSERT INTO repo_labels(repo, name, color, description) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING', [repo, l.name, l.color.toLowerCase() || 'ededed', l.description]);
         }
       });
+      const have = new Set(labels.map((l) => l.name));
+      // labels still missing now stay settled until the next 10-minute read (more than the read cap, or a label deleted since)
+      tried[repo] = { at: now, unknown: [...new Set(items.filter((i) => i.repo === repo).flatMap((i) => i.labels))].filter((l) => !have.has(l)).sort() };
     } catch (e) {
       console.error(`sync: labels of ${repo} failed`, (e as Error).message);
-      if ((e as Partial<GhError>).kind === 'retry' && ((e as GhError).retryAfterMs !== null || (e as GhError).status === 429 || (e as GhError).status === 403)) {
-        rateLimited = e;
-        break;
-      }
+      if ((e as Partial<GhError>).kind === 'retry') { retry = e; break; } // not noted as tried: it is read again after the back-off
+      tried[repo] = { at: now, failed: true };
     }
   }
-  if (due.length > 0) {
+  if (JSON.stringify(tried) !== JSON.stringify(stored)) {
     await db.query(
       "INSERT INTO sync_state(key, value) VALUES ('repo_labels_tried', $1::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-      [JSON.stringify(state)],
+      [JSON.stringify(tried)],
     );
   }
-  if (rateLimited) throw rateLimited;
+  if (retry) throw retry;
 }
 
 export async function syncOnce(db: Db, gh: Github, _config?: Config): Promise<{ items: number; changed: number; removed: number }> {
