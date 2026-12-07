@@ -79,6 +79,8 @@ export class FakeGithub {
   statusFieldId = 'PVTSSF_lADOAbCdEf4AAWxyzgAbCdE';
   pageSize = 100;
   calls: { method: string; path: string }[] = [];
+  /** The IssueTimeline requests seen: the `head` variable and the cursor. */
+  timelineQueries: { head: boolean; cursor: string | null }[] = [];
   issues: FakeIssue[] = [];
   repoLabels = new Map<string, Set<string>>();
   /** Label colour and description per repo and label name; a label without an entry has colour ededed. */
@@ -255,16 +257,22 @@ export class FakeGithub {
     if (/\bIssueTimeline\b/.test(q)) {
       const issue = this.issue(`${v.owner}/${v.name}`, v.number);
       if (!issue) return json(200, { data: { repository: { issue: null } }, errors: [{ type: 'NOT_FOUND', path: ['repository', 'issue'], message: `Could not resolve to an Issue with the number ${v.number}.` }] });
-      const start = v.cursor ? Number(Buffer.from(String(v.cursor), 'base64').toString('utf8')) : 0;
-      const nodes = issue.timeline.slice(start, start + this.pageSize);
-      const end = start + nodes.length;
+      // like GitHub's last/before: the page ends where the cursor says (default: the newest end)
+      const end = v.cursor ? Number(Buffer.from(String(v.cursor), 'base64').toString('utf8')) : issue.timeline.length;
+      const start = Math.max(0, end - this.pageSize);
+      const nodes = issue.timeline.slice(start, end);
+      this.timelineQueries.push({ head: v.head, cursor: v.cursor ?? null });
       return json(200, { data: { repository: { issue: {
-        number: issue.number, title: issue.title, body: issue.body, state: issue.state === 'open' ? 'OPEN' : 'CLOSED',
+        number: issue.number, title: issue.title, state: issue.state === 'open' ? 'OPEN' : 'CLOSED',
         stateReason: issue.stateReason ?? null, createdAt: issue.createdAt ?? '2024-01-01T00:00:00Z',
-        author: issue.author ? { login: issue.author } : null,
-        assignees: { nodes: issue.assignees.map((login) => ({ login })) },
-        labels: { nodes: issue.labels.map((name) => ({ name, color: issue.labelColors?.[name] ?? 'ededed' })) },
-        timelineItems: { pageInfo: { hasNextPage: end < issue.timeline.length, endCursor: Buffer.from(String(end)).toString('base64') }, nodes },
+        // the @include(if: $head) fields: only asked for on the first page
+        ...(v.head === false ? {} : {
+          body: issue.body,
+          author: issue.author ? { login: issue.author } : null,
+          assignees: { nodes: issue.assignees.map((login) => ({ login })) },
+          labels: { nodes: issue.labels.map((name) => ({ name, color: issue.labelColors?.[name] ?? 'ededed' })) },
+        }),
+        timelineItems: { pageInfo: { hasPreviousPage: start > 0, startCursor: Buffer.from(String(start)).toString('base64') }, nodes },
       } } } });
     }
     if (/\bSetStatus\b/.test(q)) {

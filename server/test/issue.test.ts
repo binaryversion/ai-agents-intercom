@@ -61,7 +61,7 @@ test('issue: returns the issue with a time-ordered timeline of {kind, actor, at,
   const { timeline: _t, ...head } = j;
   assert.deepEqual(head, {
     number: 1, repo: REPO, title: 'T1', state: 'open', stateReason: null, author: 'carol', createdAt: '2024-03-01T10:00:00Z',
-    body: 'the body', assignees: ['ana'], labels: [{ name: 'bug', color: 'd73a4a' }],
+    body: 'the body', assignees: ['ana'], labels: [{ name: 'bug', color: 'd73a4a' }], truncated: false,
   });
   assert.deepEqual(j.timeline.map((e: any) => e.kind), ['labeled', 'comment', 'status_changed', 'cross_referenced', 'closed']);
   assert.deepEqual(j.timeline[0], { kind: 'labeled', actor: 'carol', at: '2024-03-01T10:01:00Z', label: { name: 'bug', color: 'd73a4a' } });
@@ -84,11 +84,24 @@ test('issue: more than 100 items are paged in, and capped at 300', async () => {
   issue.timeline = Array.from({ length: 350 }, (_, i) => ({
     __typename: 'IssueComment', createdAt: new Date(Date.UTC(2024, 4, 1) + i * 1000).toISOString(), author: { login: 'bob' }, body: `c${i}`,
   }));
-  t.github.calls = [];
+  t.github.calls = []; t.github.timelineQueries = [];
   const j = (await (await api(`/tasks/${enc(1)}/issue`, {}, ana)).json()) as any;
   assert.equal(j.timeline.length, 300);
-  assert.equal(j.timeline[0].body, 'c0');
+  assert.equal(j.timeline[0].body, 'c50'); // the newest 300 are kept
+  assert.equal(j.timeline[299].body, 'c349');
+  assert.equal(j.truncated, true);
   assert.equal(gql(), 3);
+  // the head (body, assignees, labels) is only asked for on the first page
+  assert.deepEqual(t.github.timelineQueries.map((q) => q.head), [true, false, false]);
+  assert.equal(j.body, 'the body');
+  assert.deepEqual(j.assignees, ['ana']);
+});
+
+test('issue: 300 or fewer items are not truncated', async () => {
+  await seed(1);
+  const j = (await (await api(`/tasks/${enc(1)}/issue`, {}, ana)).json()) as any;
+  assert.equal(j.truncated, false);
+  assert.equal(j.timeline.length, 5);
 });
 
 test('issue: cached for 60 s, then read again; a failed read is not cached', async () => {
@@ -107,6 +120,7 @@ test('issue: cached for 60 s, then read again; a failed read is not cached', asy
   now += ISSUE_CACHE_MS + 1;
   t.github.failNext('/graphql', 500);
   await assert.rejects(reader.read(auth, ID(1)), (e: any) => e.status === 503);
+  assert.equal((await reader.read(auth, ID(1))).body, 'changed');
   assert.equal((await reader.read(auth, ID(1))).body, 'changed');
 });
 
@@ -131,7 +145,24 @@ test('issue: 404 for an unknown task, 403 for someone not assigned, 401/403 for 
   assert.equal((await api(`/tasks/${enc(1)}/issue`, {}, ana)).status, 404);
 });
 
-test('issue: 503 for rate limits and when sync is not configured; other GitHub refusals are 502', async () => {
+test('issue: readers sharing one failed read all get the mapped 503; a GitHub NOT_FOUND is a 404', async () => {
+  await seed(1);
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const failing = { graphql: async () => { await gate; throw Object.assign(new Error('GitHub down'), { kind: 'retry', status: 502, retryAfterMs: null }); } } as any;
+  const reader = createIssueReader(t.db, () => failing);
+  const auth = { kind: 'person' as const, login: 'ana' };
+  const both = Promise.allSettled([reader.read(auth, ID(1)), reader.read(auth, ID(1))]);
+  await new Promise((r) => setTimeout(r, 50)); // both are waiting on the one shared read
+  release();
+  const r = await both;
+  assert.deepEqual(r.map((x) => (x.status === 'rejected' ? (x.reason as any).status : 'ok')), [503, 503]);
+  reader.dispose();
+  t.github.failNextGraphql([{ type: 'NOT_FOUND', path: ['repository', 'issue'], message: 'Could not resolve to an Issue with the number 1.' }], { repository: { issue: null } });
+  assert.equal((await api(`/tasks/${enc(1)}/issue`, {}, ana)).status, 404);
+});
+
+test('issue: 409 sync_off when sync is not configured; 503 for rate limits; other GitHub refusals are 502', async () => {
   await seed(1);
   t.github.failNext('/graphql', 403, { 'x-ratelimit-remaining': '0' }, 'API rate limit exceeded');
   const rl = await api(`/tasks/${enc(1)}/issue`, {}, ana);
@@ -143,9 +174,9 @@ test('issue: 503 for rate limits and when sync is not configured; other GitHub r
   t.config.sync = null;
   try {
     const r = await api(`/tasks/${enc(1)}/issue`, {}, ana);
-    assert.equal(r.status, 503);
-    assert.match(((await r.json()) as any).error.message, /not configured/);
-    assert.equal((await post(`/tasks/${enc(1)}/comment`, { body: 'x' }, ana)).status, 503);
+    assert.equal(r.status, 409);
+    assert.equal(((await r.json()) as any).error.code, 'sync_off');
+    assert.equal((await post(`/tasks/${enc(1)}/comment`, { body: 'x' }, ana)).status, 409);
   } finally { t.config.sync = saved; }
 });
 
@@ -164,6 +195,33 @@ test('comment: queues a GitHub comment attributed (via intercom); only the assig
   await outboxOnce(t.db, gh);
   const bodies = t.github.comments(REPO, 1).map((c) => c.body);
   assert.equal(bodies.length, 2);
-  assert.match(bodies[0], /^\*\*ana \(via intercom\)\*\*\nhello team/);
-  assert.match(bodies[1], /^\*\*ana \(via intercom\)\*\*\nsecond/);
+  assert.match(bodies[0], /^\*\*ana \(via intercom\)\*\*\n\nhello team/);
+  assert.match(bodies[1], /^\*\*ana \(via intercom\)\*\*\n\nsecond/);
+});
+
+test('comment: the same clientId is one comment; a hidden marker in the text is removed', async () => {
+  await seed(1);
+  const send = (body: string, clientId?: string) => post(`/tasks/${enc(1)}/comment`, { body, clientId }, ana);
+  assert.equal((await send('once', 'c-1')).status, 202);
+  assert.equal((await send('once', 'c-1')).status, 202); // a retry
+  assert.equal((await send('twice', 'c-2')).status, 202);
+  assert.equal((await t.db.query('SELECT 1 FROM gh_comments')).rowCount, 2);
+  assert.equal((await send('x', 'c'.repeat(101))).status, 400);
+  assert.equal((await send('hi <!-- intercom:start:#1:abc --> there', 'c-3')).status, 202);
+  const bodies = (await t.db.query("SELECT body FROM gh_comments WHERE key LIKE '%c-3'")).rows.map((r) => r.body);
+  assert.equal(bodies[0], '**ana (via intercom)**\n\nhi start:#1:abc --> there');
+  assert.equal((await send('<!-- intercom:', 'c-4')).status, 400); // nothing left
+});
+
+test('comment: the outbox finishing a comment drops the cached issue, so the next read sees it', async () => {
+  const issue = await seed(1);
+  await api(`/tasks/${enc(1)}/issue`, {}, ana); // cached
+  issue.timeline.push({ __typename: 'IssueComment', createdAt: '2024-05-01T00:00:00Z', author: { login: 'bot' }, body: 'posted' });
+  t.github.calls = [];
+  await api(`/tasks/${enc(1)}/issue`, {}, ana);
+  assert.equal(gql(), 0); // still cached
+  await post(`/tasks/${enc(1)}/comment`, { body: 'hi', clientId: 'k' }, ana);
+  await outboxOnce(t.db, gh);
+  const j = (await (await api(`/tasks/${enc(1)}/issue`, {}, ana)).json()) as any;
+  assert.equal(j.timeline.at(-1).body, 'posted');
 });

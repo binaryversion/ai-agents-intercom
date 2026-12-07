@@ -2,35 +2,36 @@ import { randomUUID } from 'node:crypto';
 import type { Db } from './db.ts';
 import type { Github, GhError } from './github.ts';
 import { HttpError, type Auth } from './http.ts';
-import { setComment } from './outbox.ts';
+import { setComment, outboxDoneListeners } from './outbox.ts';
 
 /** How long one issue read from GitHub is served from memory. */
 export const ISSUE_CACHE_MS = 60_000;
 const PAGE = 100;
 const MAX_ITEMS = 300;
 const MAX_COMMENT = 65_000;
+const MAX_CLIENT_ID = 100;
 
 export type TimelineEntry = { kind: string; actor: string | null; at: string; [field: string]: unknown };
 export type IssueView = {
   number: number; repo: string; title: string; state: 'open' | 'closed'; stateReason: string | null;
   author: string | null; createdAt: string; body: string; assignees: string[]; labels: { name: string; color: string }[];
-  timeline: TimelineEntry[];
+  timeline: TimelineEntry[]; truncated: boolean;
 };
 
 const SUBJECT = `__typename ... on Issue { number title url repository { nameWithOwner } } ... on PullRequest { number title url repository { nameWithOwner } }`;
 const ASSIGNEE = `assignee { ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Organization { login } }`;
 
-const QUERY = `query IssueTimeline($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+const QUERY = `query IssueTimeline($owner: String!, $name: String!, $number: Int!, $cursor: String, $head: Boolean!) {
   repository(owner: $owner, name: $name) {
     issue(number: $number) {
       number title body state stateReason createdAt
-      author { login }
-      assignees(first: 20) { nodes { login } }
-      labels(first: 50) { nodes { name color } }
-      timelineItems(first: ${PAGE}, after: $cursor, itemTypes: [ISSUE_COMMENT, CLOSED_EVENT, REOPENED_EVENT, LABELED_EVENT, UNLABELED_EVENT,
+      author @include(if: $head) { login }
+      assignees(first: 20) @include(if: $head) { nodes { login } }
+      labels(first: 50) @include(if: $head) { nodes { name color } }
+      timelineItems(last: ${PAGE}, before: $cursor, itemTypes: [ISSUE_COMMENT, CLOSED_EVENT, REOPENED_EVENT, LABELED_EVENT, UNLABELED_EVENT,
           ASSIGNED_EVENT, UNASSIGNED_EVENT, RENAMED_TITLE_EVENT, CROSS_REFERENCED_EVENT, REFERENCED_EVENT, CONNECTED_EVENT,
           PROJECT_V2_ITEM_STATUS_CHANGED_EVENT]) {
-        pageInfo { hasNextPage endCursor }
+        pageInfo { hasPreviousPage startCursor }
         nodes {
           __typename
           ... on IssueComment { createdAt body author { login } }
@@ -84,20 +85,25 @@ export function timelineEntry(n: any): TimelineEntry | null {
 
 async function fetchIssue(gh: Github, repo: string, number: number): Promise<IssueView> {
   const [owner, name] = repo.split('/');
-  const items: TimelineEntry[] = [];
+  // newest first: the newest MAX_ITEMS entries are kept, and `truncated` says older ones exist on GitHub
+  let items: TimelineEntry[] = [];
   let head: any = null;
   let cursor: string | null = null;
-  while (items.length < MAX_ITEMS) {
-    const data: Page = await gh.graphql<Page>('IssueTimeline', QUERY, { owner, name, number, cursor });
+  let more = false;
+  for (;;) {
+    const data: Page = await gh.graphql<Page>('IssueTimeline', QUERY, { owner, name, number, cursor, head: head === null });
     const issue = data?.repository?.issue;
     if (!issue) throw new HttpError(404, 'not_found', `GitHub has no issue ${repo}#${number}`);
     head ??= issue;
+    const page: TimelineEntry[] = [];
     for (const n of issue.timelineItems.nodes ?? []) {
       const e = n ? timelineEntry(n) : null;
-      if (e) items.push(e);
+      if (e) page.push(e);
     }
-    if (!issue.timelineItems.pageInfo.hasNextPage) break;
-    cursor = issue.timelineItems.pageInfo.endCursor;
+    items = [...page, ...items];
+    more = Boolean(issue.timelineItems.pageInfo.hasPreviousPage);
+    if (!more || items.length >= MAX_ITEMS) break;
+    cursor = issue.timelineItems.pageInfo.startCursor;
   }
   items.sort((a, b) => Date.parse(a.at) - Date.parse(b.at)); // stable: same-second events keep GitHub's order
   return {
@@ -106,7 +112,7 @@ async function fetchIssue(gh: Github, repo: string, number: number): Promise<Iss
     author: head.author?.login ?? null, createdAt: String(head.createdAt), body: head.body ?? '',
     assignees: (head.assignees?.nodes ?? []).map((a: any) => a.login),
     labels: (head.labels?.nodes ?? []).map((l: any) => ({ name: l.name, color: l.color })),
-    timeline: items.slice(0, MAX_ITEMS),
+    timeline: items.slice(-MAX_ITEMS), truncated: more || items.length > MAX_ITEMS,
   };
 }
 
@@ -115,7 +121,7 @@ export function ghHttpError(e: unknown): unknown {
   const g = e as Partial<GhError>;
   if (e instanceof HttpError || (g.kind !== 'retry' && g.kind !== 'fatal')) return e;
   if (g.kind === 'retry') return new HttpError(503, 'github_unavailable', `${(e as Error).message}; try again shortly`);
-  if (g.status === 404) return new HttpError(404, 'not_found', (e as Error).message);
+  if (g.status === 404 || /Could not resolve to/.test((e as Error).message)) return new HttpError(404, 'not_found', (e as Error).message);
   return new HttpError(502, 'github_error', (e as Error).message);
 }
 
@@ -134,37 +140,47 @@ async function visibleTask(db: Db, auth: Auth, task: string): Promise<{ repo: st
 
 export type IssueReader = {
   read(auth: Auth, task: string): Promise<IssueView>;
-  comment(auth: Auth, task: string, body: unknown): Promise<{ queued: true }>;
+  comment(auth: Auth, task: string, body: unknown, clientId?: unknown): Promise<{ queued: true }>;
+  dispose(): void;
 };
 
-/** `getGh` returns null when GitHub is not configured, so every call is a 503. `now` is injectable for tests. */
+/** `getGh` returns null when GitHub is not configured, so every call is a 409 sync_off. `now` is injectable for tests. */
 export function createIssueReader(db: Db, getGh: () => Github | null, now: () => number = Date.now): IssueReader {
   const cache = new Map<string, { at: number; value: Promise<IssueView> }>();
   const need = () => {
     const gh = getGh();
-    if (!gh) throw new HttpError(503, 'github_unavailable', 'GitHub is not configured on this server');
+    if (!gh) throw new HttpError(409, 'sync_off', 'GitHub sync is not configured on this server');
     return gh;
   };
+  // a comment the outbox just posted makes the cached read stale: the next read goes to GitHub
+  const onDone = (task: string, op: string) => { if (op === 'comment_upsert') cache.delete(task); };
+  outboxDoneListeners.add(onDone);
   return {
+    dispose() { outboxDoneListeners.delete(onDone); },
     async read(auth, task) {
       const g = need();
       const { repo, number } = await visibleTask(db, auth, task);
       const key = `${repo}#${number}`;
       const hit = cache.get(key);
       if (hit && now() - hit.at < ISSUE_CACHE_MS) return hit.value;
-      const value = fetchIssue(g, repo, number);
+      // mapped once, before it is shared: every reader of this promise gets the same HttpError
+      const value = fetchIssue(g, repo, number).catch((e) => { throw ghHttpError(e); });
       cache.set(key, { at: now(), value });
-      try { return await value; } catch (e) {
-        if (cache.get(key)?.value === value) cache.delete(key); // failures are not cached
-        throw ghHttpError(e);
-      }
+      value.catch(() => { if (cache.get(key)?.value === value) cache.delete(key); }); // failures are not cached
+      return value;
     },
-    async comment(auth, task, body) {
+    async comment(auth, task, body, clientId) {
       need();
       if (typeof body !== 'string' || !body.trim()) throw new HttpError(400, 'bad_request', 'body is required');
       if (body.length > MAX_COMMENT) throw new HttpError(400, 'bad_request', `body is longer than ${MAX_COMMENT} characters`);
+      if (clientId !== undefined && (typeof clientId !== 'string' || !clientId || clientId.length > MAX_CLIENT_ID)) throw new HttpError(400, 'bad_request', 'clientId must be a short string');
       const { repo, number } = await visibleTask(db, auth, task);
-      await db.tx((c) => setComment(c, task, `comment:${task}:${randomUUID()}`, `**${auth.login} (via intercom)**\n${body.trim()}`));
+      // the worker finds its own comment by a hidden marker: user text must not carry one
+      const text = body.replace(/<!--\s*intercom:/gi, '').trim();
+      if (!text) throw new HttpError(400, 'bad_request', 'body is required');
+      // one key per clientId: a retried request edits the same queued comment instead of adding another
+      const key = `comment:${task}:${auth.login}:${clientId ?? randomUUID()}`;
+      await db.tx((c) => setComment(c, task, key, `**${auth.login} (via intercom)**\n\n${text}`));
       cache.delete(`${repo}#${number}`);
       return { queued: true };
     },

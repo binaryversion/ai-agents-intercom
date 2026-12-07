@@ -193,7 +193,7 @@ export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
 
   router.route('POST', '/api/v1/tasks/:task/comment', async (req) => {
     const a = requireAuth(req, 'person');
-    return { status: 202, body: await issues.comment(a, cardTask(req), req.body?.body) };
+    return { status: 202, body: await issues.comment(a, cardTask(req), req.body?.body, req.body?.clientId) };
   }, ['person']);
 
   router.route('GET', '/api/v1/machines/:id/jobs', async (req) => {
@@ -227,6 +227,7 @@ export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
     db,
     router,
     async close() {
+      issues.dispose();
       ws.close();
       await new Promise<void>((resolve) => {
         if (!server.listening) return resolve();
