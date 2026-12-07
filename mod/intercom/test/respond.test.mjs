@@ -1,0 +1,76 @@
+import assert from "node:assert/strict";
+import { canRespond, optionsOf, replyText, composeReply, replyArgs, historyArgs, threadOf, kindTitle, senderText, THREAD_SHOWN } from "../respond.js";
+
+const msg = (o = {}) => ({ id: "q1", short: "q1", kind: "question", subkind: null, body: "which db?", task: "#5", replyTo: null, closedAt: null, createdAt: "2026-01-01T00:00:05Z", options: [], from: { label: "ana's agent on #5 (claude, box/t1)", machine: "box" }, ...o });
+
+// what can be answered
+assert.ok(canRespond(msg()));
+assert.ok(canRespond(msg({ kind: "request", subkind: "review" })));
+assert.ok(!canRespond(msg({ closedAt: "2026-01-01T00:00:09Z" })));
+assert.ok(!canRespond(msg({ kind: "status" })));
+assert.ok(!canRespond(null));
+
+// options: cleaned, in order; missing or odd shapes are none
+assert.deepEqual(optionsOf(msg({ options: [" A ", "B", "", "A", 3, null] })), ["A", "B"]);
+assert.deepEqual(optionsOf(msg({ options: undefined })), []);
+assert.deepEqual(optionsOf(msg({ options: "A" })), []);
+assert.deepEqual(optionsOf(null), []);
+
+// the reply text and the command
+assert.equal(replyText("  Postgres \n"), "Postgres");
+assert.equal(replyText("   "), null);
+// picking an option never sends by itself: Send posts the pick, the text, or the pick with the text as a note
+assert.equal(composeReply("Postgres", "  "), "Postgres");
+assert.equal(composeReply(null, " use 16 "), "use 16");
+assert.equal(composeReply("Postgres", "use 16"), "Postgres\n\nuse 16");
+assert.equal(composeReply(null, ""), null);
+assert.equal(replyText(null), null);
+assert.deepEqual(replyArgs(["--as", "ana"], msg(), "Postgres"), ["reply", "--as", "ana", "--", "q1", "Postgres"]);
+assert.deepEqual(replyArgs([], msg(), "--force it"), ["reply", "--", "q1", "--force it"]);
+assert.deepEqual(historyArgs(["--as", "ana"], msg()), ["history", "--json", "--as", "ana", "--", "#5"]);
+assert.equal(historyArgs([], msg({ task: null })), null);
+
+// the thread with a task: every message on it, oldest first, other tasks left out; the message is always in it
+const at = (s) => `2026-01-01T00:00:0${s}Z`;
+const hist = [
+  { id: "r1", task: "#5", kind: "reply", createdAt: at(7), replyTo: "x" },
+  { id: "q1", task: "#5", kind: "question", createdAt: at(5) },
+  { id: "s1", task: "#5", kind: "status", createdAt: at(1) },
+  { id: "o1", task: "#6", kind: "status", createdAt: at(2) },
+];
+let th = threadOf(msg(), hist);
+assert.deepEqual(th.shown.map((x) => x.id), ["s1", "q1", "r1"]);
+assert.equal(th.earlier, 0);
+th = threadOf(msg(), []); // not read yet
+assert.deepEqual(th.shown.map((x) => x.id), ["q1"]);
+
+// without a task: the replyTo chain above it, and replies to anything in it
+const free = msg({ id: "q2", task: null, replyTo: "p1", createdAt: at(5) });
+th = threadOf(free, [
+  { id: "p0", task: null, createdAt: at(1) },
+  { id: "p1", task: null, replyTo: "p0", createdAt: at(3) },
+  { id: "a1", task: null, replyTo: "q2", createdAt: at(8) },
+  { id: "z1", task: null, createdAt: at(4) },
+]);
+assert.deepEqual(th.shown.map((x) => x.id), ["p0", "p1", "q2", "a1"]);
+// a loop in replyTo does not hang
+th = threadOf(msg({ id: "l1", task: null, replyTo: "l2" }), [{ id: "l2", replyTo: "l1", createdAt: at(1) }]);
+assert.deepEqual(th.shown.map((x) => x.id), ["l2", "l1"]);
+
+// a long thread shows the newest THREAD_SHOWN and counts the rest
+const many = Array.from({ length: THREAD_SHOWN + 5 }, (_, i) => ({ id: `m${String(i).padStart(3, "0")}`, task: "#5", createdAt: `2026-01-01T00:${String(i).padStart(2, "0")}:00Z` }));
+th = threadOf(msg({ id: "m000", createdAt: many[0].createdAt }), many);
+assert.equal(th.shown.length, THREAD_SHOWN);
+assert.equal(th.earlier, 5);
+assert.equal(th.shown.at(-1).id, many.at(-1).id);
+th = threadOf(msg({ id: "m000", createdAt: many[0].createdAt }), many, Infinity);
+assert.equal(th.shown.length, THREAD_SHOWN + 5);
+assert.equal(th.earlier, 0);
+
+// titles and sender text
+assert.equal(kindTitle(msg()), "Question");
+assert.equal(kindTitle(msg({ kind: "request", subkind: "verify" })), "Request (verify)");
+assert.equal(senderText(msg()), "ana's agent on #5 (claude, box/t1)"); // the label already names the machine
+assert.equal(senderText(msg({ from: { label: "bob", machine: "lap" } })), "bob (lap)");
+assert.equal(senderText(msg({ from: { label: "bob", machine: null } })), "bob");
+console.log("respond ok");

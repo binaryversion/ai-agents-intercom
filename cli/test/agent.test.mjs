@@ -67,6 +67,43 @@ test("ask from agent shows in owner's ls needsYou", async () => {
   assert.equal(ls.needsYou[0].task, '#142');
 });
 
+test('ask, request and send take repeated --option; ls shows them; a reply closes the question', async () => {
+  assert.equal((await inT7(['register', '--task', '#142'])).code, 0);
+  const a = await inT7(['ask', 'Redis or in-memory?', '--option', 'Redis', '--option=In-memory', '--option', 'Neither, explain']);
+  assert.equal(a.code, 0, a.stderr);
+  const person = { env: { HC_TERMINAL_ID: null } };
+  const ls = (await cli(['ls', '--json'], person)).json();
+  assert.deepEqual(ls.needsYou[0].options, ['Redis', 'In-memory', 'Neither, explain']);
+  const text = await cli(['ls'], person);
+  assert.match(text.stdout, /\[options: Redis \| In-memory \| Neither, explain\]/);
+
+  const rq = await inT7(['request', 'verify', 'does it work?', '--option', 'Yes', '--option', 'No', '--json']);
+  assert.equal(rq.code, 0, rq.stderr);
+  assert.deepEqual(rq.json().options, ['Yes', 'No']);
+
+  const s = await cli(['send', '#142', 'which one?', '--kind', 'question', '--option', 'A', '--option', 'B', '--json'], person);
+  assert.equal(s.code, 0, s.stderr);
+  assert.deepEqual(s.json().options, ['A', 'B']);
+  const plain = await inT7(['ask', 'no options here', '--json']);
+  assert.deepEqual(plain.json().options, []);
+
+  // a status takes no options; the server's limits come back as errors
+  const bad = await inT7(['status', 'x', '--option', 'A']);
+  assert.equal(bad.code, 1);
+  assert.match(bad.stderr, /--option goes with a question or a request/);
+  const badSend = await cli(['send', '#142', 'hi', '--option', 'A'], person);
+  assert.equal(badSend.code, 1);
+  assert.match(badSend.stderr, /--option goes with a question or a request/);
+  const empty = await inT7(['ask', 'q', '--option', '']);
+  assert.equal(empty.code, 1);
+  assert.match(empty.stderr, /non-empty/);
+
+  const q = ls.needsYou[0];
+  const r = await cli(['reply', q.short, 'Redis'], person);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal((await cli(['ls', '--json'], person)).json().needsYou.some((m) => m.id === q.id), false);
+});
+
 test('agent request/status/done send the right kinds; inbox and read use the agent token', async () => {
   assert.equal((await inT7(['register', '--task', '#142'])).code, 0);
   const kinds = [];

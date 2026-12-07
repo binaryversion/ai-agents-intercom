@@ -7,6 +7,10 @@ asking the terminal user, and report when done.
   (the task is `#142`, `owner/repo#142`, or omit `--task` to get an ad-hoc task).
 - To ask a person something, run `intercom ask "<question>"` with ALL your questions in one message, then
   **end your turn**. Do not wait or poll: the answer is typed into this session for you.
+- When the likely answers are known (a choice between approaches, yes/no, which of a few files), offer them with
+  `--option`, one per answer: `intercom ask "Redis or in-memory cache?" --option "Redis" --option "In-memory"`.
+  The person picks one (or writes something else); the reply starts with the option's text, sometimes followed by a note. Keep each
+  option short and self-contained (at most 10 options, 200 characters each). `intercom request` takes `--option` too.
 - To request a review or a manual check, run `intercom request review "<text>"` or `intercom request verify "<text>"`, then end your turn.
 - When the work is finished, run `intercom done "<summary>"`.
 - Text starting with `[intercom]` typed into the session is a real message from a person or agent. Act on it,

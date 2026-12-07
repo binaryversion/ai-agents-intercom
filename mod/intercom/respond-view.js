@@ -1,0 +1,249 @@
+// The Respond drawer: one needs-you question or request with its full context (the whole message, the task or
+// issue, who sent it and from where, the thread so far), the options the agent proposed and a free-text box.
+// Clicking an option picks it; Send posts the pick and/or the text with `intercom reply <msg> <text>` (which closes the
+// question) and closes the drawer. It replaces the Messages list in the side panel, like the issue drawer does on the Board.
+// Nothing here runs a command while rendering.
+import { div } from "gpui-kit";
+import { v_flex, h_flex, TextareaState, Textarea } from "gpui-base";
+import { oneLine } from "./seen.js";
+import { timeAgo, agentTarget, herdrKnows } from "./board.js";
+import { optionsOf, replyText, composeReply, replyArgs, historyArgs, threadOf, kindTitle, senderText } from "./respond.js";
+import { renderMarkdown } from "./markdown-view.js";
+import { theme, checking, machines } from "herdr";
+
+const KIND_MARK = { question: "?", request: "⚑", reply: "↩", status: "·" };
+const PRESSED = {};
+
+export class RespondDrawer {
+  constructor(panel) {
+    this.p = panel;          // the Intercom view
+    this.msg = null;         // the message being answered (a copy of the needs-you item)
+    this.history = [];       // the last good `intercom history --json <task>` messages
+    this.loading = false;
+    this.error = null;       // reading the thread, or sending the reply, failed
+    this.sending = false;
+    this.seq = 0;            // a thread fetch in flight is dropped when a newer one started or the drawer moved
+    this.sendTok = null;     // the reply in flight; cleared when the drawer closes or moves to another message
+    this.showAll = false;
+    this.picked = null;      // the option chosen (its text); Send posts it
+    this.text = null;        // TextareaState, made by makeInputs()
+    this.focus = null;
+    this.typing = false;     // the text box has the keyboard: the first Esc leaves it, the next one closes
+    this.drafts = new Map(); // message id -> unsent text, kept while the drawer is closed or on another message
+  }
+
+  // called from the panel's init (state objects are refused during render, and missing in `herdr-app check`)
+  makeInputs(cx) {
+    if (this.text) return;
+    this.text = TextareaState.new({ value: "", placeholder: "Write an answer…", rows: 4 });
+    this.text.on("focus", () => { this.typing = true; });
+    this.text.on("blur", () => { this.typing = false; });
+    this.text.on("change", (_e, cx) => cx.notify()); // Send is enabled once there is something to send
+    this.focus = cx.focus_handle();
+  }
+
+  stash() {
+    if (!this.msg || !this.text) return;
+    const v = this.text.value();
+    if (v.trim()) this.drafts.set(this.msg.id, v); else this.drafts.delete(this.msg.id);
+  }
+
+  open(m, cx) {
+    if (this.msg?.id !== m.id) {
+      this.stash();
+      this.sendTok = null;
+      this.msg = m;
+      this.history = [];
+      this.error = null;
+      this.sending = false;
+      this.showAll = false;
+      this.picked = null;
+      this.typing = false;
+      this.text?.set_value(this.drafts.get(m.id) ?? "");
+    }
+    this.fetch(cx);
+    try { this.focus?.focus(); } catch { /* not drawn yet: taken again below */ }
+    // the handle only takes the keyboard once the drawer is drawn: ask again after the first frame
+    const id = m.id;
+    cx.timer.after(50, () => {
+      try { if (this.msg?.id === id && !this.typing) this.focus?.focus(); } catch { /* reloaded */ }
+    });
+    cx.notify();
+  }
+
+  close(cx) {
+    this.stash();
+    this.msg = null;
+    this.picked = null;
+    this.history = [];
+    this.typing = false;
+    this.sending = false;
+    this.sendTok = null;
+    this.seq++;
+    cx.notify();
+  }
+
+  fetch(cx) {
+    const m = this.msg;
+    const args = historyArgs(this.p.asArgs(), m);
+    if (!args) return; // no task: the thread is what the message links to, and nothing else is read
+    const seq = ++this.seq;
+    this.loading = true;
+    cx.spawn(async (cx) => {
+      const r = await this.p.cli(args);
+      if (seq !== this.seq || this.msg?.id !== m.id) return;
+      this.loading = false;
+      if (!r.ok) this.error = `thread: ${r.err}`;
+      else {
+        try { this.history = JSON.parse(r.out).messages ?? []; } catch { this.error = "thread: unreadable output"; }
+      }
+      try { cx.notify(); } catch { /* the view was reloaded meanwhile */ }
+    });
+  }
+
+  // Sends `text` as the reply; on success the drawer closes and the lists are read again.
+  send(cx) {
+    const m = this.msg;
+    const typed = this.text ? replyText(this.text.value()) : null;
+    const text = composeReply(this.picked, typed);
+    if (!m || !text || this.sending) return;
+    this.sending = true;
+    this.error = null;
+    const tok = this.sendTok = {};
+    cx.spawn(async (cx) => {
+      const r = await this.p.cli(replyArgs(this.p.asArgs(), m, text));
+      if (tok !== this.sendTok) {
+        // the drawer moved on meanwhile: only an error is worth showing
+        if (!r.ok) this.p.error = `reply failed: ${r.err}`;
+      } else {
+        this.sending = false;
+        if (r.ok) {
+          if (this.text && typed && replyText(this.text.value()) === typed) this.text.set_value("");
+          this.picked = null;
+          this.drafts.delete(m.id);
+          this.msg = null; // closed without stashing: the answer was sent
+          this.history = [];
+          this.typing = false;
+          this.sendTok = null;
+          this.seq++;
+        } else this.error = `reply failed: ${r.err}`;
+      }
+      if (r.ok) { this.p.error = null; this.p.poll(cx); this.p.board.poll(cx); }
+      try { cx.notify(); } catch { /* the view was reloaded meanwhile */ }
+    });
+    cx.notify();
+  }
+
+  // ---------- drawing ----------
+
+  // A wide button whose text wraps (an option can be a sentence). A press picks it (again: unpicks it); Send
+  // confirms, so a stray click never answers for the person.
+  optionButton(i, text) {
+    const t = theme();
+    const id = `respond-opt-${i}`;
+    const on = this.picked === text;
+    const act = (cx) => { if (this.sending) return; this.picked = on ? null : text; cx.notify(); };
+    return h_flex().id(id).w_full().min_w(0).gap(8).px(10).py(6).items_start().rounded(6).cursor_pointer()
+      .border_1().border_color(on ? t.solid : t.accent).bg(on ? t.surface : t.raised)
+      .when(on, (el) => el.border_2())
+      .hover((s) => s.bg(t.surface))
+      .when(this.sending, (el) => el.opacity(0.6))
+      .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); PRESSED[id] = Date.now(); act(cx); })
+      .on_click((_e, cx) => { cx.stop_propagation(); if (Date.now() - (PRESSED[id] ?? 0) > 3000) act(cx); })
+      .child(div().w(18).flex_shrink_0().text_size(11).font_semibold().text_color(t.accent).child(on ? "●" : `${i + 1}.`))
+      .child(div().flex_1().min_w(0).whitespace_normal().text_size(12).font_medium().text_color(t.foreground).child(text));
+  }
+
+  entry(x, isThis) {
+    const t = theme();
+    return v_flex().w_full().min_w(0).gap(4).px(10).py(6).rounded(8).border_1()
+      .border_color(isThis ? t.blocked : t.border).bg(isThis ? t.raised : t.surface)
+      .child(h_flex().gap(6).items_center()
+        .child(div().flex_shrink_0().text_color(t.accent).child(x.subkind === "done" ? "✓" : KIND_MARK[x.kind] ?? "·"))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().child(senderText(x)))
+        .child(div().flex_shrink_0().text_size(11).text_color(t.dim).child(timeAgo(x.createdAt))))
+      .child(div().min_w(0).child(renderMarkdown(String(x.body ?? ""), {})));
+  }
+
+  render() {
+    const t = theme();
+    const m = this.msg;
+    let root = v_flex().id("respond-drawer").flex_1().w_full().min_h(0).bg(t.surface).text_color(t.foreground).text_size(12)
+      .when(Boolean(this.focus), (el) => el.track_focus(this.focus))
+      .on_key_down((e, cx) => {
+        if (e.key !== "escape") return;
+        cx.stop_propagation();
+        // the first Esc leaves the text box, the next one closes
+        if (this.typing) { this.typing = false; try { this.focus?.focus(); } catch { /* reloaded */ } cx.notify(); }
+        else this.close(cx);
+      });
+    const still = this.p.data.needsYou.some((x) => x.id === m.id);
+    const target = agentTarget({ id: m.from?.machineId, name: m.from?.machine }, m.from?.terminal, this.p.me);
+    const canShow = target !== null && herdrKnows(target, machines());
+    const card = m.task ? this.p.board.cards.find((c) => c.task === m.task) : null;
+    root = root.child(h_flex().gap(6).px(10).h(34).items_center().flex_shrink_0().border_b_1().border_color(t.border)
+      .child(div().flex_1().min_w(0).truncate().font_semibold().child(`${kindTitle(m)} #${m.short}`))
+      .when(canShow, (el) => el.child(this.p.button("respond-show", "Show", (cx) => this.p.show(m, target, cx), { tip: "Show the agent in Herdr" })))
+      .child(this.p.button("respond-close", "✕", (cx) => this.close(cx), { tip: "Close (Esc)" })));
+
+    let scroll = v_flex().id("respond-scroll").flex_1().min_h(0).gap(10).p(12).overflow_y_scrollbar();
+    // who and where
+    scroll = scroll.child(v_flex().gap(3)
+      .child(div().text_size(11).font_semibold().text_color(t.muted).child("From"))
+      .child(div().whitespace_normal().text_size(12).child(senderText(m)))
+      .child(div().text_size(11).text_color(t.dim).child(`${m.to ? `to ${m.to} · ` : ""}${timeAgo(m.createdAt)}`)));
+    if (m.task) {
+      const url = /^https?:\/\//.test(card?.url ?? "") ? card.url : null;
+      scroll = scroll.child(v_flex().gap(3)
+        .child(div().text_size(11).font_semibold().text_color(t.muted).child("Task"))
+        .child(h_flex().gap(8).items_center()
+          .child(div().flex_1().min_w(0).whitespace_normal().text_size(12).child(card?.title ? `${m.task} ${card.title}` : m.task))
+          .when(Boolean(url), (el) => el.child(this.p.button("respond-issue", "↗", (cx) => cx.open_url(url), { tip: "Open the issue on GitHub" })))));
+    }
+    if (!still) {
+      scroll = scroll.child(div().px(10).py(6).rounded(6).bg(t.raised).text_size(11.5).text_color(t.ansi3 ?? t.dim)
+        .child("No longer waiting on you: answered or dismissed meanwhile. A reply is still sent."));
+    }
+    // the message itself, whole
+    scroll = scroll.child(v_flex().gap(4)
+      .child(div().text_size(11).font_semibold().text_color(t.muted).child(kindTitle(m)))
+      .child(this.entry(m, true)));
+
+    // options, then the free text
+    const options = optionsOf(m);
+    if (options.length) {
+      let opts = v_flex().gap(6)
+        .child(div().text_size(11).font_semibold().text_color(t.muted).child("Proposed answers"));
+      options.forEach((o, i) => { opts = opts.child(this.optionButton(i, o)); });
+      scroll = scroll.child(opts);
+    }
+    scroll = scroll.child(this.textBox(options.length > 0));
+    if (this.error) scroll = scroll.child(div().whitespace_normal().text_size(11.5).text_color(t.blocked).child(oneLine(this.error, 300)));
+
+    // the thread so far
+    const { shown, earlier } = threadOf(m, this.history, this.showAll ? Infinity : undefined);
+    if (shown.length > 1 || this.loading) {
+      scroll = scroll.child(div().pt(6).text_size(11).font_semibold().text_color(t.muted).child(this.loading && !this.history.length ? "Thread (loading…)" : "Thread so far"));
+      if (earlier > 0) scroll = scroll.child(h_flex().child(this.p.button("respond-earlier", `Show ${earlier} earlier`, (cx) => { this.showAll = true; cx.notify(); })));
+      for (const x of shown) scroll = scroll.child(this.entry(x, x.id === m.id));
+    }
+    return root.child(scroll);
+  }
+
+  textBox(hasOptions) {
+    const t = theme();
+    const label = hasOptions ? (this.picked ? "Add a note (optional)" : "Or write something else") : "Answer";
+    if (checking() || !this.text) return div().text_size(11.5).text_color(t.dim).child("Answer box");
+    return v_flex().gap(6)
+      .child(div().text_size(11).font_semibold().text_color(t.muted).child(label))
+      .child(Textarea.new(this.text).h(96).px(8).py(6).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground))
+      .child(h_flex().items_center().gap(8)
+        .child(div().flex_1().text_size(10.5).text_color(t.dim).child(this.picked
+          ? "Sends the picked answer (and your note) as a reply; it closes the question"
+          : "Sent as a reply; it closes the question"))
+        .child(this.p.button("respond-send", this.sending ? "Sending…" : "Send", (cx) => this.send(cx),
+          composeReply(this.picked, this.text.value()) && !this.sending
+            ? { primary: true }
+            : { primary: true, disabled: true, tip: hasOptions ? "Pick an answer or write one" : "Write an answer first" })));
+  }
+}
