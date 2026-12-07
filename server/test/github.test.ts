@@ -31,7 +31,7 @@ test('github: projectItems maps issue items', async () => {
   const i = items[0];
   assert.deepEqual({ ...i, itemId: '', projectId: '', issueNodeId: '', updatedAt: '' }, {
     itemId: '', projectId: '', issueNodeId: '', repo: 'acme/app', number: 7, title: 'Seven', body: 'b',
-    url: 'https://github.com/acme/app/issues/7', state: 'closed', assignees: ['ana', 'bo'], status: 'Ready', priority: 'P1', size: 'M', labels: [], updatedAt: '',
+    url: 'https://github.com/acme/app/issues/7', state: 'closed', assignees: ['ana', 'bo'], status: 'Ready', priority: 'P1', size: 'M', labels: [], subTotal: 0, subDone: 0, updatedAt: '',
   });
   assert.equal(i.projectId, gh.projectId);
   assert.equal(i.itemId, gh.issue('acme/app', 7)!.itemId);

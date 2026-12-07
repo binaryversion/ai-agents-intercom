@@ -602,3 +602,39 @@ test('board: a card has its labels with the repo colour, null where the colour i
   const b = (await (await api('/board', {}, ana)).json()) as any;
   assert.deepEqual(b.cards[0].labels, [{ name: 'bug', color: 'd73a4a' }, { name: 'ghost', color: null }, { name: 'needs-you', color: 'ededed' }]);
 });
+
+test('col_since changes only when the column really changes', async () => {
+  await seed();
+  const old = '2020-01-01T00:00:00Z';
+  const since = async () => new Date((await card()).col_since).getTime();
+  const age = () => t.db.query('UPDATE cards SET col_since = $2 WHERE task = $1', [ID(1), old]);
+  await age();
+  assert.equal((await approve()).status, 200); // todo -> ready
+  assert.ok((await since()) > Date.parse(old));
+  await age();
+  assert.equal((await approve(1, { doneTarget: 'merged' })).status, 200); // ready -> ready
+  assert.equal(await since(), Date.parse(old));
+  assert.equal((await start()).status, 200); // ready -> running
+  assert.ok((await since()) > Date.parse(old));
+  const b = (await (await api('/board', {}, ana)).json()) as any;
+  assert.equal(b.cards[0].colSince, new Date(await since()).toISOString());
+  await age();
+  t.github.setIssue(REPO, 1, { state: 'closed', status: 'Done' }); // sync moves running -> done
+  await syncOnce(t.db, gh, t.config);
+  assert.equal((await card()).col, 'done');
+  assert.ok((await since()) > Date.parse(old));
+  await age();
+  t.github.setIssue(REPO, 1, { title: 'renamed' }); // a sync that keeps the column
+  await syncOnce(t.db, gh, t.config);
+  assert.equal(await since(), Date.parse(old));
+});
+
+test('board cards carry sub-issue progress, null when there are none', async () => {
+  await seed(1); await seed(2);
+  t.github.setIssue(REPO, 1, { subIssues: { total: 5, completed: 2 } });
+  await syncOnce(t.db, gh, t.config);
+  const b = (await (await api('/board', {}, ana)).json()) as any;
+  assert.deepEqual(b.cards.find((c: any) => c.number === 1).subIssues, { total: 5, done: 2 });
+  assert.equal(b.cards.find((c: any) => c.number === 2).subIssues, null);
+  assert.deepEqual((await rows('SELECT sub_total, sub_done FROM tasks WHERE id = $1', [ID(1)]))[0], { sub_total: 5, sub_done: 2 });
+});

@@ -15,7 +15,7 @@ const LABEL = 'needs-you';
 
 export type Card = {
   task: string; repo: string | null; number: number | null; title: string | null; body: string | null; url: string | null;
-  assignees: string[]; status: string | null; priority: string | null; size: string | null; labels: { name: string; color: string | null }[]; issueState: string | null; ghUpdatedAt: string | null;
+  assignees: string[]; status: string | null; priority: string | null; size: string | null; labels: { name: string; color: string | null }[]; issueState: string | null; colSince: string; subIssues: { total: number; done: number } | null; ghUpdatedAt: string | null;
   column: Column; doneTarget: string; harness: string; model: string | null; effort: string | null;
   machine: { id: string; name: string } | null; terminal: string | null; agentId: string | null;
   branch: string | null; warning: string | null; job: { id: string; state: string } | null;
@@ -26,7 +26,7 @@ export type MachineInfo = { id: string; name: string; online: boolean; repos: st
 const CARD_SELECT = `
   SELECT c.*, t.id AS task_id, t.repo, t.issue_number, t.title, t.body, t.assignees, t.status, t.priority, t.size, t.labels,
          (SELECT coalesce(jsonb_object_agg(rl.name, rl.color), '{}') FROM repo_labels rl WHERE rl.repo = t.repo AND rl.name = ANY(t.labels)) AS label_colors,
-         t.issue_state, t.gh_updated_at, m.name AS machine_name, j.id AS job_id, j.state AS job_state,
+         t.issue_state, t.sub_total, t.sub_done, t.gh_updated_at, m.name AS machine_name, j.id AS job_id, j.state AS job_state,
          ls.body AS last_status_body, ls.created_at AS last_status_at
   FROM cards c
   JOIN tasks t ON t.id = c.task
@@ -42,6 +42,7 @@ function toCard(x: any, defaultRepo: string | null): Card {
     url: x.repo && x.issue_number ? `https://github.com/${x.repo}/issues/${x.issue_number}` : null,
     assignees: x.assignees, status: x.status, priority: x.priority, size: x.size,
     labels: (x.labels ?? []).map((name: string) => ({ name, color: x.label_colors?.[name] ?? null })), issueState: x.issue_state,
+    colSince: new Date(x.col_since).toISOString(), subIssues: x.sub_total > 0 ? { total: x.sub_total, done: x.sub_done ?? 0 } : null,
     ghUpdatedAt: x.gh_updated_at ? new Date(x.gh_updated_at).toISOString() : null,
     column: x.col, doneTarget: x.done_target, harness: x.harness, model: x.model, effort: x.effort,
     machine: x.machine_id ? { id: x.machine_id, name: x.machine_name } : null,
@@ -91,7 +92,7 @@ async function lockCard(c: Queryable, auth: Auth, task: string): Promise<any> {
 }
 
 async function setColumn(c: Queryable, task: string, col: Column, doneTarget: string): Promise<void> {
-  await c.query('UPDATE cards SET col = $2, updated_at = now() WHERE task = $1', [task, col]);
+  await c.query('UPDATE cards SET col = $2, col_since = CASE WHEN col IS DISTINCT FROM $2 THEN now() ELSE col_since END, updated_at = now() WHERE task = $1', [task, col]);
   const status = statusForCard(col, doneTarget);
   if (status) await enqueueStatus(c, task, status);
 }
