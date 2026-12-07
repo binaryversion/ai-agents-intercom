@@ -6,6 +6,8 @@ import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui
 import { decideToasts, forYouItems, loadSeen, saveSeen, oneLine } from "./seen.js";
 import { BoardView } from "./board-view.js";
 import { SettingsView } from "./settings-view.js";
+import { RespondDrawer } from "./respond-view.js";
+import { canRespond } from "./respond.js";
 import { agentTarget, herdrKnows, tabName, headerCounts, needsYouCount } from "./board.js";
 import { showAgent } from "./show.js";
 import { renderGroup } from "./card-view.js";
@@ -75,6 +77,7 @@ export default class Intercom extends View {
     if (!checking()) { try { for (const k of JSON.parse(localStorage.getItem("folds") ?? "[]")) this.folds.add(k); } catch { /* ignore */ } }
     this.board = new BoardView(this);
     this.settings = new SettingsView(this); // the Settings view (settings-view.js)
+    this.respond = new RespondDrawer(this);  // the Respond drawer of a needs-you item (respond-view.js)
     this.kind = "status";
     // text inputs: Herdr refuses InputState.new during render, and a font-less `herdr-app check` host cannot make
     // them at all, so they are made here, once, only outside the check
@@ -86,6 +89,7 @@ export default class Intercom extends View {
     if (!this.kanban) this.newInputs();
     this.board.makeInputs(cx);
     if (!this.kanban) this.settings.makeInputs();
+    if (!this.kanban) this.respond.makeInputs(cx);
     cx.timer.every(POLL_MS, (cx) => this.poll(cx));
     cx.timer.every(BOARD_POLL_MS, (cx) => this.board.poll(cx));
     cx.timer.every(ISSUE_POLL_MS, (cx) => this.board.drawer.tick(cx)); // the open issue drawer re-reads GitHub
@@ -109,6 +113,7 @@ export default class Intercom extends View {
     this.view = view;
     if (view === "settings") this.settings.load(cx); // read again each time the view opens
     this.board.drawer.close(cx);
+    if (this.respond.msg) this.respond.close(cx);
     this.replyTo = null;
     this.board.closeForms();
     this.board.actionError = null;
@@ -329,6 +334,8 @@ export default class Intercom extends View {
         .child(div().text_size(11).text_color(t.dim).flex_shrink_0().child(ago(m.createdAt))))
       .child(div().text_size(12).text_color(t.muted).child(oneLine(firstLine(m.body))))
       .when(actions, (el) => el.child(h_flex().gap(6).pt(2)
+        .when(urgent && canRespond(m), (h) => h.child(button(`respond-${p}`, "Respond", (cx) => { this.replyTo = null; this.respond.open(m, cx); },
+          { primary: true, tip: "The whole message, its thread and the proposed answers" })))
         .child(button(`reply-${p}`, "Reply…", (cx) => { this.replyTo = open ? null : { key: p, short: m.short }; this.replyInput().set_value(""); cx.notify(); }))
         .when(canShow, (h) => h.child(button(`show-${p}`, "Show", (cx) => this.show(m, target, cx), { tip: "Show the agent in Herdr" })))
         .when(Boolean(onDismiss), (h) => h.child(button(`read-${p}`, dismissGlyph, (cx) => onDismiss(cx), { tip: dismissTip })))))
@@ -368,6 +375,7 @@ export default class Intercom extends View {
     const people = this.me?.people ?? [];
     try { setMonoFont(cx.theme().typography.mono); } catch { /* no theme tokens: markdown-view picks a font itself */ }
     const drawer = this.view === "board" && Boolean(this.board.drawer.task); // the issue drawer replaces the list
+    const responding = this.view === "messages" && Boolean(this.respond.msg); // so does the Respond drawer
     const boardSync = this.view === "board" ? this.board.syncText() : null; // built once per render
     if (this.kanban) {
       return this.board.keyRoot(v_flex().id("intercom").size_full().bg(t.surface).text_color(t.foreground).text_size(12)
@@ -392,6 +400,7 @@ export default class Intercom extends View {
             try { localStorage.setItem("login", this.login); } catch { /* ignore */ }
             // the board is not the previous person's any more; its first refresh for the new person is quiet
             this.board.cards = []; this.board.machines = []; this.board.drawer.prune([]); this.board.closeForms(); this.replyTo = null;
+            if (this.respond.msg) this.respond.close(cx);
             this.board.quietOnce = true;
             this.poll(cx); this.board.poll(cx); cx.notify();
           }, { tip: "Act as the next logged-in person" })))))
@@ -399,7 +408,8 @@ export default class Intercom extends View {
       .when(Boolean(boardSync) && !drawer, (el) => el.child(this.board.syncRow(boardSync)))
       .when(this.view === "board" && !drawer, (el) => el.child(this.board.filterRow()))
       .when(drawer, (el) => el.child(this.board.drawer.render("panel")))
-      .when(!drawer, (el) => el.child(v_flex().id("intercom-scroll").flex_1().min_h(0).overflow_y_scrollbar().pb(8)
+      .when(responding, (el) => el.child(this.respond.render()))
+      .when(!drawer && !responding, (el) => el.child(v_flex().id("intercom-scroll").flex_1().min_h(0).overflow_y_scrollbar().pb(8)
         .when(this.view === "board", (el) => el.child(this.board.render(cx)))
         .when(this.view === "settings", (el) => el.child(this.settings.render()))
         .when(this.view === "messages", (el) => el
@@ -412,7 +422,7 @@ export default class Intercom extends View {
               onDismiss: (cx) => this.dismissWaiting(w.msg, cx), dismissGlyph: "✕", dismissTip: "Dismiss: handled elsewhere",
             }))))
           .child(this.section("r", "RECENT", null, "dim", d.recent.map((m) => this.row(m, "r")))))))
-      .when(this.view === "messages", (el) => el.child(this.composer(cx)));
+      .when(this.view === "messages" && !responding, (el) => el.child(this.composer(cx)));
     return this.view === "board" ? this.board.keyRoot(root) : root;
   }
 

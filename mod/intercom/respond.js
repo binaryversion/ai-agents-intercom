@@ -1,0 +1,72 @@
+// The Respond drawer's logic, pure so it can be tested with node (respond-view.js draws it).
+
+export const THREAD_SHOWN = 30; // thread entries drawn until "Show N earlier"
+
+// A needs-you item the drawer can answer: an open question or request.
+export function canRespond(m) {
+  return Boolean(m) && (m.kind === "question" || m.kind === "request") && !m.closedAt;
+}
+
+// The options the agent proposed: the server's list, defensively cleaned (strings, trimmed, non-empty, distinct).
+export function optionsOf(m) {
+  const out = [];
+  for (const o of Array.isArray(m?.options) ? m.options : []) {
+    if (typeof o !== "string") continue;
+    const v = o.trim();
+    if (v && !out.includes(v)) out.push(v);
+  }
+  return out;
+}
+
+// The text a press sends: an option as it is, or the free text trimmed; null when there is nothing to send.
+export function replyText(text) {
+  const v = String(text ?? "").trim();
+  return v ? v : null;
+}
+
+// The `intercom` arguments that answer `m` with `text` (the same as `intercom reply <msg> <text>`).
+export function replyArgs(asArgs, m, text) {
+  return ["reply", ...asArgs, "--", m.short, text];
+}
+
+// The `intercom` arguments that read the thread: the history of the message's task, or none without a task.
+export function historyArgs(asArgs, m) {
+  return m?.task ? ["history", "--json", ...asArgs, "--", m.task] : null;
+}
+
+// The thread so far, oldest first: with a task, every message on it (from `intercom history --json`); without one,
+// the messages linked to `m` by replyTo (what it answers, and the answers to it). `m` itself is always in it.
+// Returns { shown, earlier }: at most `max` newest entries, and how many older ones were left out.
+export function threadOf(m, history, max = THREAD_SHOWN) {
+  const byId = new Map();
+  const list = Array.isArray(history) ? history : [];
+  if (m.task) {
+    for (const x of list) if (x?.task === m.task) byId.set(x.id, x);
+  } else {
+    const ids = new Set([m.id]);
+    // walk up the replyTo chain, then take direct replies to anything in it
+    let cur = m;
+    while (cur?.replyTo && !ids.has(cur.replyTo)) {
+      ids.add(cur.replyTo);
+      cur = list.find((x) => x?.id === cur.replyTo);
+    }
+    for (const x of list) if (x && (ids.has(x.id) || ids.has(x.replyTo))) byId.set(x.id, x);
+  }
+  byId.set(m.id, byId.get(m.id) ?? m);
+  const all = [...byId.values()].sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || String(a.id).localeCompare(String(b.id)));
+  const earlier = Math.max(0, all.length - max);
+  return { shown: all.slice(earlier), earlier };
+}
+
+// "question", "request (review)", …: the drawer's title word.
+export function kindTitle(m) {
+  const base = m.kind === "request" ? "Request" : m.kind === "question" ? "Question" : m.kind === "reply" ? "Reply" : "Message";
+  return m.kind === "request" && m.subkind ? `${base} (${m.subkind})` : base;
+}
+
+// Who sent it and from where: the server's label (an agent's names its task, harness, machine and terminal);
+// a person's machine, when known, is added.
+export function senderText(m) {
+  const label = m.from?.label ?? "someone";
+  return m.from?.machine && !label.includes(m.from.machine) ? `${label} (${m.from.machine})` : label;
+}
