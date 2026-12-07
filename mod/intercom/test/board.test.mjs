@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor, spaceChoices, resolveSpace, shouldAutoOpen, spaceForCard, KANBAN_COLUMNS, kanbanColumns, kanbanKey, backlogCount, REPO_COLORS, repoColor, metaLine, statusLines, targetTag, priorityColor, headerCounts, needsYouCount, providerOf, modelChoices, effortChoices, fixChoice, cardLabels, labelStyle, luminance, contrast, isLightTheme, timeAgo, dateText, initials, statePill, labelColors, columnTitle, eventRow, pendingComments, propertyRows } from "../board.js";
+import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor, spaceChoices, resolveSpace, shouldAutoOpen, spaceForCard, KANBAN_COLUMNS, kanbanColumns, kanbanKey, backlogCount, REPO_COLORS, repoColor, metaLine, statusLines, targetTag, priorityColor, headerCounts, needsYouCount, providerOf, modelChoices, effortChoices, fixChoice, cardLabels, labelStyle, luminance, contrast, isLightTheme, timeAgo, dateText, initials, statePill, columnTitle, eventRow, pendingComments, propertyRows } from "../board.js";
 
 const card = (o = {}) => ({ task: `#${o.number ?? 1}`, repo: "o/r", number: 1, title: "A title", url: "https://github.com/o/r/issues/1", column: "todo", doneTarget: "pr", harness: "claude", model: null, machine: null, terminal: null, warning: null, job: null, ghUpdatedAt: null, ...o });
 
@@ -440,9 +440,6 @@ assert.equal(labelStyle("zz", true).ring, true);
   assert.deepEqual(statePill({ state: "closed", stateReason: "completed" }), { label: "Closed", color: "ansi5" });
   assert.deepEqual(statePill({ state: "closed", stateReason: null }), { label: "Closed", color: "ansi5" });
   assert.deepEqual(statePill({ state: "closed", stateReason: "not_planned" }), { label: "Closed as not planned", color: "dim" });
-  assert.deepEqual(labelColors("D73A4A"), { fg: "#d73a4a", bg: "#d73a4a2e", border: "#d73a4a88" });
-  assert.equal(labelColors("zz").fg, "#8b949e");
-  assert.equal(labelColors(undefined).fg, "#8b949e");
   assert.equal(columnTitle(card({ column: "ready", status: "In progress" })), "In progress");
   assert.equal(columnTitle(card({ column: "needs_you" })), "NEEDS YOU");
   assert.equal(columnTitle(card({ column: "todo" })), "Backlog");

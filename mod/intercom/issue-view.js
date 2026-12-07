@@ -5,7 +5,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Input, TextareaState, Textarea } from "gpui-base";
 import { oneLine } from "./seen.js";
-import { REPO_COLORS, timeAgo, dateText, initials, statePill, labelColors, columnTitle, eventRow, pendingComments, propertyRows } from "./board.js";
+import { REPO_COLORS, timeAgo, dateText, initials, statePill, labelStyle, isLightTheme, NEEDS_YOU_LABEL, columnTitle, eventRow, pendingComments, propertyRows } from "./board.js";
 import { cardButtons, themed } from "./card-view.js";
 import { renderMarkdown, renderInline } from "./markdown-view.js";
 import { theme, checking, exec, writeTextFile } from "herdr";
@@ -18,11 +18,14 @@ const SETTLE_MS = [3000, 8000]; // fetches after a comment was sent: the outbox 
 
 const hash = (s) => [...String(s ?? "")].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
 
-// One label as a pill. The only place labels are drawn.
+// One label as a pill, drawn like the cards' label pills: a dot in the label's GitHub color on a faint fill of it.
+// The only place the drawer draws labels.
 export function labelPill(label) {
-  const c = labelColors(label?.color);
-  return div().px(7).py(1).rounded(10).border_1().border_color(c.border).bg(c.bg).text_size(11).text_color(c.fg).flex_shrink_0()
-    .child(label?.name ?? "");
+  const t = theme();
+  const s = labelStyle(label?.color, isLightTheme(t), t.background);
+  return h_flex().h(18).px(6).gap(4).items_center().flex_shrink_0().rounded(9).bg(s.bg)
+    .child(div().w(7).h(7).flex_shrink_0().rounded(4).bg(s.dot).when(s.ring, (el) => el.border_1().border_color(t.dim)))
+    .child(div().max_w(140).truncate().text_size(11).font_medium().text_color(t.foreground).child(label?.name ?? ""));
 }
 
 function avatar(login, size = 20) {
@@ -242,7 +245,9 @@ export class IssueDrawer {
       rows.push(this.property("Assignees", h_flex().flex_wrap().gap(8).children(issue.assignees.map((a) =>
         h_flex().gap(5).items_center().child(avatar(a, 18)).child(div().text_size(11.5).child(a))))));
     }
-    if (issue.labels.length) rows.push(this.property("Labels", h_flex().flex_wrap().gap(5).children(issue.labels.map(labelPill))));
+    // the needs-you label is intercom's own marker: the cards leave it out, and so does the drawer
+    const labels = issue.labels.filter((l) => String(l.name).toLowerCase() !== NEEDS_YOU_LABEL);
+    if (labels.length) rows.push(this.property("Labels", h_flex().flex_wrap().gap(5).children(labels.map(labelPill))));
     for (const [name, value] of propertyRows(card)) rows.push(this.property(name, value));
     if (!rows.length) return null;
     return v_flex().gap(5).p(10).rounded(8).border_1().border_color(t.border).bg(t.raised).children(rows);

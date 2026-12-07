@@ -387,12 +387,6 @@ export function statePill(issue) {
   return { label: "Open", color: "ansi2" };
 }
 
-// The label's GitHub color ("d73a4a") as drawing colors; anything that is not 6 hex digits is grey.
-export function labelColors(color) {
-  const c = /^[0-9a-fA-F]{6}$/.test(String(color ?? "")) ? String(color).toLowerCase() : "8b949e";
-  return { fg: `#${c}`, bg: `#${c}2e`, border: `#${c}88` };
-}
-
 // The card's column as the person sees it: the kanban column title, or "Backlog" for a card the kanban does not show.
 export function columnTitle(card) {
   const key = kanbanKey(card);
