@@ -166,7 +166,7 @@ function baseLine(card, question) {
 export function cardActions(card, question) {
   const a = [];
   if (card.column === "todo") a.push("approve");
-  else if (card.column === "ready") a.push("start", "approve");
+  else if (card.column === "ready") a.push("approve", "start"); // Approve first: a card can reach Ready from GitHub without one
   else if (card.column === "needs_you") { if (question) a.push("reply"); if (!question || card.warning) a.push("start"); if (card.terminal) a.push("show"); }
   else if (card.column === "running") a.push("show");
   else if (card.column === "done") a.push("archive");

@@ -91,7 +91,7 @@ assert.equal(cardLine(card({ column: "todo" })), "claude · pr");
 // cardActions
 const q = { body: "?" };
 assert.deepEqual(cardActions(card({ column: "todo" }), null), ["approve", "open"]);
-assert.deepEqual(cardActions(card({ column: "ready" }), null), ["start", "approve", "open"]);
+assert.deepEqual(cardActions(card({ column: "ready" }), null), ["approve", "start", "open"]);
 assert.deepEqual(cardActions(card({ column: "needs_you" }), q), ["reply", "open"]);
 assert.deepEqual(cardActions(card({ column: "needs_you" }), null), ["start", "open"]);
 assert.deepEqual(cardActions(card({ column: "running" }), null), ["show", "open"]);
