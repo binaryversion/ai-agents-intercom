@@ -47,7 +47,7 @@ export function keyRoot(view, root) {
     .on_mouse_down("left", (_e, cx) => {
       // an input that was pressed takes the keyboard itself: look again after it had the chance
       cx.timer.after(40, (cx) => {
-        try { if (!view.typing.size && !view.drawer.typing && !view.drawer.task) view.keys.focus(); } catch { /* reloaded */ }
+        try { if (!typingNow(view) && !view.drawer.typing && !view.drawer.task) view.keys.focus(); } catch { /* reloaded */ }
       });
     });
 }
