@@ -3,7 +3,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { loadSeen, oneLine } from "./seen.js";
-import { groupCards, kanbanColumns, backlogCount, headerCounts, needsYouCount, questionFor, cardActions, boardToastItems, machineChoices, nextBoardSeen, agentTarget, herdrKnows, tabName, spaceChoices, shouldAutoOpen, spaceForCard, providerOf, modelChoices, effortChoices, fixChoice, syncLine } from "./board.js";
+import { groupCards, kanbanColumns, backlogCount, headerCounts, needsYouCount, questionFor, cardActions, boardToastItems, machineChoices, nextBoardSeen, agentTarget, herdrKnows, tabName, spaceChoices, shouldAutoOpen, spaceForCard, providerOf, modelChoices, effortChoices, fixChoice, syncLine, statusParts } from "./board.js";
 import { showAgent } from "./show.js";
 import { renderCard, renderGroup, themed } from "./card-view.js";
 import { IssueDrawer } from "./issue-view.js";
@@ -213,6 +213,24 @@ export class BoardView {
     if (!line) return null;
     const t = theme();
     return div().min_w(0).truncate().text_size(11).text_color(line.failed ? t.ansi3 : t.dim).child(line.text);
+  }
+
+  // The status line: parts from statusParts() joined by "|". The counts never shrink; the sync text and the login
+  // truncate (the login first, at 120 px), so a narrow window cuts the line from its end.
+  statusLine(parts, t) {
+    let row = h_flex().flex_1().min_w(0).gap(8).items_center().overflow_hidden().text_size(11);
+    parts.forEach((part, i) => {
+      if (i > 0) row = row.child(div().flex_shrink_0().text_color(t.border).child("|"));
+      const blocked = part.tone === "blocked";
+      let el = div().id(`status-${part.key}`).text_size(11).text_color(blocked ? t.blocked : t.dim);
+      if (part.key === "needs") el = el.flex_shrink_0().px(8).py(1).rounded(10).bg(t.blocked).text_color(t.background);
+      else if (part.key === "sync") el = el.flex_shrink(1).min_w(0).truncate();
+      else if (part.key === "login") el = el.flex_shrink(1).min_w(0).max_w(120).truncate();
+      else el = el.flex_shrink_0();
+      if (part.tip) el = el.tooltip(part.tip);
+      row = row.child(el.child(part.text));
+    });
+    return row;
   }
 
   // ↻ Fetch now: asks the server to poll GitHub at once, then looks at the board again after a few seconds.
@@ -536,25 +554,23 @@ export class BoardView {
     const cols = kanbanColumns(shown, { filter, limits: this.limits, sort: this.sort });
     const backlog = backlogCount(shown, filter);
     const onBoard = this.cards.filter((c) => kanbanKey(c) !== null); // option counts: the cards the columns can show
-    const syncText = this.syncText();
     const fetchButton = this.fetchButton();
     const filterBox = checking()
       ? div().w(260).min_w(120).flex_shrink(1).text_size(11.5).text_color(t.dim).child("Filter by # or title")
       : div().w(260).min_w(120).flex_shrink(1).child(Input.new(this.filterState()).h(28).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground));
-    const header = h_flex().px(12).py(8).gap(10).items_center().flex_shrink_0().border_b_1().border_color(t.border)
-      .child(div().font_semibold().text_size(13).child("Intercom board"))
-      .child(div().text_size(11).text_color(t.dim).child(`${counts.running} running`))
-      .when(needs > 0, (el) => el.child(div().px(8).py(1).rounded(10).bg(t.blocked).text_size(11).text_color(t.background).child(`${needs} needs you`)))
-      .when(backlog > 0, (el) => el.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(`${backlog} in backlog: approve from the side panel`)))
-      .child(div().flex_1())
-      .when(Boolean(syncText), (el) => el.child(syncText))
-      .when(Boolean(p.login), (el) => el.child(div().text_size(11).text_color(t.dim).child(`as ${p.login}`)))
-      .child(viewSwitch(this))
-      .child(filterBox)
-      .child(h_flex().gap(6).items_center().flex_shrink_0().child(filterButtons(this, onBoard)))
-      .child(p.button("kanban-help", "?", (cx) => { this.help = !this.help; cx.notify(); }, { tip: "Keys" }))
-      .child(p.button("kanban-refresh", "↻", (cx) => { this.poll(cx); p.poll(cx); }, { tip: "Refresh" }))
-      .when(Boolean(fetchButton), (el) => el.child(fetchButton));
+    // Title row: the title and one status line; second row: the controls only.
+    const header = v_flex().flex_shrink_0().border_b_1().border_color(t.border)
+      .child(h_flex().px(12).pt(8).pb(2).gap(10).items_center()
+        .child(div().flex_shrink_0().font_semibold().text_size(13).child("Intercom board"))
+        .child(this.statusLine(statusParts({ running: counts.running, needs, backlog, sync: this.sync, login: p.login }), t)))
+      .child(h_flex().px(12).pt(2).pb(8).gap(10).items_center()
+        .child(viewSwitch(this))
+        .child(filterBox)
+        .child(h_flex().gap(6).items_center().flex_shrink_0().child(filterButtons(this, onBoard)))
+        .child(div().flex_1())
+        .child(p.button("kanban-help", "?", (cx) => { this.help = !this.help; cx.notify(); }, { tip: "Keys" }))
+        .child(p.button("kanban-refresh", "↻", (cx) => { this.poll(cx); p.poll(cx); }, { tip: "Refresh" }))
+        .when(Boolean(fetchButton), (el) => el.child(fetchButton)));
     const column = (c) => {
       const color = themed(t, c.color);
       const more = c.more > 0
