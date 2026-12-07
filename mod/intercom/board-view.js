@@ -6,6 +6,7 @@ import { loadSeen, oneLine } from "./seen.js";
 import { groupCards, kanbanColumns, backlogCount, headerCounts, needsYouCount, questionFor, cardActions, boardToastItems, machineChoices, nextBoardSeen, agentTarget, herdrKnows, tabName, spaceChoices, shouldAutoOpen, spaceForCard, providerOf, modelChoices, effortChoices, fixChoice } from "./board.js";
 import { showAgent } from "./show.js";
 import { renderCard, renderGroup, themed } from "./card-view.js";
+import { IssueDrawer } from "./issue-view.js";
 import { theme, notify, checking, machines, spaces } from "herdr";
 
 const SEEN_BOARD_KEY = "seenBoard"; // per login: seenBoard:<login>
@@ -44,11 +45,14 @@ export class BoardView {
     let open = false;
     try { open = localStorage.getItem("todoOpen") === "1"; } catch { /* ignore */ }
     this.todoOpen = open;
+    this.drawer = new IssueDrawer(this); // the issue drawer (issue-view.js)
     this.limits = {};       // kanban: cards shown per column, +30 per "more" (board.js default 30)
   }
 
   // called from the panel's init (InputState.new is refused during render)
-  makeInputs() { this.filterState(); this.approveInputs(); }
+  makeInputs(cx) { this.filterState(); this.approveInputs(); this.drawer.makeInputs(cx); }
+
+  openIssue(card, cx) { this.drawer.open(card, cx); }
 
   filterState() {
     if (!this.filterInput) {
@@ -71,6 +75,7 @@ export class BoardView {
     this.cards = data.cards ?? [];
     this.machines = data.machines ?? [];
     this.catalog = Array.isArray(data.catalog) ? data.catalog : null;
+    this.drawer.prune(this.cards);
     this.pruneForm();
     this.toast();
     this.autoOpen(cx);
@@ -443,7 +448,9 @@ export class BoardView {
     };
     return v_flex().flex_1().min_h(0).w_full().bg(t.background)
       .child(header)
-      .child(h_flex().id("kanban-columns").flex_1().min_h(0).items_stretch().gap(12).p(12).overflow_x_scrollbar().children(cols.map(column)));
+      .child(h_flex().flex_1().min_h(0).w_full()
+        .child(h_flex().id("kanban-columns").flex_1().min_w(0).min_h(0).items_stretch().gap(12).p(12).overflow_x_scrollbar().children(cols.map(column)))
+        .when(Boolean(this.drawer.task), (el) => el.child(this.drawer.render("kanban"))));
   }
 
   render(_cx) {

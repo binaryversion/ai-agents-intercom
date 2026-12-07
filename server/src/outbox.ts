@@ -56,6 +56,10 @@ export async function enqueueBody(c: Queryable, task: string, body: string): Pro
 
 // ---- worker ----
 
+/** Called after the outbox finished a row (task and op), e.g. so a cache of GitHub reads can drop what the row changed. */
+export const outboxDoneListeners = new Set<(task: string, op: string) => void>();
+
+
 type Row = { id: string; task: string; op: string; args: any; attempts: number; unexpected_attempts: number };
 type TaskRow = { repo: string | null; issue_number: number | null; item_id: string | null };
 
@@ -181,6 +185,7 @@ export async function outboxOnce(db: Db, gh: Github): Promise<number> {
       const { alsoDone = [] } = await send(db, gh, row, task);
       await db.query("UPDATE outbox SET state = 'done', last_error = NULL WHERE id = ANY($1::bigint[])", [[row.id, ...alsoDone]]);
       n += alsoDone.length;
+      for (const l of outboxDoneListeners) { try { l(row.task, row.op); } catch { /* a listener never fails the outbox */ } }
     } catch (e) {
       const err = e as Partial<GhError> & Error;
       // not a GhError at all (no kind): retried, but not for ever

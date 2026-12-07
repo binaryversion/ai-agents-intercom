@@ -516,6 +516,34 @@ cmd('archive', async ({ pos, flags }) => {
   if (!flags.json && card.cleanupQueued) out(`cleanup queued on ${card.machine.name}`);
 });
 
+cmd('issue', async ({ pos, flags }) => {
+  if (pos.length !== 1) throw new CliError('usage: intercom issue <task> [--json]');
+  const who = personIdentity(flags);
+  const i = await api('GET', `/tasks/${taskPath(pos[0])}/issue`, undefined, who.token);
+  if (flags.json) return printJson(i);
+  out(`${i.repo}#${i.number}  ${i.title}  [${i.state}${i.stateReason ? `: ${i.stateReason}` : ''}]  opened by ${i.author ?? 'unknown'} ${i.createdAt}`);
+  if (i.body) out(`\n${i.body}`);
+  for (const e of i.timeline) out(`\n${e.at}  ${e.actor ?? 'someone'}  ${e.kind}${e.body ? `\n${e.body}` : ''}`);
+});
+
+cmd('comment', async ({ pos, flags }) => {
+  const usage = 'usage: intercom comment <task> <text> | intercom comment <task> --file <path> | intercom comment <task> - (reads stdin) [--client-id id]\n(the same --client-id again edits that comment instead of adding another)';
+  if (pos.length < 1) throw new CliError(usage);
+  let text;
+  if (flags.file) {
+    if (pos.length !== 1) throw new CliError(usage);
+    try { text = fs.readFileSync(flags.file, 'utf8'); } catch (e) { throw new CliError(`cannot read ${flags.file}: ${e.message}`); }
+  } else if (pos.length === 2 && pos[1] === '-') text = fs.readFileSync(0, 'utf8');
+  else if (pos.length >= 2) text = pos.slice(1).join(' ');
+  else throw new CliError(usage);
+  if (!text.trim()) throw new CliError('the comment is empty');
+  const who = personIdentity(flags);
+  // one clientId per command (or the caller's own): api()'s retries and a repeated command are one comment
+  const clientId = typeof flags['client-id'] === 'string' && flags['client-id'] ? flags['client-id'] : randomUUID();
+  const r = await api('POST', `/tasks/${taskPath(pos[0])}/comment`, { body: text, clientId }, who.token);
+  flags.json ? printJson(r) : out(`comment queued on ${pos[0]}`);
+});
+
 // ---------- waker ----------
 
 const log = (s) => process.stderr.write(s + '\n');

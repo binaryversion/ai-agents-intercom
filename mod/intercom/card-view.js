@@ -23,18 +23,18 @@ function labelRow(t, { shown, more }) {
     .when(more > 0, (el) => el.child(h_flex().h(18).items_center().child(div().text_size(11).text_color(t.dim).child(`+${more}`))));
 }
 
-export function renderCard(view, card) {
+
+// The card's action buttons (the card and the issue drawer draw the same ones). `idPrefix` keeps element ids unique
+// when the card and the drawer are on screen together; `except` leaves actions out.
+export function cardButtons(view, card, { idPrefix = "", except = [] } = {}) {
   const p = view.panel;
-  const t = theme();
   const q = questionFor(card, p.data.needsYou);
   const key = `b-${card.task}`;
   const replyOpen = p.replyTo?.key === key;
-  const needsYou = card.column === "needs_you";
-  const stripe = themed(t, repoColor(card.repo));
-  const btn = (id, text, action, opts) => p.button(`${id}-${key}`, text, action, opts);
+  const btn = (id, text, action, opts) => p.button(`${idPrefix}${id}-${key}`, text, action, opts);
   const target = agentTarget(card.machine, card.terminal, p.me);
   const known = target ? herdrKnows(target, machines()) : true;
-  const buttons = cardActions(card, q).map((a) => {
+  return cardActions(card, q).filter((a) => !except.includes(a)).map((a) => {
     if (a === "reply") return btn("reply", "Reply…", (cx) => { view.form = null; p.replyTo = replyOpen ? null : { key, short: q.short }; p.replyInput().set_value(""); cx.notify(); });
     if (a === "show" && target && known) return btn("show", "Show", (cx) => view.show(card, target, cx), { tip: "Show the agent in Herdr" });
     if (a === "archive") return btn("archive", "Archive", (cx) => view.act("archive", ["archive", ...p.asArgs(), "--", card.task], card.task, cx));
@@ -43,13 +43,28 @@ export function renderCard(view, card) {
     if (a === "approve") return btn("approve", "Approve…", (cx) => view.openApprove(card, cx));
     return null;
   }).filter(Boolean);
+}
+
+export function renderCard(view, card) {
+  const p = view.panel;
+  const t = theme();
+  const q = questionFor(card, p.data.needsYou);
+  const key = `b-${card.task}`;
+  const replyOpen = p.replyTo?.key === key;
+  const needsYou = card.column === "needs_you";
+  const stripe = themed(t, repoColor(card.repo));
+  const target = agentTarget(card.machine, card.terminal, p.me);
+  const known = target ? herdrKnows(target, machines()) : true;
+  const buttons = cardButtons(view, card);
   const prio = priorityColor(card.priority);
   const lineColor = needsYou ? t.blocked : card.warning ? t.ansi3 : t.muted;
   const status = statusLines(card);
   const tag = targetTag(card);
   const meta = metaLine(card);
   const labels = cardLabels(card, 3);
-  const body = v_flex().flex_1().min_w(0).gap(3).py(6).px(8)
+  // a press on the title or the empty area opens the issue drawer; the buttons and forms below stay clear of it
+  const head = v_flex().id(`open-${key}`).gap(3).cursor_pointer()
+    .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); view.openIssue(card, cx); })
     .child(h_flex().gap(6).items_center()
       .child(div().text_color(stripe).text_size(11.5).font_semibold().flex_shrink_0().child(card.number != null ? `#${card.number}` : card.task))
       .child(div().flex_1().truncate().text_size(12).font_medium().child(card.title ?? ""))
@@ -60,15 +75,19 @@ export function renderCard(view, card) {
     .child(div().text_size(12).text_color(lineColor).child(oneLine(cardLine(card, q, known))))
     .children(status.map((l, i) => div().text_size(11.5).text_color(i === 0 ? t.foreground : i === 2 && l.startsWith("→") ? t.accent : t.muted).child(l)))
     .when(Boolean(tag), (el) => el.child(div().self_start().px(6).py(1).rounded(8).border_1().border_color(themed(t, tag.color))
-      .text_size(10.5).text_color(themed(t, tag.color)).child(tag.label)))
+      .text_size(10.5).text_color(themed(t, tag.color)).child(tag.label)));
+  // while the drawer shows this card its forms are drawn there, not twice
+  const formsHere = view.drawer?.task !== card.task;
+  const body = v_flex().flex_1().min_w(0).gap(3).py(6).px(8)
+    .child(head)
     .when(buttons.length > 0, (el) => el.child(h_flex().gap(6).pt(2).children(buttons)))
-    .when(view.form?.card?.task === card.task && view.form.type === "start", (el) => el.child(view.startForm(card)))
-    .when(view.form?.card?.task === card.task && view.form.type === "approve", (el) => el.child(view.approveForm(card)))
-    .when(replyOpen, (el) => el.child(h_flex().gap(6).pt(4).items_center()
+    .when(formsHere && view.form?.card?.task === card.task && view.form.type === "start", (el) => el.child(view.startForm(card)))
+    .when(formsHere && view.form?.card?.task === card.task && view.form.type === "approve", (el) => el.child(view.approveForm(card)))
+    .when(formsHere && replyOpen, (el) => el.child(h_flex().gap(6).pt(4).items_center()
       .child(div().flex_1().child(Input.new(p.replyInput()).h(28).px(8).rounded(6).border_1().border_color(t.accent).bg(t.background).text_size(12).text_color(t.foreground)))
       .child(p.button(`send-${key}`, "Send", (cx) => p.sendReply(cx), { primary: true }))));
   return h_flex().id(`row-${key}`).items_stretch().rounded(8).overflow_hidden().bg(t.surface).border_1()
-    .border_color(needsYou ? t.blocked : t.border)
+    .border_color(view.drawer?.task === card.task ? t.accent : needsYou ? t.blocked : t.border)
     .child(div().w(3).flex_shrink_0().bg(stripe))
     .child(body);
 }

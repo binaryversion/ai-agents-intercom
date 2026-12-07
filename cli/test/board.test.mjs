@@ -1,5 +1,7 @@
 import { test, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { startTestApp, resetDb, tempHome, run, fakeHc, makeRepo } from './helpers.mjs';
 import { createGithub } from '../../server/src/github.ts';
 import { syncOnce } from '../../server/src/sync.ts';
@@ -72,4 +74,47 @@ test('approve and start call the server', async () => {
   await seed(2, 'Other', 'Backlog');
   const ar = await cli(['archive', '#2', '--json']);
   assert.equal(ar.json().column, 'archived');
+});
+
+test('issue prints the GitHub issue and timeline; --json is the server answer', async () => {
+  await seed(1, 'First', 'Backlog');
+  const issue = app.github.issue(REPO, 1);
+  issue.author = 'carol';
+  issue.timeline = [{ __typename: 'IssueComment', createdAt: '2024-03-02T10:00:00Z', author: { login: 'bob' }, body: 'hello there' }];
+  const j = await cli(['issue', '#1', '--json']);
+  assert.equal(j.code, 0, j.stderr);
+  assert.equal(j.json().title, 'First');
+  assert.equal(j.json().timeline[0].body, 'hello there');
+  const r = await cli(['issue', '#1']);
+  assert.match(r.stdout, /acme\/api#1  First  \[open\]  opened by carol/);
+  assert.match(r.stdout, /bob  comment\nhello there/);
+  assert.equal((await cli(['issue', '#99'])).code, 1);
+  assert.equal((await cli(['issue'])).code, 1);
+});
+
+test('comment queues a comment with the (via intercom) attribution', async () => {
+  await seed(1, 'First', 'Backlog');
+  const r = await cli(['comment', '#1', 'looks', 'good']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /comment queued/);
+  const [row] = (await app.db.query('SELECT body FROM gh_comments')).rows;
+  assert.equal(row.body, '**ana (via intercom)**\n\nlooks good');
+  assert.equal((await cli(['comment', '#1'])).code, 1);
+  assert.equal((await cli(['comment', '#99', 'x'])).code, 1);
+});
+
+test('comment reads --file and stdin, and one --client-id is one comment', async () => {
+  await seed(1, 'First', 'Backlog');
+  const file = path.join(h.dir, 'c.txt');
+  fs.writeFileSync(file, 'from a file\n\nsecond paragraph');
+  assert.equal((await cli(['comment', '#1', '--file', file, '--client-id', 'k1'])).code, 0);
+  assert.equal((await cli(['comment', '#1', '--file', file, '--client-id', 'k1'])).code, 0); // a repeat
+  assert.equal((await cli(['comment', '#1', 'other', '--client-id', 'k2'])).code, 0);
+  const rows = (await app.db.query('SELECT body FROM gh_comments ORDER BY key')).rows.map((r) => r.body);
+  assert.deepEqual(rows, ['**ana (via intercom)**\n\nfrom a file\n\nsecond paragraph', '**ana (via intercom)**\n\nother']);
+  const e = await cli(['comment', '#1', '--file', path.join(h.dir, 'missing')]);
+  assert.equal(e.code, 1);
+  assert.match(e.stderr, /cannot read/);
+  fs.writeFileSync(file, '  \n');
+  assert.equal((await cli(['comment', '#1', '--file', file])).code, 1);
 });

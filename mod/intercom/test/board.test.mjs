@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor, spaceChoices, resolveSpace, shouldAutoOpen, spaceForCard, KANBAN_COLUMNS, kanbanColumns, kanbanKey, backlogCount, REPO_COLORS, repoColor, metaLine, statusLines, targetTag, priorityColor, headerCounts, needsYouCount, providerOf, modelChoices, effortChoices, fixChoice, cardLabels, labelStyle, luminance, contrast, isLightTheme } from "../board.js";
+import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor, spaceChoices, resolveSpace, shouldAutoOpen, spaceForCard, KANBAN_COLUMNS, kanbanColumns, kanbanKey, backlogCount, REPO_COLORS, repoColor, metaLine, statusLines, targetTag, priorityColor, headerCounts, needsYouCount, providerOf, modelChoices, effortChoices, fixChoice, cardLabels, labelStyle, luminance, contrast, isLightTheme, timeAgo, dateText, initials, statePill, columnTitle, eventRow, pendingComments, propertyRows } from "../board.js";
 
 const card = (o = {}) => ({ task: `#${o.number ?? 1}`, repo: "o/r", number: 1, title: "A title", url: "https://github.com/o/r/issues/1", column: "todo", doneTarget: "pr", harness: "claude", model: null, machine: null, terminal: null, warning: null, job: null, ghUpdatedAt: null, ...o });
 
@@ -419,3 +419,65 @@ assert.equal(labelStyle("000000", true).ring, false);
 assert.equal(labelStyle("ffffff", false, "#ffffff").ring, true, "the theme's own background decides when given");
 assert.deepEqual(labelStyle(null, false), { bg: "#ededed38", dot: "#ededed", ring: false });
 assert.equal(labelStyle("zz", true).ring, true);
+// issue drawer helpers
+{
+  const now = Date.parse("2024-03-10T12:00:00Z");
+  assert.equal(timeAgo("2024-03-10T11:59:40Z", now), "just now");
+  assert.equal(timeAgo("2024-03-10T11:30:00Z", now), "30m ago");
+  assert.equal(timeAgo("2024-03-10T07:00:00Z", now), "5h ago");
+  assert.equal(timeAgo("2024-03-07T12:00:00Z", now), "3d ago");
+  assert.equal(timeAgo("2023-12-10T12:00:00Z", now), "3mo ago");
+  assert.equal(timeAgo("2021-03-10T12:00:00Z", now), "3y ago");
+  assert.equal(timeAgo("2025-01-01T00:00:00Z", now), "just now"); // a clock a little behind
+  assert.equal(timeAgo("garbage", now), "");
+  assert.equal(dateText("2024-03-01T23:59:00Z"), "Mar 1, 2024");
+  assert.equal(dateText(null), "");
+  assert.equal(initials("alice-b"), "AB");
+  assert.equal(initials("alice"), "AL");
+  assert.equal(initials("x"), "X");
+  assert.equal(initials(null), "?");
+  assert.deepEqual(statePill({ state: "open" }), { label: "Open", color: "ansi2" });
+  assert.deepEqual(statePill({ state: "closed", stateReason: "completed" }), { label: "Closed", color: "ansi5" });
+  assert.deepEqual(statePill({ state: "closed", stateReason: null }), { label: "Closed", color: "ansi5" });
+  assert.deepEqual(statePill({ state: "closed", stateReason: "not_planned" }), { label: "Closed as not planned", color: "dim" });
+  assert.equal(columnTitle(card({ column: "ready", status: "In progress" })), "In progress");
+  assert.equal(columnTitle(card({ column: "needs_you" })), "NEEDS YOU");
+  assert.equal(columnTitle(card({ column: "todo" })), "Backlog");
+
+  const text = (r) => r.segments.map((s) => s.label?.name ?? s.text).join("");
+  const line = (e, repo = "o/r") => `${eventRow(e, repo).actor} ${text(eventRow(e, repo))}`;
+  const ev = (o) => ({ actor: "alice", at: "2024-03-01T00:00:00Z", ...o });
+  assert.equal(line(ev({ kind: "labeled", label: { name: "bug", color: "d73a4a" } })), "alice added the bug label");
+  assert.equal(line(ev({ kind: "unlabeled", label: { name: "bug", color: "d73a4a" } })), "alice removed the bug label");
+  assert.deepEqual(eventRow(ev({ kind: "labeled", label: { name: "bug", color: "d73a4a" } })).segments[1], { label: { name: "bug", color: "d73a4a" } });
+  assert.equal(line(ev({ kind: "closed", stateReason: "completed" })), "alice closed this as completed");
+  assert.equal(line(ev({ kind: "closed", stateReason: "not_planned" })), "alice closed this as not planned");
+  assert.equal(line(ev({ kind: "closed", stateReason: null })), "alice closed this");
+  assert.equal(eventRow(ev({ kind: "closed", stateReason: "not_planned" })).color, "dim");
+  assert.equal(line(ev({ kind: "reopened" })), "alice reopened this");
+  assert.equal(line(ev({ kind: "assigned", assignee: "bob" })), "alice assigned bob");
+  assert.equal(line(ev({ kind: "assigned", assignee: "alice" })), "alice self-assigned this");
+  assert.equal(line(ev({ kind: "unassigned", assignee: "bob" })), "alice unassigned bob");
+  assert.equal(line(ev({ kind: "renamed", from: "A", to: "B" })), 'alice changed the title "A" to "B"');
+  const src = { number: 12, title: "Fix it", url: "https://github.com/o/r/pull/12", repo: "o/r", type: "pull" };
+  assert.equal(line(ev({ kind: "cross_referenced", source: src })), "alice mentioned this in #12 Fix it");
+  assert.equal(eventRow(ev({ kind: "cross_referenced", source: src })).segments[1].url, src.url);
+  assert.equal(line(ev({ kind: "cross_referenced", source: { ...src, repo: "o/other" } })), "alice mentioned this in o/other#12 Fix it");
+  assert.equal(line(ev({ kind: "cross_referenced", source: null })), "alice mentioned this in");
+  assert.equal(line(ev({ kind: "connected", subject: src })), "alice linked #12 Fix it");
+  assert.equal(line(ev({ kind: "referenced", commit: { oid: "abc1234", message: "Fix", url: "https://x/c" } })), "alice referenced this in commit abc1234 Fix");
+  assert.equal(line(ev({ kind: "referenced", commit: null })), "alice referenced this in a commit");
+  assert.equal(line(ev({ kind: "status_changed", from: "Ready", to: "In progress" })), "alice moved this from Ready to In progress");
+  assert.equal(line(ev({ kind: "status_changed", actor: null, from: null, to: "Ready" })), "Project set the Status to Ready");
+  assert.equal(line(ev({ kind: "reopened", actor: null })), "Someone reopened this");
+  assert.equal(line(ev({ kind: "weird" })), "alice weird");
+
+  const tl = [{ kind: "comment", body: "**ana (via intercom)**\nhello there" }, { kind: "labeled" }];
+  assert.deepEqual(pendingComments([{ text: "hello there", at: now - 5000 }, { text: "other", at: now - 5000 }], tl, now), [{ text: "other", at: now - 5000 }]);
+  assert.deepEqual(pendingComments([{ text: "other", at: now - 130000 }], tl, now), []);
+
+  assert.deepEqual(propertyRows(card({ priority: "P1", size: "M", harness: "claude-code", model: "m1", effort: null, doneTarget: "pr-ready", machine: { name: "laptop-2" }, terminal: "t7", branch: "issue-1" })), [
+    ["Priority", "P1"], ["Size", "M"], ["Agent", "claude-code · m1"], ["Target", "pr-ready"], ["Machine", "laptop-2 / t7"], ["Branch", "issue-1"],
+  ]);
+  assert.deepEqual(propertyRows(card({ harness: null, doneTarget: null })), []);
+}

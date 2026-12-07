@@ -347,3 +347,100 @@ export function fixChoice(catalog, sel, changed) {
   else if (changed === "model" && out.effort !== null && !effortChoices(catalog, out.harness, out.model).includes(out.effort)) out.effort = null;
   return out;
 }
+
+// ---------- issue drawer (pure helpers; the drawing is in issue-view.js) ----------
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+// "3d ago" for an ISO time; "" when it cannot be read.
+export function timeAgo(iso, now = Date.now()) {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const s = Math.max(0, (now - ms) / 1000);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  if (s < 86400 * 30) return `${Math.floor(s / 86400)}d ago`;
+  if (s < 86400 * 365) return `${Math.floor(s / (86400 * 30))}mo ago`;
+  return `${Math.floor(s / (86400 * 365))}y ago`;
+}
+
+// "Mar 1, 2024" (UTC, so it reads the same everywhere); "" when it cannot be read.
+export function dateText(iso) {
+  const d = new Date(iso ?? NaN);
+  return Number.isFinite(d.getTime()) ? `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}, ${d.getUTCFullYear()}` : "";
+}
+
+// "AB" for alice-b, "AL" for alice, "?" for nothing.
+export function initials(login) {
+  const parts = String(login ?? "").split(/[-_.]+/).filter(Boolean);
+  if (parts.length === 0) return "?";
+  const s = parts.length > 1 ? parts[0][0] + parts[1][0] : parts[0].slice(0, 2);
+  return s.toUpperCase();
+}
+
+// The state pill: Open green, Closed purple, Closed as not planned grey. `color` is a theme key.
+export function statePill(issue) {
+  if (issue?.state === "closed") {
+    return issue.stateReason === "not_planned" ? { label: "Closed as not planned", color: "dim" } : { label: "Closed", color: "ansi5" };
+  }
+  return { label: "Open", color: "ansi2" };
+}
+
+// The card's column as the person sees it: the kanban column title, or "Backlog" for a card the kanban does not show.
+export function columnTitle(card) {
+  const key = kanbanKey(card);
+  if (key) return KANBAN_COLUMNS.find((c) => c[0] === key)[1];
+  return card.column === "todo" ? "Backlog" : String(card.column ?? "");
+}
+
+const refText = (r, repo) => (r ? `${r.repo && r.repo !== repo ? r.repo : ""}#${r.number}` : "");
+
+// One timeline event as a row: a glyph, its theme color key, who did it and what, as segments:
+// {text}, {label: {name, color}} or {text, url}. Comments are not events: the view draws them as boxes.
+export function eventRow(e, repo = null) {
+  const actor = e.actor ?? (e.kind === "status_changed" ? "Project" : "Someone");
+  const row = (glyph, color, ...segments) => ({ glyph, color, actor, segments });
+  const subject = (r, verb) => (r
+    ? row("↗", "dim", { text: `${verb} ` }, { text: `${refText(r, repo)} ${r.title}`.trim(), url: r.url ?? null })
+    : row("↗", "dim", { text: verb }));
+  switch (e.kind) {
+    case "labeled": return row("◆", "ansi3", { text: "added the " }, { label: e.label }, { text: " label" });
+    case "unlabeled": return row("◆", "dim", { text: "removed the " }, { label: e.label }, { text: " label" });
+    case "closed":
+      return row("✓", e.stateReason === "not_planned" ? "dim" : "ansi5",
+        { text: e.stateReason === "not_planned" ? "closed this as not planned" : e.stateReason === "completed" ? "closed this as completed" : "closed this" });
+    case "reopened": return row("↻", "ansi2", { text: "reopened this" });
+    case "assigned": return row("→", "ansi4", { text: e.assignee && e.assignee === e.actor ? "self-assigned this" : `assigned ${e.assignee ?? "someone"}` });
+    case "unassigned": return row("→", "dim", { text: e.assignee && e.assignee === e.actor ? "removed their assignment" : `unassigned ${e.assignee ?? "someone"}` });
+    case "renamed": return row("✎", "dim", { text: `changed the title "${e.from}" to "${e.to}"` });
+    case "cross_referenced": return subject(e.source, "mentioned this in");
+    case "connected": return subject(e.subject, "linked");
+    case "referenced":
+      return e.commit
+        ? row("◦", "dim", { text: "referenced this in commit " }, { text: `${e.commit.oid} ${e.commit.message}`.trim(), url: e.commit.url ?? null })
+        : row("◦", "dim", { text: "referenced this in a commit" });
+    case "status_changed":
+      return row("▣", "ansi6", { text: e.from ? `moved this from ${e.from} to ${e.to ?? "?"}` : `set the Status to ${e.to ?? "?"}` });
+    default: return row("●", "dim", { text: String(e.kind ?? "changed this") });
+  }
+}
+
+// Comments sent from the drawer that GitHub does not list yet: { text, at } stays until a timeline comment
+// contains its text, or `keepMs` passed (it was probably refused: the next fetch shows the truth).
+export function pendingComments(pending, timeline, now = Date.now(), keepMs = 120000) {
+  return pending.filter((p) => now - p.at < keepMs && !timeline.some((e) => e.kind === "comment" && String(e.body ?? "").includes(p.text)));
+}
+
+// The card's properties as [name, value] rows for the drawer, leaving out what the card does not have.
+export function propertyRows(card) {
+  const rows = [];
+  const add = (name, value) => { if (value !== null && value !== undefined && String(value).trim() !== "") rows.push([name, String(value)]); };
+  add("Priority", card.priority);
+  add("Size", card.size);
+  add("Agent", [card.harness, card.model, card.effort].filter((x) => x).join(" · "));
+  add("Target", card.doneTarget);
+  add("Machine", card.machine ? `${card.machine.name}${card.terminal ? ` / ${card.terminal}` : ""}` : null);
+  add("Branch", card.branch);
+  return rows;
+}
