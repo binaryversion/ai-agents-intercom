@@ -14,7 +14,7 @@ intercom instead of AskUserQuestion, and report when done.
   **end your turn**. Do not wait or poll: the answer is typed into this session for you.
 - When the likely answers are known (a choice between approaches, yes/no, which of a few files), offer them with
   `--option`, one per answer: `intercom ask "Redis or in-memory cache?" --option "Redis" --option "In-memory"`.
-  The person picks one with one click (or writes something else), and the reply is the option's text. Keep each
+  The person picks one (or writes something else); the reply starts with the option's text, sometimes followed by a note. Keep each
   option short and self-contained (at most 10 options, 200 characters each). `intercom request` takes `--option` too.
 - To request a review or a manual check, run `intercom request review "<text>"` or `intercom request verify "<text>"`, then end your turn.
 - When the work is finished, run `intercom done "<summary>"`.

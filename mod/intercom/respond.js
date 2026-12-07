@@ -24,6 +24,15 @@ export function replyText(text) {
   return v ? v : null;
 }
 
+// The reply Send posts: the picked option, the free text, or both (the option first, the text as a note under it);
+// null when there is nothing to send. Picking an option never sends by itself: Send confirms it.
+export function composeReply(option, text) {
+  const o = replyText(option);
+  const t = replyText(text);
+  if (o && t) return `${o}\n\n${t}`;
+  return o ?? t;
+}
+
 // The `intercom` arguments that answer `m` with `text` (the same as `intercom reply <msg> <text>`).
 export function replyArgs(asArgs, m, text) {
   return ["reply", ...asArgs, "--", m.short, text];

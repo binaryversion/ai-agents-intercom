@@ -1,13 +1,13 @@
 // The Respond drawer: one needs-you question or request with its full context (the whole message, the task or
 // issue, who sent it and from where, the thread so far), the options the agent proposed and a free-text box.
-// Picking an option or sending text runs `intercom reply <msg> <text>` (which closes the question) and closes the
-// drawer. It replaces the Messages list in the side panel, like the issue drawer does on the Board.
+// Clicking an option picks it; Send posts the pick and/or the text with `intercom reply <msg> <text>` (which closes the
+// question) and closes the drawer. It replaces the Messages list in the side panel, like the issue drawer does on the Board.
 // Nothing here runs a command while rendering.
 import { div } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea } from "gpui-base";
 import { oneLine } from "./seen.js";
 import { timeAgo, agentTarget, herdrKnows } from "./board.js";
-import { optionsOf, replyText, replyArgs, historyArgs, threadOf, kindTitle, senderText } from "./respond.js";
+import { optionsOf, replyText, composeReply, replyArgs, historyArgs, threadOf, kindTitle, senderText } from "./respond.js";
 import { renderMarkdown } from "./markdown-view.js";
 import { theme, checking, machines } from "herdr";
 
@@ -25,6 +25,7 @@ export class RespondDrawer {
     this.seq = 0;            // a thread fetch in flight is dropped when a newer one started or the drawer moved
     this.sendTok = null;     // the reply in flight; cleared when the drawer closes or moves to another message
     this.showAll = false;
+    this.picked = null;      // the option chosen (its text); Send posts it
     this.text = null;        // TextareaState, made by makeInputs()
     this.focus = null;
     this.typing = false;     // the text box has the keyboard: the first Esc leaves it, the next one closes
@@ -37,6 +38,7 @@ export class RespondDrawer {
     this.text = TextareaState.new({ value: "", placeholder: "Write an answer…", rows: 4 });
     this.text.on("focus", () => { this.typing = true; });
     this.text.on("blur", () => { this.typing = false; });
+    this.text.on("change", (_e, cx) => cx.notify()); // Send is enabled once there is something to send
     this.focus = cx.focus_handle();
   }
 
@@ -55,6 +57,7 @@ export class RespondDrawer {
       this.error = null;
       this.sending = false;
       this.showAll = false;
+      this.picked = null;
       this.typing = false;
       this.text?.set_value(this.drafts.get(m.id) ?? "");
     }
@@ -71,6 +74,7 @@ export class RespondDrawer {
   close(cx) {
     this.stash();
     this.msg = null;
+    this.picked = null;
     this.history = [];
     this.typing = false;
     this.sending = false;
@@ -98,9 +102,10 @@ export class RespondDrawer {
   }
 
   // Sends `text` as the reply; on success the drawer closes and the lists are read again.
-  send(raw, cx) {
+  send(cx) {
     const m = this.msg;
-    const text = replyText(raw);
+    const typed = this.text ? replyText(this.text.value()) : null;
+    const text = composeReply(this.picked, typed);
     if (!m || !text || this.sending) return;
     this.sending = true;
     this.error = null;
@@ -113,7 +118,8 @@ export class RespondDrawer {
       } else {
         this.sending = false;
         if (r.ok) {
-          if (this.text && replyText(this.text.value()) === text) this.text.set_value("");
+          if (this.text && typed && replyText(this.text.value()) === typed) this.text.set_value("");
+          this.picked = null;
           this.drafts.delete(m.id);
           this.msg = null; // closed without stashing: the answer was sent
           this.history = [];
@@ -130,18 +136,21 @@ export class RespondDrawer {
 
   // ---------- drawing ----------
 
-  // A wide button whose text wraps (an option can be a sentence). Acts on the press, like the panel's buttons.
+  // A wide button whose text wraps (an option can be a sentence). A press picks it (again: unpicks it); Send
+  // confirms, so a stray click never answers for the person.
   optionButton(i, text) {
     const t = theme();
     const id = `respond-opt-${i}`;
-    const act = (cx) => this.send(text, cx);
+    const on = this.picked === text;
+    const act = (cx) => { if (this.sending) return; this.picked = on ? null : text; cx.notify(); };
     return h_flex().id(id).w_full().min_w(0).gap(8).px(10).py(6).items_start().rounded(6).cursor_pointer()
-      .border_1().border_color(t.accent).bg(t.raised)
+      .border_1().border_color(on ? t.solid : t.accent).bg(on ? t.surface : t.raised)
+      .when(on, (el) => el.border_2())
       .hover((s) => s.bg(t.surface))
       .when(this.sending, (el) => el.opacity(0.6))
       .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); PRESSED[id] = Date.now(); act(cx); })
       .on_click((_e, cx) => { cx.stop_propagation(); if (Date.now() - (PRESSED[id] ?? 0) > 3000) act(cx); })
-      .child(div().w(18).flex_shrink_0().text_size(11).font_semibold().text_color(t.accent).child(`${i + 1}.`))
+      .child(div().w(18).flex_shrink_0().text_size(11).font_semibold().text_color(t.accent).child(on ? "●" : `${i + 1}.`))
       .child(div().flex_1().min_w(0).whitespace_normal().text_size(12).font_medium().text_color(t.foreground).child(text));
   }
 
@@ -223,13 +232,18 @@ export class RespondDrawer {
 
   textBox(hasOptions) {
     const t = theme();
-    const label = hasOptions ? "Or write something else" : "Answer";
+    const label = hasOptions ? (this.picked ? "Add a note (optional)" : "Or write something else") : "Answer";
     if (checking() || !this.text) return div().text_size(11.5).text_color(t.dim).child("Answer box");
     return v_flex().gap(6)
       .child(div().text_size(11).font_semibold().text_color(t.muted).child(label))
       .child(Textarea.new(this.text).h(96).px(8).py(6).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground))
       .child(h_flex().items_center().gap(8)
-        .child(div().flex_1().text_size(10.5).text_color(t.dim).child("Sent as a reply; it closes the question"))
-        .child(this.p.button("respond-send", this.sending ? "Sending…" : "Send", (cx) => this.send(this.text.value(), cx), { primary: true })));
+        .child(div().flex_1().text_size(10.5).text_color(t.dim).child(this.picked
+          ? "Sends the picked answer (and your note) as a reply; it closes the question"
+          : "Sent as a reply; it closes the question"))
+        .child(this.p.button("respond-send", this.sending ? "Sending…" : "Send", (cx) => this.send(cx),
+          composeReply(this.picked, this.text.value()) && !this.sending
+            ? { primary: true }
+            : { primary: true, disabled: true, tip: hasOptions ? "Pick an answer or write one" : "Write an answer first" })));
   }
 }

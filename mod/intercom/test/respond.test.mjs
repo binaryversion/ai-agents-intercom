@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { canRespond, optionsOf, replyText, replyArgs, historyArgs, threadOf, kindTitle, senderText, THREAD_SHOWN } from "../respond.js";
+import { canRespond, optionsOf, replyText, composeReply, replyArgs, historyArgs, threadOf, kindTitle, senderText, THREAD_SHOWN } from "../respond.js";
 
 const msg = (o = {}) => ({ id: "q1", short: "q1", kind: "question", subkind: null, body: "which db?", task: "#5", replyTo: null, closedAt: null, createdAt: "2026-01-01T00:00:05Z", options: [], from: { label: "ana's agent on #5 (claude, box/t1)", machine: "box" }, ...o });
 
@@ -19,6 +19,11 @@ assert.deepEqual(optionsOf(null), []);
 // the reply text and the command
 assert.equal(replyText("  Postgres \n"), "Postgres");
 assert.equal(replyText("   "), null);
+// picking an option never sends by itself: Send posts the pick, the text, or the pick with the text as a note
+assert.equal(composeReply("Postgres", "  "), "Postgres");
+assert.equal(composeReply(null, " use 16 "), "use 16");
+assert.equal(composeReply("Postgres", "use 16"), "Postgres\n\nuse 16");
+assert.equal(composeReply(null, ""), null);
 assert.equal(replyText(null), null);
 assert.deepEqual(replyArgs(["--as", "ana"], msg(), "Postgres"), ["reply", "--as", "ana", "--", "q1", "Postgres"]);
 assert.deepEqual(replyArgs([], msg(), "--force it"), ["reply", "--", "q1", "--force it"]);
