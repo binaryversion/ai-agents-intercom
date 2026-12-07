@@ -144,9 +144,18 @@ if [ "$HERDR_PROGRAMS" = 1 ] && [ -d "$HERDR_HOME" ]; then
     data.programs = { ...(data.programs ?? {}), ...ours };
     const next = JSON.stringify(data, null, 2) + "\n";
     if (next === text) process.exit(0); // already up to date: not rewritten
-    const tmp = file + ".intercom-" + process.pid;
-    fs.writeFileSync(tmp, next);
-    fs.renameSync(tmp, file);
+    // a symlinked programs.json (dotfiles) stays a link: the real file is replaced, beside itself, keeping its mode
+    const real = text === null ? file : fs.realpathSync(file);
+    const mode = text === null ? 0o644 : fs.statSync(real).mode & 0o7777;
+    const tmp = path.join(path.dirname(real), "." + path.basename(real) + ".intercom-" + process.pid);
+    try {
+      fs.writeFileSync(tmp, next, { mode });
+      fs.chmodSync(tmp, mode);
+      fs.renameSync(tmp, real);
+    } catch (e) {
+      try { fs.unlinkSync(tmp); } catch { /* not made */ }
+      throw e;
+    }
     process.exit(4);
   ' "$HERDR_HOME"
   rc=$?

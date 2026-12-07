@@ -58,14 +58,18 @@ Status, a `needs-you` label and a few milestone comments.
 ## Settings and the Maestro
 
 Some settings are team-wide and kept on the server. Edit them from the panel's **Settings** view (beside Messages and
-Board: Save, or Reset to go back to the default; each shows "default" or who changed it and when) or with
-`intercom config`:
+Board: Save, or Reset to go back to the default; each shows "default" or who changed it and when, and how many changes
+it has had) or with `intercom config`. Every set and reset is kept in a history (`intercom config history <key>`), and
+the server logs one line per write with the key, the person and the length, never the text.
 
 | Key | What it is | Default |
 | --- | --- | --- |
 | `start_prompt.claude-code` | the first prompt of a card's agent in Claude Code | `/factory-lead {issues}` |
 | `start_prompt.codex` | the first prompt of a card's agent in Codex | the issue title, body and done target, and how to use intercom |
 | `maestro_prompt` | the Maestro's standing instructions | [`server/src/maestro-default.md`](server/src/maestro-default.md) |
+
+The Claude Code default runs the `/factory-lead` skill: it must be installed on every machine that starts cards with
+Claude Code, or set a different start prompt.
 
 The start prompts are templates. The placeholders are `{issues}` (`#42`), `{number}` (`42`), `{repo}` (`owner/name`),
 `{title}`, `{body}` (the issue text) and `{target}` (the done target); other text in braces is left as it is.
@@ -77,29 +81,45 @@ intercom config                                    # every setting, with who cha
 intercom config get start_prompt.codex [--json]
 intercom config set start_prompt.claude-code '/factory-lead {issues}'
 intercom config set maestro_prompt - < maestro.md  # - reads stdin; or --file <path>
+intercom config set -- start_prompt.codex '--x  y' # a value that starts with --: put -- before the key
 intercom config reset maestro_prompt               # back to the default
+intercom config history maestro_prompt [--json]    # every set and reset, newest first
 ```
 
-**Maestro**: `intercom maestro claude|codex [harness args...]` starts Claude Code or Codex with the Maestro prompt as
-a standing instruction (Claude Code: `--append-system-prompt-file`; Codex: `-c developer_instructions=...`). The
-Maestro conducts its Herdr Space: it watches the Space's agents with `hc`, answers routine questions, starts and
-approves cards when asked, nudges stuck agents, summarises, and leaves decisions to people. The prompt is cached in
-`~/.config/intercom/maestro.md` and used from there when the server cannot be reached.
+Words after the key are joined with one space; for text whose spacing or line breaks matter, use `-` (stdin) or
+`--file`.
+
+**Maestro**: `intercom maestro [--as login] claude|codex [harness args...]` starts Claude Code or Codex with the
+Maestro prompt as a standing instruction (Claude Code: `--append-system-prompt <text>`; Codex:
+`-c developer_instructions=...`). The Maestro conducts its Herdr Space: it watches the Space's agents with `hc`,
+answers routine questions, starts and approves cards when asked, nudges stuck agents, summarises, and leaves decisions
+to people.
+
+- **Its own identity.** The Maestro is an intercom agent, registered by the harness's session hook like a card's
+  agent: `intercom maestro` gives it one ad-hoc task per person and Space (made once, remembered in
+  `~/.config/intercom/maestro-tasks.json`). Its `status`, `reply`, `send` and `ask` come from "ana's agent on
+  adhoc-7 (...)", not from the person. Approving, starting and archiving cards stay a person's acts on the server.
+  With several people logged in on the machine and no `--as`, or outside an hc terminal, it runs without an identity
+  (and says so).
+- **The prompt** is cached in `~/.config/intercom/maestro.md` (mode 600). The cache is used when the server cannot be
+  reached or answers 5xx (a proxy's 502/503), after at most two tries of 5 s. A server older than the settings answers
+  404: that is an error, not a reason to use the cache.
 
 The installer adds **Claude Maestro** and **Codex Maestro** to Herdr's new-agent menu: when the Herdr home
 (`$HERDR_APP_HOME` or `~/.config/herdr-app`) exists, it merges two entries into its `programs.json` (made when
-missing; every other entry and key is kept; re-running updates only these two). `--no-herdr-programs` skips this.
-If `programs.json` is not valid JSON it is left alone, and the installer prints the entries to add by hand:
+missing; every other entry and key is kept; re-running updates only these two; a symlinked `programs.json` stays a
+link, and the file it points to keeps its mode). `--no-herdr-programs` skips this. If `programs.json` is not valid
+JSON it is left alone, and the installer prints the entries to add by hand:
 
 ```json
 "claude-maestro": { "name": "Claude Maestro", "icon": "icons/claude.svg", "run": ["intercom", "maestro", "claude"] },
 "codex-maestro":  { "name": "Codex Maestro",  "icon": "icons/codex.svg",  "run": ["intercom", "maestro", "codex"] }
 ```
 
-(`icon` only when that file is in the Herdr home's `icons/`.) Herdr starts `run` as a program on PATH, so
-`~/.local/bin` must be on the PATH of your login shell; the installer warns when it is not. If Herdr rejects the file,
-it keeps the last good one and writes why to `programs.error` beside it; the installer prints that file when it is
-newer than its write.
+Herdr's `icons/` folder may not have these files: then the entry is written without `icon` (and should be added by
+hand without it too). Herdr starts `run` as a program on PATH, so `~/.local/bin` must be on the PATH of your login
+shell; the installer warns when it is not. If Herdr rejects the file, it keeps the last good one and writes why to
+`programs.error` beside it; the installer prints that file when it is newer than its write.
 
 ## Quick tour
 

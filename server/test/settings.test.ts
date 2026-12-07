@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { startTestApp, resetDb } from './helpers.ts';
-import { renderStartPrompt, DEFAULTS, SETTING_MAX } from '../src/settings.ts';
+import { renderStartPrompt, writeSetting, DEFAULTS, SETTING_MAX } from '../src/settings.ts';
 
 let t: Awaited<ReturnType<typeof startTestApp>>;
 let ana: string;
@@ -25,7 +25,7 @@ beforeEach(async () => {
 test('settings: every known key starts at its default', async () => {
   const s = await get();
   assert.deepEqual(Object.keys(s).sort(), ['maestro_prompt', 'start_prompt.claude-code', 'start_prompt.codex']);
-  assert.deepEqual(s['start_prompt.claude-code'], { value: '/factory-lead {issues}', default: '/factory-lead {issues}', isDefault: true, updatedBy: null, updatedAt: null });
+  assert.deepEqual(s['start_prompt.claude-code'], { value: '/factory-lead {issues}', default: '/factory-lead {issues}', isDefault: true, updatedBy: null, updatedAt: null, changes: 0 });
   assert.match(s['start_prompt.codex'].value, /^Work on GitHub issue \{repo\}#\{number\}: \{title\}\./);
   const file = fs.readFileSync(path.join(import.meta.dirname, '..', 'src', 'maestro-default.md'), 'utf8');
   assert.equal(s.maestro_prompt.value, file);
@@ -51,6 +51,30 @@ test('settings: put stores a value with who and when; null, blank or the default
   await put('start_prompt.codex', { value: 'x' });
   await put('start_prompt.codex', { value: DEFAULTS['start_prompt.codex'] });
   assert.deepEqual((await t.db.query('SELECT key FROM settings')).rows, []);
+});
+
+test('settings: every set and reset is kept in the history, newest first; a log line never has the value', async () => {
+  await put('maestro_prompt', { value: 'one' });
+  await put('maestro_prompt', { value: 'two two' });
+  await put('maestro_prompt', { value: null });
+  const s = await get();
+  assert.equal(s.maestro_prompt.changes, 3);
+  assert.equal(s.maestro_prompt.isDefault, true);
+  assert.equal(s['start_prompt.codex'].changes, 0);
+  const r = await api('/settings/maestro_prompt/history', {}, ana);
+  assert.equal(r.status, 200);
+  const h = ((await r.json()) as any).history;
+  assert.deepEqual(h.map((x: any) => [x.action, x.value, x.by]), [['reset', null, 'ana'], ['set', 'two two', 'ana'], ['set', 'one', 'ana']]);
+  assert.ok(h.every((x: any) => Date.parse(x.at)));
+  assert.equal((await api('/settings/nope/history', {}, ana)).status, 400);
+  const m = (await (await post('/machines', { name: 'laptop' }, ana)).json()) as any;
+  assert.equal((await api('/settings/maestro_prompt/history', {}, m.token)).status, 403);
+  // the log line names the key, the person and the length, not the text
+  const lines: string[] = [];
+  const e = await writeSetting(t.db, 'ana', 'start_prompt.codex', 'secret text', (l) => lines.push(l));
+  assert.equal(e.changes, 1);
+  await writeSetting(t.db, 'ana', 'start_prompt.codex', null, (l) => lines.push(l));
+  assert.deepEqual(lines, ['settings: start_prompt.codex set by ana (11 chars)', 'settings: start_prompt.codex reset by ana (0 chars)']);
 });
 
 test('settings: unknown key, missing or non-string value, or too long is 400', async () => {

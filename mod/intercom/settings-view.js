@@ -18,6 +18,7 @@ export class SettingsView {
     this.loaded = {};      // key -> the text last put in the box from the server (to tell an unsaved edit)
     this.busy = new Set(); // keys with a save or reset running
     this.loading = false;
+    this.again = false;    // a load was asked for while one ran
     this.error = null;
     this.note = {};        // key -> "saved" / "reset", until the next change
   }
@@ -32,9 +33,11 @@ export class SettingsView {
     }
   }
 
+  // a load asked for while one runs (after a save, say) is run once more when that one ends: it may predate the save
   load(cx) {
-    if (this.loading) return;
+    if (this.loading) { this.again = true; return; }
     this.loading = true;
+    this.again = false;
     cx.spawn(async (cx) => {
       const r = await this.panel.cli(["config", "get", "--json", ...this.panel.asArgs()]);
       this.loading = false;
@@ -42,7 +45,10 @@ export class SettingsView {
       else {
         try { this.apply(JSON.parse(r.out)); this.error = null; } catch { this.error = "intercom config get: unreadable output"; }
       }
-      try { cx.notify(); } catch { /* the view was reloaded meanwhile */ }
+      try {
+        if (this.again) this.load(cx);
+        cx.notify();
+      } catch { /* the view was reloaded meanwhile */ }
     });
   }
 

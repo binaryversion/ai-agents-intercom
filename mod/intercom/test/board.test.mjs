@@ -737,6 +737,8 @@ assert.equal(syncLine(sy({ lastErrorAt: at(60), lastError: "a\nb" }), NOW).text,
   assert.equal(settingStatus(null), "");
   assert.equal(settingStatus({ isDefault: true }), "default");
   assert.equal(settingStatus({ isDefault: false, updatedBy: "ana", updatedAt: "2026-12-07T10:00:00Z" }), "changed by ana, Dec 7, 2026");
+  assert.equal(settingStatus({ isDefault: false, updatedBy: "ana", updatedAt: "2026-12-07T10:00:00Z", changes: 3 }), "changed by ana, Dec 7, 2026 · 3 past changes");
+  assert.equal(settingStatus({ isDefault: true, changes: 1 }), "default · 1 past change");
   const e = { value: "new" };
   assert.equal(settingToLoad(e, "", undefined), "new");  // the first load fills the box
   assert.equal(settingToLoad(e, "old", "old"), "new");   // untouched since the last load: refreshed

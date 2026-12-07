@@ -739,12 +739,14 @@ export const SETTINGS = [
     help: "The standing instructions of Claude Maestro and Codex Maestro (intercom maestro claude|codex), the conductor of a Herdr Space. Read when a Maestro starts.", rows: 16 },
 ];
 
-// "default", or "changed by ana, Dec 7, 2026"; "" while not loaded.
+// "default", or "changed by ana, Dec 7, 2026", then " · 3 past changes" when there were any; "" while not loaded.
 export function settingStatus(entry) {
   if (!entry) return "";
-  if (entry.isDefault) return "default";
+  const n = Number(entry.changes) || 0;
+  const past = n ? ` · ${n} past change${n === 1 ? "" : "s"}` : "";
+  if (entry.isDefault) return `default${past}`;
   const when = dateText(entry.updatedAt);
-  return `changed by ${entry.updatedBy ?? "someone"}${when ? `, ${when}` : ""}`;
+  return `changed by ${entry.updatedBy ?? "someone"}${when ? `, ${when}` : ""}${past}`;
 }
 
 // What a load does to one box: the server's value, unless the person edited the box since the last load (its text

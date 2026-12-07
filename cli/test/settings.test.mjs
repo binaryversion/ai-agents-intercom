@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { startTestApp, resetDb, tempHome, run, closedPort, CLI } from './helpers.mjs';
+import { startTestApp, resetDb, tempHome, run, closedPort, fakeHc, startFaultProxy, CLI } from './helpers.mjs';
 import { maestroArgv, tomlString, startPrompt } from '../intercom.mjs';
 import { DEFAULTS } from '../../server/src/settings.ts';
 
@@ -55,7 +55,7 @@ test('config get lists every setting with its status; get <key> prints the value
 test('config set (words, stdin, --file) and reset', async () => {
   const s = await cli(['config', 'set', 'start_prompt.claude-code', '/factory-lead', '{issues}', 'now']);
   assert.equal(s.code, 0, s.stderr);
-  assert.match(s.stdout, /^start_prompt\.claude-code: changed by ana, \d{4}-\d\d-\d\d$/m);
+  assert.match(s.stdout, /^start_prompt\.claude-code: changed by ana, \d{4}-\d\d-\d\d · 1 past change$/m);
   assert.deepEqual(await stored('start_prompt.claude-code'), { value: '/factory-lead {issues} now', updated_by: 'ana' });
 
   const multi = 'Conduct the Space.\nStay inside it.\n';
@@ -72,7 +72,7 @@ test('config set (words, stdin, --file) and reset', async () => {
 
   const r = await cli(['config', 'reset', 'start_prompt.codex']);
   assert.equal(r.code, 0, r.stderr);
-  assert.equal(r.stdout, 'start_prompt.codex: default\n');
+  assert.equal(r.stdout, 'start_prompt.codex: default · 2 past changes\n');
   assert.equal(await stored('start_prompt.codex'), undefined);
 
   const unknown = await cli(['config', 'set', 'nope', 'x']);
@@ -83,10 +83,29 @@ test('config set (words, stdin, --file) and reset', async () => {
   assert.equal((await cli(['config', 'frob'])).code, 1);
 });
 
-test('maestroArgv: Claude Code gets the prompt file, Codex gets developer_instructions as a TOML string', () => {
-  assert.deepEqual(maestroArgv('claude-code', ['claude'], '/h/maestro.md', 'text', ['--model', 'opus']),
-    ['claude', '--append-system-prompt-file', '/h/maestro.md', '--model', 'opus']);
-  assert.deepEqual(maestroArgv('codex', ['codex'], '/h/maestro.md', 'Say "hi"\n\\ok\tx\u0001', ['-m', 'x']),
+test('config history lists every set and reset, newest first; status shows the count', async () => {
+  assert.match((await cli(['config', 'history', 'maestro_prompt'])).stdout, /never changed/);
+  await cli(['config', 'set', 'maestro_prompt', 'first']);
+  await cli(['config', 'set', '--', 'maestro_prompt', '--keep  two  spaces']); // -- lets a value start with --
+  assert.equal((await stored('maestro_prompt')).value, '--keep  two  spaces');
+  const r = await cli(['config', 'reset', 'maestro_prompt']);
+  assert.equal(r.stdout, 'maestro_prompt: default · 3 past changes\n');
+  const h = await cli(['config', 'history', 'maestro_prompt']);
+  assert.equal(h.code, 0, h.stderr);
+  const lines = h.stdout.trim().split('\n');
+  assert.equal(lines.length, 3);
+  assert.match(lines[0], /^\d{4}-\d\d-\d\dT\S+ {2}ana {2}reset$/);
+  assert.match(lines[1], /ana {2}set \(19 chars\): --keep {2}two {2}spaces$/);
+  assert.match(lines[2], /ana {2}set \(5 chars\): first$/);
+  const j = JSON.parse((await cli(['config', 'history', 'maestro_prompt', '--json'])).stdout);
+  assert.deepEqual(j.history.map((x) => x.action), ['reset', 'set', 'set']);
+  assert.equal((await cli(['config', 'history', 'nope'])).code, 1);
+});
+
+test('maestroArgv: Claude Code gets the prompt text, Codex gets developer_instructions as a TOML string', () => {
+  assert.deepEqual(maestroArgv('claude-code', ['claude'], 'text\nmore', ['--model', 'opus']),
+    ['claude', '--append-system-prompt', 'text\nmore', '--model', 'opus']);
+  assert.deepEqual(maestroArgv('codex', ['codex'], 'Say "hi"\n\\ok\tx\u0001', ['-m', 'x']),
     ['codex', '-c', 'developer_instructions="Say \\"hi\\"\\n\\\\ok\\tx\\u0001"', '-m', 'x']);
   assert.equal(tomlString('ünï ✓'), '"ünï ✓"');
 });
@@ -97,36 +116,96 @@ test('startPrompt: the server\'s prompt, else the built-in one', () => {
   assert.match(startPrompt(job), /^Work on GitHub issue acme\/api#1: T\.\n\nB\n\nDone target: local\. /);
 });
 
+const DRY = { INTERCOM_MAESTRO_DRY_RUN: '1', INTERCOM_HARNESS_CMD_CLAUDE_CODE: 'claude', INTERCOM_HARNESS_CMD_CODEX: 'codex' };
+
 test('maestro fetches the prompt, caches it (mode 600) and builds the harness argv; flags go to the harness', async () => {
   await cli(['config', 'set', 'maestro_prompt', 'Be the conductor.']);
-  const env = { INTERCOM_MAESTRO_DRY_RUN: '1', INTERCOM_HARNESS_CMD_CLAUDE_CODE: 'claude', INTERCOM_HARNESS_CMD_CODEX: 'codex' };
-  const c = await cli(['maestro', 'claude', '--model', 'opus', '--json'], env);
+  const c = await cli(['maestro', 'claude', '--model', 'opus', '--json'], DRY);
   assert.equal(c.code, 0, c.stderr);
+  assert.deepEqual(JSON.parse(c.stdout).argv, ['claude', '--append-system-prompt', 'Be the conductor.', '--model', 'opus', '--json']);
   const file = path.join(h.dir, 'maestro.md');
-  assert.deepEqual(JSON.parse(c.stdout).argv, ['claude', '--append-system-prompt-file', file, '--model', 'opus', '--json']);
   assert.equal(fs.readFileSync(file, 'utf8'), 'Be the conductor.');
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
-  const x = await cli(['maestro', '--as', 'ana', 'codex', '--search'], env);
+  const x = await cli(['maestro', '--as', 'ana', 'codex', '--search'], DRY);
   assert.equal(x.code, 0, x.stderr);
   assert.deepEqual(JSON.parse(x.stdout).argv, ['codex', '-c', 'developer_instructions="Be the conductor."', '--search']);
-  assert.equal((await cli(['maestro', 'vim'], env)).code, 1);
+  assert.equal((await cli(['maestro', 'vim'], DRY)).code, 1);
 });
 
-test('maestro uses the cache when the server is unreachable, and fails without one', async () => {
-  const env = { INTERCOM_MAESTRO_DRY_RUN: '1', INTERCOM_HARNESS_CMD_CLAUDE_CODE: 'claude' };
+test('maestro is an agent of its own: one ad-hoc task per person and Space, registered by the session hook', async () => {
+  const hc = fakeHc(h.dir, [
+    { address: 't5', agent: 'claude-code', status: 'idle', where: 'Ops / 2' },
+    { address: 't6', agent: 'codex', status: 'idle', where: 'Web / 1' },
+  ]);
+  assert.equal((await cli(['machine', 'add', 'laptop'])).code, 0);
+  const inT = (t, args, env = {}) => cli(args, { ...hc.env, HC_TERMINAL_ID: t, ...env });
+  const first = await inT('t5', ['maestro', 'claude'], DRY);
+  assert.equal(first.code, 0, first.stderr);
+  const env = JSON.parse(first.stdout).env;
+  assert.match(env.INTERCOM_TASK, /^adhoc-\d+$/);
+  assert.equal(env.INTERCOM_USER, 'ana');
+  // the same Space again: the same task; another Space: another
+  assert.deepEqual(JSON.parse((await inT('t5', ['maestro', 'claude'], DRY)).stdout).env, env);
+  const other = JSON.parse((await inT('t6', ['maestro', 'codex'], DRY)).stdout).env;
+  assert.notEqual(other.INTERCOM_TASK, env.INTERCOM_TASK);
+  // what the SessionStart hook runs with that environment, then the Maestro's own messages
+  const reg = await inT('t5', ['register', '--task', env.INTERCOM_TASK, '--harness', 'claude-code', '--quiet'], { INTERCOM_USER: 'ana' });
+  assert.equal(reg.code, 0, reg.stderr);
+  const st = await inT('t5', ['status', 'watching 3 agents', '--json']);
+  assert.equal(st.code, 0, st.stderr);
+  assert.equal(JSON.parse(st.stdout).from.kind, 'agent');
+  const sent = await inT('t5', ['send', '@ana', 'all quiet', '--json']);
+  assert.equal(sent.code, 0, sent.stderr);
+  const from = JSON.parse(sent.stdout).from;
+  assert.equal(from.kind, 'agent');
+  assert.match(from.label, new RegExp(`^ana's agent on ${env.INTERCOM_TASK} \\(claude-code, laptop/t5\\)$`));
+  // outside an hc terminal, or with several people and no --as: no identity, said so
+  const plain = await cli(['maestro', 'claude'], DRY);
+  assert.deepEqual(JSON.parse(plain.stdout).env, {});
+  assert.match(plain.stderr, /not inside an hc terminal/);
+});
+
+test('maestro with several logins and no --as uses the machine token and has no identity', async () => {
+  app.github.addUser('gh-bob', 'bob', { member: true });
+  assert.equal((await cli(['login', '--token', 'gh-bob'])).code, 0);
+  assert.equal((await cli(['machine', 'add', 'laptop', '--as', 'ana'])).code, 0);
+  const r = await cli(['maestro', 'claude'], { ...DRY, HC_TERMINAL_ID: 't5' });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).argv[2], DEFAULTS.maestro_prompt);
+  assert.match(r.stderr, /several people are logged in here/);
+});
+
+test('maestro uses the cache when the server is unreachable or answers 5xx, and fails without one; 404 is an error', async () => {
+  const env = { ...DRY };
   const down = `http://127.0.0.1:${await closedPort()}`;
-  fs.writeFileSync(path.join(h.dir, 'config.json'), JSON.stringify({ server: down }));
+  const point = (url) => fs.writeFileSync(path.join(h.dir, 'config.json'), JSON.stringify({ server: url }));
+  point(down);
   const none = await cli(['maestro', 'claude'], env);
   assert.equal(none.code, 2);
   assert.match(none.stderr, /no cached Maestro prompt/);
-  fs.writeFileSync(path.join(h.dir, 'config.json'), JSON.stringify({ server: app.url }));
+  point(app.url);
   assert.equal((await cli(['maestro', 'claude'], env)).code, 0); // fills the cache with the default
-  fs.writeFileSync(path.join(h.dir, 'config.json'), JSON.stringify({ server: down }));
+  point(down);
   const cached = await cli(['maestro', 'claude'], env);
   assert.equal(cached.code, 0, cached.stderr);
   assert.match(cached.stderr, /using the cached Maestro prompt/);
-  assert.equal(JSON.parse(cached.stdout).argv[2], path.join(h.dir, 'maestro.md'));
-  assert.equal(fs.readFileSync(path.join(h.dir, 'maestro.md'), 'utf8'), DEFAULTS.maestro_prompt);
+  assert.equal(JSON.parse(cached.stdout).argv[2], DEFAULTS.maestro_prompt);
+  let hits = 0;
+  for (const status of [502, 503]) {
+    const proxy = await startFaultProxy(app.url, (req) => (req.url.startsWith('/api/v1/settings') ? (hits++, status) : null));
+    point(proxy.url);
+    const r = await cli(['maestro', 'claude'], env);
+    await proxy.close();
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stderr, new RegExp(`injected ${status}; using the cached Maestro prompt`));
+  }
+  assert.equal(hits, 4, 'two attempts each, not four');
+  const old = await startFaultProxy(app.url, (req) => (req.url.startsWith('/api/v1/settings') ? 404 : null));
+  point(old.url);
+  const gone = await cli(['maestro', 'claude'], env);
+  await old.close();
+  assert.equal(gone.code, 1);
+  assert.match(gone.stderr, /older than intercom maestro\): update the server/);
 });
 
 test('maestro runs the harness found on PATH with the terminal, and exits with its code', async () => {
@@ -134,8 +213,9 @@ test('maestro runs the harness found on PATH with the terminal, and exits with i
   fs.mkdirSync(bin);
   const record = path.join(h.dir, 'args.json');
   fs.writeFileSync(path.join(bin, 'claude'),
-    `#!/bin/sh\n"${process.execPath}" -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify(process.argv.slice(2)))' "${record}" "$@"\nexit 7\n`, { mode: 0o755 });
+    `#!/bin/sh\n"${process.execPath}" -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify({ args: process.argv.slice(2), task: process.env.INTERCOM_TASK ?? null }))' "${record}" "$@"\nexit 7\n`, { mode: 0o755 });
+  await cli(['config', 'set', 'maestro_prompt', 'Conduct.']);
   const r = await cli(['maestro', 'claude', '--resume'], { PATH: `${bin}:${process.env.PATH}`, INTERCOM_HARNESS_CMD_CLAUDE_CODE: null });
   assert.equal(r.code, 7, r.stderr);
-  assert.deepEqual(JSON.parse(fs.readFileSync(record, 'utf8')), ['--append-system-prompt-file', path.join(h.dir, 'maestro.md'), '--resume']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(record, 'utf8')), { args: ['--append-system-prompt', 'Conduct.', '--resume'], task: null });
 });

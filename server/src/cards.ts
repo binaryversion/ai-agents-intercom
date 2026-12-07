@@ -6,7 +6,7 @@ import { HttpError, type Auth } from './http.ts';
 import { displayTask, type Queryable } from './tasks.ts';
 import { statusForCard, type Column } from './mapping.ts';
 import { enqueueStatus, enqueueLabel, enqueueBody, setComment, appendComment } from './outbox.ts';
-import { renderStartPrompt, settingValue, startPromptKey } from './settings.ts';
+import { renderStartPrompt, startPromptKey, startTemplates } from './settings.ts';
 
 export const ONLINE_MINUTES = 3;
 export const JOB_TIMEOUT_MINUTES = 10;
@@ -257,6 +257,8 @@ export async function expireJobs(db: Db): Promise<number> {
 
 export async function machineJobs(db: Db, machineId: string): Promise<JobInfo[]> {
   await expireJobs(db);
+  // read before the jobs are claimed: a failure here leaves them pending, not taken without their prompt
+  const templates = await startTemplates(db);
   const r = await db.query(
     `UPDATE start_jobs j SET state = 'taken', taken_at = now()
      FROM cards c, tasks t
@@ -265,7 +267,6 @@ export async function machineJobs(db: Db, machineId: string): Promise<JobInfo[]>
      RETURNING j.id, j.created_at, j.task, j.requested_by, t.repo, t.issue_number, t.title, t.body, c.done_target, c.harness, c.model, c.effort`,
     [machineId],
   );
-  const templates = new Map<string, string>();
   const jobs: JobInfo[] = [];
   for (const x of r.rows.sort((a, b) => a.created_at - b.created_at)) {
     const job: JobInfo = {
@@ -273,10 +274,7 @@ export async function machineJobs(db: Db, machineId: string): Promise<JobInfo[]>
       doneTarget: x.done_target, harness: x.harness, model: x.model, effort: x.effort, owner: x.requested_by,
     };
     const key = startPromptKey(job.harness);
-    if (key) {
-      if (!templates.has(key)) templates.set(key, await settingValue(db, key));
-      job.prompt = renderStartPrompt(templates.get(key)!, job);
-    }
+    if (key) job.prompt = renderStartPrompt(templates.get(key)!, job);
     jobs.push(job);
   }
   return jobs;

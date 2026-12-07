@@ -114,7 +114,7 @@ bash "$install" >"$T/out" 2>&1
 cmp -s "$T/p.once" "$P" || fail "programs: re-run changed the file"
 [ "$(find "$P" -newer "$T/p.once" | wc -l)" = 0 ] || fail "programs: re-run rewrote the file"
 ! grep -q "added Claude Maestro" "$T/out" || fail "programs: re-run says it added"
-! ls "$HERDR_APP_HOME" | grep -q 'intercom-' || fail "programs: temp file left"
+! ls -A "$HERDR_APP_HOME" | grep -q 'intercom-' || fail "programs: temp file left"
 # Herdr's programs.error, newer than the file, is shown
 echo "line 3: bad tile" > "$HERDR_APP_HOME/programs.error"
 bash "$install" >/dev/null 2>"$T/err"
@@ -125,6 +125,15 @@ printf '{ "programs": { oops' > "$P"; cp "$P" "$T/p.bad"
 bash "$install" >/dev/null 2>"$T/err" || fail "programs: install failed on invalid JSON"
 cmp -s "$T/p.bad" "$P" || fail "programs: invalid JSON changed"
 grep -q "not valid JSON" "$T/err" && grep -q '"claude-maestro"' "$T/err" || fail "programs: no warning with the entries"
+# a symlinked programs.json (dotfiles): the link stays, the real file is updated in its own folder, its mode kept
+mkdir -p "$T/dotfiles"
+jq -n '{programs:{nvim:{color:"#00ff00"}}}' > "$T/dotfiles/programs.json"; chmod 640 "$T/dotfiles/programs.json"
+rm "$P"; ln -s "$T/dotfiles/programs.json" "$P"
+bash "$install" >/dev/null 2>&1
+[ -L "$P" ] && [ "$(readlink "$P")" = "$T/dotfiles/programs.json" ] || fail "programs: symlink replaced"
+jq -e '.programs.nvim == {color:"#00ff00"} and .programs["claude-maestro"].run == ["intercom","maestro","claude"]' "$T/dotfiles/programs.json" >/dev/null || fail "programs: real file not merged"
+[ "$(stat -c %a "$T/dotfiles/programs.json" 2>/dev/null || stat -f %Lp "$T/dotfiles/programs.json")" = 640 ] || fail "programs: mode not kept"
+! ls -A "$T/dotfiles" "$HERDR_APP_HOME" | grep -q 'intercom-' || fail "programs: temp file left (symlink)"
 # --no-herdr-programs skips it
 rm "$P"
 bash "$install" --no-herdr-programs >/dev/null 2>&1

@@ -132,13 +132,17 @@ function hc(args, timeoutMs = 20000) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** api(method, path, body, token): retries network errors and 5xx (3 retries, 0.5/1/2 s). */
-export async function api(method, apiPath, body, token) {
+/**
+ * api(method, path, body, token, opts): retries network errors and 5xx (3 retries, 0.5/1/2 s).
+ * opts.attempts (default 4) and opts.timeoutMs (per attempt) shorten that for callers that have a fallback.
+ */
+export async function api(method, apiPath, body, token, opts = {}) {
   const base = serverUrl();
   const baseMs = Number(process.env.INTERCOM_RETRY_BASE_MS ?? 500);
-  const timeoutMs = Number(process.env.INTERCOM_TIMEOUT_MS ?? 15000);
+  const timeoutMs = Math.min(Number(process.env.INTERCOM_TIMEOUT_MS ?? 15000), opts.timeoutMs ?? Infinity);
+  const attempts = opts.attempts ?? 4;
   let last;
-  for (let attempt = 0; attempt <= 3; attempt++) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     if (attempt > 0) await sleep(baseMs * 2 ** (attempt - 1));
     let res, text;
     try {
@@ -234,7 +238,7 @@ async function postMessage(flags, who, body) {
 
 cmd('send', async ({ pos, flags }) => {
   if (pos.length < 2) throw new CliError('usage: intercom send <to> <text> [--kind k] [--sub s] [--task t]');
-  const who = personIdentity(flags);
+  const who = callerIdentity(flags); // from an agent terminal (a Maestro, say): the agent sends it
   const body = { to: toAddress(pos[0]), kind: flags.kind || 'status', body: pos.slice(1).join(' ') };
   if (flags.sub) body.subkind = flags.sub;
   if (flags.task) body.task = flags.task;
@@ -561,11 +565,13 @@ cmd('comment', async ({ pos, flags }) => {
 
 // ---------- settings ----------
 
-const settingStatus = (e) => (e.isDefault ? 'default' : `changed by ${e.updatedBy ?? '?'}, ${String(e.updatedAt ?? '').slice(0, 10)}`);
+const changesText = (n) => (n ? ` · ${n} past change${n === 1 ? '' : 's'}` : '');
+const settingStatus = (e) => (e.isDefault ? 'default' : `changed by ${e.updatedBy ?? '?'}, ${String(e.updatedAt ?? '').slice(0, 10)}`) + changesText(e.changes);
 
 cmd('config', async ({ pos, flags }) => {
   const usage = 'usage: intercom config [get [key]] [--json] | intercom config set <key> <value> | intercom config set <key> - (reads stdin)'
-    + ' | intercom config set <key> --file <path> | intercom config reset <key>';
+    + ' | intercom config set <key> --file <path> | intercom config reset <key> | intercom config history <key> [--json]'
+    + '\n(a value that starts with -- or needs its spacing kept: use - or --file, or put -- before the key: intercom config set -- <key> <value>)';
   const sub = pos[0] ?? 'get';
   const who = personIdentity(flags);
   const settingPath = (key) => `/settings/${encodeURIComponent(key)}`;
@@ -601,13 +607,26 @@ cmd('config', async ({ pos, flags }) => {
     if (pos.length !== 2) throw new CliError(usage);
     return done(pos[1], await api('PUT', settingPath(pos[1]), { value: null }, who.token));
   }
+  if (sub === 'history') {
+    if (pos.length !== 2) throw new CliError(usage);
+    const r = await api('GET', `${settingPath(pos[1])}/history`, undefined, who.token);
+    if (flags.json) return printJson(r);
+    if (r.history.length === 0) return out(`${pos[1]}: never changed (default)`);
+    for (const h of r.history) {
+      out(`${h.at}  ${h.by}  ${h.action}${h.action === 'set' ? ` (${h.value.length} chars): ${firstLine(h.value, 60)}` : ''}`);
+    }
+    return;
+  }
   throw new CliError(usage);
 });
 
 // ---------- maestro ----------
 
 const maestroFile = () => path.join(home(), 'maestro.md');
+const maestroTasksFile = () => path.join(home(), 'maestro-tasks.json');
 const MAESTRO_HARNESS = { claude: 'claude-code', 'claude-code': 'claude-code', codex: 'codex' };
+// the Maestro has a fallback (its cached prompt): it does not wait out api()'s full retries
+const MAESTRO_API = { timeoutMs: 5000, attempts: 2 };
 
 /** A TOML basic string (for codex's -c key=value, whose value is parsed as TOML). */
 export function tomlString(s) {
@@ -622,46 +641,95 @@ export function tomlString(s) {
 }
 
 /**
- * The harness command line for a Maestro session. Claude Code reads the prompt from the file
- * (--append-system-prompt-file); Codex takes it as its developer_instructions config value.
+ * The harness command line for a Maestro session: the prompt as Claude Code's --append-system-prompt, or as
+ * Codex's developer_instructions config value.
  */
-export function maestroArgv(harness, base, file, text, extra) {
-  if (harness === 'claude-code') return [...base, '--append-system-prompt-file', file, ...extra];
+export function maestroArgv(harness, base, text, extra) {
+  if (harness === 'claude-code') return [...base, '--append-system-prompt', text, ...extra];
   return [...base, '-c', `developer_instructions=${tomlString(text)}`, ...extra];
 }
 
-/** The Maestro prompt from the server, cached in maestro.md (mode 600); the cache when the server cannot be reached. */
-async function maestroPrompt(as) {
-  const person = as || process.env.INTERCOM_USER || listLogins().length ? personIdentity({ as }) : null;
+/**
+ * The person the Maestro acts for: --as, INTERCOM_USER, or the only login. Several logins and no choice: null
+ * (the prompt is fetched with the machine token, and the Maestro gets no agent identity).
+ */
+function maestroPerson(as) {
+  if (as || process.env.INTERCOM_USER) return personIdentity({ as });
+  const logins = listLogins();
+  return logins.length === 1 ? logins[0] : null;
+}
+
+/**
+ * The Maestro prompt from the server, cached in maestro.md (mode 600). The cache is used when the server cannot be
+ * reached or answers 5xx (a proxy's 502/503). Any other refusal, such as a 404 from a server older than the
+ * settings, is an error.
+ */
+async function maestroPrompt(person) {
   const token = person?.token ?? readJson(machineFile())?.token;
   if (!token) throw new CliError('not logged in: run `intercom login`');
   try {
-    const s = await api('GET', '/settings', undefined, token);
+    let s;
+    try { s = await api('GET', '/settings', undefined, token, MAESTRO_API); } catch (e) {
+      if (e.status === 404) throw new CliError('this server has no settings (it is older than intercom maestro): update the server', 1, 404);
+      throw e;
+    }
     const text = s?.maestro_prompt?.value;
     if (typeof text !== 'string') throw new CliError('the server has no maestro_prompt setting (update the server)');
     fs.mkdirSync(home(), { recursive: true, mode: 0o700 });
     fs.writeFileSync(maestroFile(), text, { mode: 0o600 });
     fs.chmodSync(maestroFile(), 0o600);
-    return { text, file: maestroFile(), cached: false };
+    return { text, cached: false };
   } catch (e) {
-    if (e.exitCode !== 2) throw e;
+    if (!(e.exitCode === 2 || e.status >= 500)) throw e;
     let text;
     try { text = fs.readFileSync(maestroFile(), 'utf8'); } catch { throw new CliError(`${e.message}, and there is no cached Maestro prompt (${maestroFile()})`, 2); }
     log(`intercom: ${e.message}; using the cached Maestro prompt`);
-    return { text, file: maestroFile(), cached: true };
+    return { text, cached: true };
   }
 }
 
+/** The Herdr Space of this terminal: the part of hc's `where` ("<Space> / <tab>") before the slash; null if unknown. */
+function hcSpace(terminal) {
+  const where = hc(['get', terminal, '--json']).json?.where;
+  if (typeof where !== 'string' || !where.trim()) return null;
+  return where.split(' / ')[0].trim() || null;
+}
+
+/**
+ * The Maestro's identity: an agent registered on an ad-hoc task by the harness's SessionStart hook (the same path as
+ * card agents), through INTERCOM_TASK and INTERCOM_USER. One ad-hoc task per person and Space, made once and kept in
+ * maestro-tasks.json, so a restarted Maestro has the same task and thread. Returns the env to add, or null (with a
+ * warning) when it cannot have one.
+ */
+async function maestroIdentity(person) {
+  const terminal = process.env.HC_TERMINAL_ID;
+  if (!person) { log('intercom: several people are logged in here: the Maestro runs without an agent identity (use intercom maestro --as <login> ...)'); return null; }
+  if (!terminal) { log('intercom: not inside an hc terminal: the Maestro runs without an agent identity'); return null; }
+  const space = hcSpace(terminal) ?? '(no space)';
+  const key = `${person.login}\n${space}`;
+  const known = readJson(maestroTasksFile()) ?? {};
+  let task = known[key];
+  if (!task) {
+    try { task = (await api('POST', '/tasks', {}, person.token, MAESTRO_API)).id; } catch (e) {
+      log(`intercom: ${e.message}: the Maestro runs without an agent identity`);
+      return null;
+    }
+    writeJson(maestroTasksFile(), { ...known, [key]: task });
+  }
+  return { INTERCOM_TASK: task, INTERCOM_USER: person.login };
+}
+
 /** Replaces this process with argv (execve) when Node can; otherwise runs it with this terminal and exits with its code. */
-function execHarness(argv) {
-  if (process.env.INTERCOM_MAESTRO_DRY_RUN) { printJson({ argv }); return; }
+function execHarness(argv, extraEnv) {
+  const env = { ...process.env, ...extraEnv };
+  if (process.env.INTERCOM_MAESTRO_DRY_RUN) { printJson({ argv, env: extraEnv }); return; }
   let file = argv[0];
   if (!file.includes('/')) {
     file = whichIn(file, process.env.PATH || '');
     if (!file) throw new CliError(`${argv[0]} not found on PATH`);
   }
-  if (typeof process.execve === 'function') process.execve(file, argv, process.env); // does not return
-  const child = spawn(file, argv.slice(1), { stdio: 'inherit' });
+  if (typeof process.execve === 'function') process.execve(file, argv, env); // does not return
+  const child = spawn(file, argv.slice(1), { stdio: 'inherit', env });
   // Ctrl+C reaches the harness from the terminal itself; this process only waits for it
   process.on('SIGINT', () => {});
   for (const sig of ['SIGTERM', 'SIGHUP']) process.on(sig, () => child.kill(sig));
@@ -680,8 +748,10 @@ async function maestro(argv) {
   if (!harness) throw new CliError(usage);
   const bin = HARNESS_BIN[harness];
   const base = (process.env[bin[1]] || bin[0]).split(/\s+/).filter(Boolean);
-  const p = await maestroPrompt(as);
-  execHarness(maestroArgv(harness, base, p.file, p.text, argv.slice(i + 1)));
+  const person = maestroPerson(as);
+  const p = await maestroPrompt(person);
+  const identity = await maestroIdentity(person);
+  execHarness(maestroArgv(harness, base, p.text, argv.slice(i + 1)), identity ?? {});
 }
 
 // ---------- waker ----------
