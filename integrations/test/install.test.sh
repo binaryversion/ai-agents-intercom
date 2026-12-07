@@ -5,6 +5,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 install="$here/../install.sh"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 export HOME="$T/home"
+# never the real Herdr home: programs.json is edited there
+export HERDR_APP_HOME="$HOME/.config/herdr-app"
 mkdir -p "$HOME/.claude" "$HOME/.codex"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
@@ -70,6 +72,7 @@ cmp -s "$here/../../mod/intercom/main.js" "$HOME/.config/herdr-app/mods/intercom
 [ -f "$HOME/.config/herdr-app/mods/intercom/filters-view.js" ] || fail "filters-view.js not installed"
 [ -f "$HOME/.config/herdr-app/mods/intercom/keys-view.js" ] || fail "keys-view.js not installed"
 [ -f "$HOME/.config/herdr-app/mods/intercom/table-view.js" ] || fail "table-view.js not installed"
+[ -f "$HOME/.config/herdr-app/mods/intercom/settings-view.js" ] || fail "settings-view.js not installed"
 [ -f "$HOME/.config/herdr-app/mods/intercom/mod.json" ] || fail "mod.json not installed"
 rm -rf "$HOME/.config/herdr-app/mods"
 INTERCOM_SKIP_MOD=1 bash "$install" >/dev/null
@@ -85,4 +88,45 @@ grep -q 'only one of the intercom markers' "$T/warn" || fail "lone marker: no wa
 cmd="$(jq -r '.hooks.SessionStart[].hooks[].command | select(contains("intercom"))' "$C")"
 env -u INTERCOM_TASK sh -c "$cmd" || fail "hook failed without task"
 INTERCOM_TASK=#1 sh -c "$cmd" || fail "hook failed with unreachable setup"
+# --- Herdr programs.json: Claude Maestro / Codex Maestro ---
+export HERDR_APP_HOME="$T/herdr"
+P="$HERDR_APP_HOME/programs.json"
+# no Herdr home: nothing is made
+bash "$install" >/dev/null 2>&1
+[ ! -e "$HERDR_APP_HOME" ] || fail "programs: Herdr home made when absent"
+# created from nothing; icon only where the file exists
+mkdir -p "$HERDR_APP_HOME/icons"; touch "$HERDR_APP_HOME/icons/claude.svg"
+bash "$install" >"$T/out" 2>&1
+jq -e '.programs["claude-maestro"] == {name:"Claude Maestro",icon:"icons/claude.svg",run:["intercom","maestro","claude"]}' "$P" >/dev/null || fail "programs: claude-maestro entry"
+jq -e '.programs["codex-maestro"] == {name:"Codex Maestro",run:["intercom","maestro","codex"]}' "$P" >/dev/null || fail "programs: codex-maestro entry (no icon file)"
+jq -e '.programs | keys == ["claude-maestro","codex-maestro"]' "$P" >/dev/null || fail "programs: extra entries"
+grep -q "added Claude Maestro and Codex Maestro" "$T/out" || fail "programs: no message"
+# merge keeps other entries and top-level keys; our keys are brought up to date
+jq -n '{programs:{"claude-alt":{name:"Claude (alt)",icon:"icons/claude.svg",run:["my-claude-alt"]},nvim:{color:"#00ff00"},"codex-maestro":{name:"old",run:["x"],tile:"#111111"}},shells:["nu"],interpreters:[{x:1}]}' > "$P"
+bash "$install" >/dev/null 2>&1
+jq -e '.shells == ["nu"] and .interpreters == [{x:1}]' "$P" >/dev/null || fail "programs: top-level keys lost"
+jq -e '.programs["claude-alt"] == {name:"Claude (alt)",icon:"icons/claude.svg",run:["my-claude-alt"]} and .programs.nvim == {color:"#00ff00"}' "$P" >/dev/null || fail "programs: other entries changed"
+jq -e '.programs["codex-maestro"] == {name:"Codex Maestro",run:["intercom","maestro","codex"]}' "$P" >/dev/null || fail "programs: our entry not replaced"
+[ "$(jq '.programs | length' "$P")" = 4 ] || fail "programs: entry count"
+# idempotent: a re-run leaves the file as it is (not even rewritten)
+cp "$P" "$T/p.once"; touch -t 200001010000 "$P"
+bash "$install" >"$T/out" 2>&1
+cmp -s "$T/p.once" "$P" || fail "programs: re-run changed the file"
+[ "$(find "$P" -newer "$T/p.once" | wc -l)" = 0 ] || fail "programs: re-run rewrote the file"
+! grep -q "added Claude Maestro" "$T/out" || fail "programs: re-run says it added"
+! ls "$HERDR_APP_HOME" | grep -q 'intercom-' || fail "programs: temp file left"
+# Herdr's programs.error, newer than the file, is shown
+echo "line 3: bad tile" > "$HERDR_APP_HOME/programs.error"
+bash "$install" >/dev/null 2>"$T/err"
+grep -q "bad tile" "$T/err" || fail "programs: programs.error not shown"
+rm "$HERDR_APP_HOME/programs.error"
+# invalid JSON: untouched, with the entries to add by hand
+printf '{ "programs": { oops' > "$P"; cp "$P" "$T/p.bad"
+bash "$install" >/dev/null 2>"$T/err" || fail "programs: install failed on invalid JSON"
+cmp -s "$T/p.bad" "$P" || fail "programs: invalid JSON changed"
+grep -q "not valid JSON" "$T/err" && grep -q '"claude-maestro"' "$T/err" || fail "programs: no warning with the entries"
+# --no-herdr-programs skips it
+rm "$P"
+bash "$install" --no-herdr-programs >/dev/null 2>&1
+[ ! -e "$P" ] || fail "programs: --no-herdr-programs ignored"
 echo "PASS"

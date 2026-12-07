@@ -76,12 +76,24 @@ overwrite a box the person has edited and not saved.
 
 ## Installer and Herdr's menu
 
-Herdr's `programs.json` format is not confirmed, so the installer does not touch it. At the end it prints how to add
-"Claude Maestro" / "Codex Maestro" entries whose `run` is `["intercom","maestro","claude"]` /
-`["intercom","maestro","codex"]`; the README says the same.
+Herdr's `programs.json` (`$HERDR_APP_HOME` or `~/.config/herdr-app`) sits on top of its built-in program table;
+entries with `run` are in the new-agent menu. When the Herdr home exists (and `--no-herdr-programs` is not given),
+the installer merges, with node:
+
+- `claude-maestro`: `{ name: "Claude Maestro", icon: "icons/claude.svg", run: ["intercom","maestro","claude"] }`
+- `codex-maestro`: `{ name: "Codex Maestro", icon: "icons/codex.svg", run: ["intercom","maestro","codex"] }`
+
+`icon` only when the file is in `<home>/icons/`. A missing file is made as `{"programs":{}}` first; every other key and
+entry is kept; our two keys are replaced whole. Written to a temp file and renamed; not rewritten when nothing
+changed. Invalid JSON (or a non-object `programs`): left untouched, with a warning that prints the two entries.
+Afterwards, a `programs.error` newer than `programs.json` is printed, and a warning is printed when a login shell
+cannot find `intercom` on PATH.
+
+(Revised during the work: first planned as printed instructions only, until the file's format was confirmed.)
 
 ## Tests
 
 Server: get, put, reset, unknown key, too long, agent 403, rendering, a start job with `prompt`. CLI: config
 get/set/stdin/file/reset; a start that uses `job.prompt`; maestro argv for both harnesses, the cache, and the
-unreachable server with and without a cache. Installer: settings-view.js installed and the Maestro note printed.
+unreachable server with and without a cache. Installer: settings-view.js installed; programs.json made from nothing, merged
+keeping other entries and keys, idempotent, invalid JSON untouched, programs.error shown, --no-herdr-programs.

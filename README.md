@@ -28,7 +28,7 @@ Status, a `needs-you` label and a few milestone comments.
   and the panel.
 - **Waker** (`intercom wake`, a systemd user timer or launchd job): once a minute it types pending replies into
   agents that are idle (never over a person's unfinished typing), and runs card start jobs: a git worktree on
-  branch `issue-<N>`, a Herdr terminal, the harness with the issue as its first prompt.
+  branch `issue-<N>`, a Herdr terminal, the harness with the team's start prompt for that harness (see Settings) as its first prompt.
 - **Harness wiring** (`integrations/`): a Claude Code skill and hooks, and a Codex `AGENTS.md` section and hooks,
   so agents register, ask, report status and say when they are done.
 - **Herdr panel** (`mod/intercom/`): messages and open questions for people, inside Herdr.
@@ -54,6 +54,52 @@ Status, a `needs-you` label and a few milestone comments.
   | `a`, `s`, `r` | Approve, Start or Reply on the selected card, when it offers it |
   | `T` (Shift+T) | switch the kanban tab between Board and Table |
   | `?` | show the key help |
+
+## Settings and the Maestro
+
+Some settings are team-wide and kept on the server. Edit them from the panel's **Settings** view (beside Messages and
+Board: Save, or Reset to go back to the default; each shows "default" or who changed it and when) or with
+`intercom config`:
+
+| Key | What it is | Default |
+| --- | --- | --- |
+| `start_prompt.claude-code` | the first prompt of a card's agent in Claude Code | `/factory-lead {issues}` |
+| `start_prompt.codex` | the first prompt of a card's agent in Codex | the issue title, body and done target, and how to use intercom |
+| `maestro_prompt` | the Maestro's standing instructions | [`server/src/maestro-default.md`](server/src/maestro-default.md) |
+
+The start prompts are templates. The placeholders are `{issues}` (`#42`), `{number}` (`42`), `{repo}` (`owner/name`),
+`{title}`, `{body}` (the issue text) and `{target}` (the done target); other text in braces is left as it is.
+The server fills them when a machine takes the start job; an older server sends no prompt and the CLI uses its
+built-in one.
+
+```bash
+intercom config                                    # every setting, with who changed it
+intercom config get start_prompt.codex [--json]
+intercom config set start_prompt.claude-code '/factory-lead {issues}'
+intercom config set maestro_prompt - < maestro.md  # - reads stdin; or --file <path>
+intercom config reset maestro_prompt               # back to the default
+```
+
+**Maestro**: `intercom maestro claude|codex [harness args...]` starts Claude Code or Codex with the Maestro prompt as
+a standing instruction (Claude Code: `--append-system-prompt-file`; Codex: `-c developer_instructions=...`). The
+Maestro conducts its Herdr Space: it watches the Space's agents with `hc`, answers routine questions, starts and
+approves cards when asked, nudges stuck agents, summarises, and leaves decisions to people. The prompt is cached in
+`~/.config/intercom/maestro.md` and used from there when the server cannot be reached.
+
+The installer adds **Claude Maestro** and **Codex Maestro** to Herdr's new-agent menu: when the Herdr home
+(`$HERDR_APP_HOME` or `~/.config/herdr-app`) exists, it merges two entries into its `programs.json` (made when
+missing; every other entry and key is kept; re-running updates only these two). `--no-herdr-programs` skips this.
+If `programs.json` is not valid JSON it is left alone, and the installer prints the entries to add by hand:
+
+```json
+"claude-maestro": { "name": "Claude Maestro", "icon": "icons/claude.svg", "run": ["intercom", "maestro", "claude"] },
+"codex-maestro":  { "name": "Codex Maestro",  "icon": "icons/codex.svg",  "run": ["intercom", "maestro", "codex"] }
+```
+
+(`icon` only when that file is in the Herdr home's `icons/`.) Herdr starts `run` as a program on PATH, so
+`~/.local/bin` must be on the PATH of your login shell; the installer warns when it is not. If Herdr rejects the file,
+it keeps the last good one and writes why to `programs.error` beside it; the installer prints that file when it is
+newer than its write.
 
 ## Quick tour
 
@@ -107,7 +153,8 @@ organization) and/or `INTERCOM_ALLOWED_USERS`.
 - Only Caddy is published; the app and Postgres are on internal networks.
 - Tokens are stored as SHA-256 hashes. The GitHub App's private key stays on the server (`deploy/secrets/`,
   git-ignored, mounted read-only) and is never logged.
-- An agent started from a card receives the issue text as its first instruction: anyone who can edit issues in the
+- An agent started from a card receives the issue text as its first instruction (through the start prompt's
+  `{title}` and `{body}`, when the template uses them): anyone who can edit issues in the
   connected project can steer those agents. Connect projects whose writers you trust.
 - A card's worktree is created on branch `issue-<N>` from the current HEAD of the repo checkout registered with
   `intercom repo add` (not from the default branch): keep that checkout on the branch you want agents to start from.
