@@ -172,12 +172,13 @@ export function createIssueReader(db: Db, getGh: () => Github | null, now: () =>
     async comment(auth, task, body, clientId) {
       need();
       if (typeof body !== 'string' || !body.trim()) throw new HttpError(400, 'bad_request', 'body is required');
-      if (body.length > MAX_COMMENT) throw new HttpError(400, 'bad_request', `body is longer than ${MAX_COMMENT} characters`);
       if (clientId !== undefined && (typeof clientId !== 'string' || !clientId || clientId.length > MAX_CLIENT_ID)) throw new HttpError(400, 'bad_request', 'clientId must be a short string');
       const { repo, number } = await visibleTask(db, auth, task);
       // The worker finds its own comment by a hidden `<!-- intercom:... -->` marker: user text must not be able to
       // carry one, however it is split or nested, so every `<!--` is written as an entity (one pass, nothing to bypass).
       const text = body.replace(/<!--/g, '&lt;!--').trim();
+      // checked after escaping: the escape adds 3 characters per `<!--`, and GitHub refuses comments over 65,536
+      if (text.length > MAX_COMMENT) throw new HttpError(400, 'bad_request', `body is longer than ${MAX_COMMENT} characters`);
       // one key per clientId: a retried request edits the same queued comment instead of adding another
       const key = `comment:${task}:${auth.login}:${clientId ?? randomUUID()}`;
       await db.tx((c) => setComment(c, task, key, `**${auth.login} (via intercom)**\n\n${text}`));
