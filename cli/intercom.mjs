@@ -248,6 +248,13 @@ cmd('reply', async ({ pos, flags }) => {
   await postMessage(flags, who, { kind: 'reply', replyTo: orig.id, body: pos.slice(1).join(' ') });
 });
 
+cmd('dismiss', async ({ pos, flags }) => {
+  if (pos.length !== 1) throw new CliError('usage: intercom dismiss <msg>');
+  const who = personIdentity(flags);
+  const r = await api('POST', `/messages/${encodeURIComponent(pos[0])}/dismiss`, {}, who.token);
+  flags.json ? printJson(r) : out(`dismissed ${pos[0]}${r.closed ? ' (closed)' : ''}${r.dropped ? ` (${r.dropped} undelivered dropped)` : ''}`);
+});
+
 cmd('inbox', async ({ flags }) => {
   const who = callerIdentity(flags);
   const r = await api('GET', '/inbox', undefined, who.token);

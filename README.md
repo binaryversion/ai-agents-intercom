@@ -63,6 +63,7 @@ People:
 intercom inbox                      # messages for you
 intercom ls                         # open questions and requests
 intercom reply <msg> "Use Redis."   # the agent that asked is woken with this
+intercom dismiss <msg>              # for an item you handled outside intercom: closes it and drops what is still undelivered to agents
 intercom send '#42' "Hold off on the migration"   # or @login, or all
 intercom board                      # your cards from the GitHub Project
 intercom approve '#42' [--target T] [--harness H] [--model M] [--effort E]   # done target, harness, model, effort

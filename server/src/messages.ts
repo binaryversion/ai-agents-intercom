@@ -266,6 +266,20 @@ export async function getMessage(db: Queryable, idOrShort: string, defaultRepo: 
   return toMsg(rows[0], defaultRepo);
 }
 
+// A person says an item was handled outside intercom: close an open question or request, and drop its pending
+// agent/task deliveries (read) so the waker never types them in. Deliveries to people are left alone.
+export async function dismissMessage(db: Db, auth: Auth, idOrShort: string): Promise<{ ok: true; closed: boolean; dropped: number }> {
+  return db.tx(async (c) => {
+    const m = await getMessage(c, idOrShort);
+    const closed = await c.query(
+      "UPDATE messages SET closed_at = now(), closed_by = $2 WHERE id = $1 AND kind IN ('question','request') AND closed_at IS NULL",
+      [m.id, auth.login]);
+    const dropped = await c.query(
+      "UPDATE deliveries SET state = 'read' WHERE message_id = $1 AND recipient_login IS NULL AND state = 'pending'", [m.id]);
+    return { ok: true as const, closed: (closed.rowCount ?? 0) > 0, dropped: dropped.rowCount ?? 0 };
+  });
+}
+
 export async function listMessages(
   db: Queryable,
   opts: { task?: string | null; since?: string | null; limit?: number | null },

@@ -5,7 +5,7 @@ import { createDb, type Db } from './db.ts';
 import { Router, HttpError, requireAuth } from './http.ts';
 import { createAdhoc, normalizeTask, displayTask } from './tasks.ts';
 import { registerAgent, markGone } from './agents.ts';
-import { sendMessage, getMessage, listMessages } from './messages.ts';
+import { sendMessage, getMessage, listMessages, dismissMessage } from './messages.ts';
 import { inbox, machineAgents, machineReport, claim, ack, release, markRead } from './deliveries.ts';
 import { board, approveCard, startCard, archiveCard, saveBody, machineJobs, ackJob, machineCleanups, ackCleanup } from './cards.ts';
 import { readSyncStatus } from './sync.ts';
@@ -99,6 +99,11 @@ export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
     requireAuth(req, 'person', 'agent');
     return { status: 200, body: await getMessage(db, req.params.idOrShort, config.defaultRepo) };
   }, ['person', 'agent']);
+
+  router.route('POST', '/api/v1/messages/:idOrShort/dismiss', async (req) => {
+    const a = requireAuth(req, 'person');
+    return { status: 200, body: await dismissMessage(db, a, req.params.idOrShort) };
+  }, ['person']);
 
   const machineOnly = (req: Parameters<typeof requireAuth>[0]) => requireAuth(req, 'machine');
   const ownMachine = (req: Parameters<typeof requireAuth>[0] & { params: Record<string, string> }) => {
