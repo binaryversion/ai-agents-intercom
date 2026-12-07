@@ -2,11 +2,12 @@
 // Data comes only from the intercom CLI (`ls --json` and `inbox --json` every 5 s); replies, new messages and
 // marking read go through it too.
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
 import { decideToasts, forYouItems, loadSeen, saveSeen, oneLine } from "./seen.js";
 import { BoardView } from "./board-view.js";
 import { agentTarget, herdrKnows, tabName, headerCounts, needsYouCount } from "./board.js";
 import { showAgent } from "./show.js";
+import { renderGroup } from "./card-view.js";
 import { exec, theme, notify, checking, machines, props, spaces, focused, run } from "herdr";
 
 const POLL_MS = 5000;
@@ -63,6 +64,8 @@ export default class Intercom extends View {
     this.view = "messages";   // "messages" | "board"
     if (this.kanban) this.view = "board";
     else if (!checking()) { try { if (localStorage.getItem("view") === "board") this.view = "board"; } catch { /* ignore */ } }
+    this.folds = new Set(); // folded side-panel groups ("msg:n", "board:running", …), kept in localStorage
+    if (!checking()) { try { for (const k of JSON.parse(localStorage.getItem("folds") ?? "[]")) this.folds.add(k); } catch { /* ignore */ } }
     this.board = new BoardView(this);
     this.kind = "status";
     // text inputs: Herdr refuses InputState.new during render, and a font-less `herdr-app check` host cannot make
@@ -82,6 +85,14 @@ export default class Intercom extends View {
 
   // for BoardView, which cannot import this file
   button(id, text, action, opts) { return button(id, text, action, opts); }
+
+  folded(key) { return this.folds.has(key); }
+
+  toggleFold(key, cx) {
+    if (this.folds.has(key)) this.folds.delete(key); else this.folds.add(key);
+    try { localStorage.setItem("folds", JSON.stringify([...this.folds])); } catch { /* ignore */ }
+    cx.notify();
+  }
 
   setView(view, cx) {
     this.view = view;
@@ -181,9 +192,9 @@ export default class Intercom extends View {
 
   newInputs() {
     if (!this.to) {
-      this.to = InputState.new({ value: "" });
-      this.text = InputState.new({ value: "" });
-      this.text.on("submit", (_e, cx) => this.sendNew(cx));
+      this.to = InputState.new({ value: "", placeholder: "all, @login, #task or person:login" });
+      // several lines: Enter adds a line, Send sends
+      this.text = TextareaState.new({ value: "", placeholder: "What do you want to say?", rows: 4 });
     }
     return { to: this.to, text: this.text };
   }
@@ -273,7 +284,8 @@ export default class Intercom extends View {
     const open = this.replyTo?.key === p;
     const target = actions ? agentTarget({ id: m.from?.machineId, name: m.from?.machine }, m.from?.terminal, this.me) : null;
     const canShow = target !== null && herdrKnows(target, machines());
-    return v_flex().id(`row-${p}`).gap(3).py(6).px(10)
+    const urgent = section === "n";
+    return v_flex().id(`row-${p}`).gap(3).py(6).px(8).rounded(8).bg(t.surface).border_1().border_color(urgent ? t.blocked : t.border)
       .child(h_flex().gap(6).items_center()
         .child(div().text_color(t.accent).child(mark(m)))
         .child(div().text_color(t.dim).text_size(11).child(`#${m.short}${m.kind === "request" && m.subkind ? ` ${m.subkind}` : ""}`))
@@ -289,11 +301,11 @@ export default class Intercom extends View {
         .child(button(`send-${p}`, "Send", (cx) => this.sendReply(cx), { primary: true }))));
   }
 
-  section(title, count, rows) {
+  // A Messages group: a bordered box that folds (remembered per group).
+  section(key, title, count, color, rows) {
     const t = theme();
-    return v_flex().gap(0).pt(8)
-      .child(div().px(10).pb(2).text_size(10.5).font_semibold().text_color(t.dim).child(`${title}${count ? ` (${count})` : ""}`))
-      .children(rows.length ? rows : [div().px(10).py(4).text_size(11.5).text_color(t.dim).child("nothing")]);
+    const folded = this.folded(`msg:${key}`);
+    return renderGroup({ id: `msg-${key}`, title, count: count || null, color: t[color] ?? t.dim, folded, onToggle: (cx) => this.toggleFold(`msg:${key}`, cx), rows });
   }
 
   // The error lines above the content, in both layouts.
@@ -345,31 +357,37 @@ export default class Intercom extends View {
       .child(v_flex().id("intercom-scroll").flex_1().min_h(0).overflow_y_scrollbar().pb(8)
         .when(this.view === "board", (el) => el.child(this.board.render(cx)))
         .when(this.view !== "board", (el) => el
-          .child(this.section("NEEDS YOU", n, d.needsYou.map((m) => this.row(m, "n", { actions: true }))))
-          .child(this.section("FOR YOU", forYou.length, forYou.map((i) =>
+          .child(this.section("n", "NEEDS YOU", n, "blocked", d.needsYou.map((m) => this.row(m, "n", { actions: true }))))
+          .child(this.section("f", "FOR YOU", forYou.length, "accent", forYou.map((i) =>
             this.row(i.msg, "f", { actions: true, onDismiss: (cx) => this.dismiss(i, cx) }))))
-          .child(this.section("WAITING TOO LONG", d.waiting.length, d.waiting.map((w) =>
+          .child(this.section("w", "WAITING TOO LONG", d.waiting.length, "ansi3", d.waiting.map((w) =>
             this.row(w.msg, "w", { note: `${w.msg.to ? `to ${w.msg.to} ` : ""}${w.reason}` }))))
-          .child(this.section("RECENT", 0, d.recent.map((m) => this.row(m, "r"))))))
+          .child(this.section("r", "RECENT", null, "dim", d.recent.map((m) => this.row(m, "r"))))))
       .when(this.view !== "board", (el) => el.child(this.composer(cx)));
   }
 
   composer(cx) {
     const t = theme();
-    const field = (state) => Input.new(state).h(28).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground);
     if (!this.composing) {
       return h_flex().px(10).py(8).flex_shrink_0().border_t_1().border_color(t.border)
         .child(button("new", "New message…", (cx) => { this.composing = true; cx.notify(); }));
     }
-    return v_flex().gap(6).p(10).flex_shrink_0().border_t_1().border_color(t.border)
-      .child(field(this.newInputs().to))
-      .child(field(this.newInputs().text))
+    const label = (text) => div().text_size(11).font_semibold().text_color(t.muted).child(text);
+    const frame = (el) => el.px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground);
+    return v_flex().gap(4).p(10).flex_shrink_0().border_t_1().border_color(t.border)
+      .child(label("To"))
+      .child(frame(Input.new(this.newInputs().to).h(28)))
+      .child(div().text_size(10.5).text_color(t.dim).child("all, @login, #task or person:login"))
+      .child(div().h(4))
+      .child(label("Message"))
+      .child(frame(Textarea.new(this.newInputs().text).h(96).py(6)))
+      .child(div().h(4))
+      .child(label("Kind"))
       .child(h_flex().gap(6).items_center()
         .children(["status", "question", "request"].map((k) =>
           button(`kind-${k}`, k, (cx) => { this.kind = k; cx.notify(); }, { primary: this.kind === k })))
         .child(div().flex_1())
         .child(button("new-cancel", "Cancel", (cx) => { this.composing = false; cx.notify(); }))
-        .child(button("new-send", "Send", (cx) => this.sendNew(cx), { primary: true })))
-      .child(div().text_size(10.5).text_color(t.dim).child("To: all, @login, #task or person:login"));
+        .child(button("new-send", "Send", (cx) => this.sendNew(cx), { primary: true })));
   }
 }

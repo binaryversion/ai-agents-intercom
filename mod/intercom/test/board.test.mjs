@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor, spaceChoices, resolveSpace, shouldAutoOpen, spaceForCard, KANBAN_COLUMNS, kanbanColumns, REPO_COLORS, repoColor, metaLine, statusLines, targetTag, priorityColor, headerCounts, needsYouCount } from "../board.js";
+import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor, spaceChoices, resolveSpace, shouldAutoOpen, spaceForCard, KANBAN_COLUMNS, kanbanColumns, kanbanKey, backlogCount, REPO_COLORS, repoColor, metaLine, statusLines, targetTag, priorityColor, headerCounts, needsYouCount } from "../board.js";
 
 const card = (o = {}) => ({ task: `#${o.number ?? 1}`, repo: "o/r", number: 1, title: "A title", url: "https://github.com/o/r/issues/1", column: "todo", doneTarget: "pr", harness: "claude", model: null, machine: null, terminal: null, warning: null, job: null, ghUpdatedAt: null, ...o });
 
@@ -276,29 +276,52 @@ assert.equal(spaceForCard(null, card({ machine: { id: "m1", name: "mac" } })), n
 console.log("PASS");
 
 // kanban columns: order, titles, color keys
-assert.deepEqual(KANBAN_COLUMNS, [["needs_you", "NEEDS YOU", "blocked"], ["running", "RUNNING", "working"], ["ready", "READY", "ansi3"], ["todo", "TO DO", "dim"], ["done", "DONE", "done"]]);
+assert.deepEqual(KANBAN_COLUMNS.map((c) => c.slice(0, 3)), [["needs_you", "NEEDS YOU", "blocked"], ["running", "RUNNING", "working"], ["ready", "Ready", "ansi3"], ["in_progress", "In progress", "ansi4"], ["in_review", "In review", "ansi5"], ["done", "Done", "done"]]);
+assert.ok(KANBAN_COLUMNS.every((c) => typeof c[3] === "string" && c[3].length > 0));
 let kc = kanbanColumns([]);
 assert.deepEqual(kc.map((c) => [c.key, c.title, c.color, c.count, c.cards.length, c.more]), KANBAN_COLUMNS.map(([k, t, c]) => [k, t, c, 0, 0, 0]));
 
-// filter across columns, number sort, unknown column ignored
+// which column: intercom state first, then the GitHub Status, then what intercom will write
+assert.equal(kanbanKey(card({ column: "needs_you", status: "In progress" })), "needs_you");
+assert.equal(kanbanKey(card({ column: "running", status: "Ready" })), "running");
+assert.equal(kanbanKey(card({ column: "ready", status: "Ready" })), "ready");
+assert.equal(kanbanKey(card({ column: "ready", status: null })), "ready");
+assert.equal(kanbanKey(card({ column: "ready", status: "In progress" })), "in_progress");
+assert.equal(kanbanKey(card({ column: "done", status: "In review", doneTarget: "local" })), "in_review");
+assert.equal(kanbanKey(card({ column: "done", status: "Done", doneTarget: "pr-ready" })), "done");
+assert.equal(kanbanKey(card({ column: "done", status: "In progress", doneTarget: "draft-pr" })), "in_review");
+assert.equal(kanbanKey(card({ column: "done", status: null, doneTarget: "local" })), "done");
+assert.equal(kanbanKey(card({ column: "todo", status: "Backlog" })), null);
+assert.equal(kanbanKey(card({ column: "weird" })), null);
+
+// filter across columns, number sort, backlog and unknown columns left out
 kc = kanbanColumns([
   card({ number: 5, column: "ready", title: "login a" }), card({ number: 3, column: "ready", title: "login b" }),
   card({ number: 9, column: "running", title: "other" }), card({ number: 7, column: "weird", title: "login" }),
-  card({ number: 4, column: "needs_you", title: "login c" }),
+  card({ number: 4, column: "needs_you", title: "login c" }), card({ number: 8, column: "todo", title: "login d" }),
+  card({ number: 6, column: "ready", status: "In progress" }),
 ]);
 assert.deepEqual(kc[2].cards.map((c) => c.number), [3, 5]);
+assert.deepEqual(kc[3].cards.map((c) => c.number), [6]);
+assert.equal(kc.reduce((n, c) => n + c.count, 0), 5);
 kc = kanbanColumns([card({ number: 5, column: "ready", title: "login a" }), card({ number: 9, column: "running", title: "other" }), card({ number: 4, column: "needs_you", title: "Login c" })], { filter: "login" });
-assert.deepEqual(kc.map((c) => c.count), [1, 0, 1, 0, 0]);
+assert.deepEqual(kc.map((c) => c.count), [1, 0, 1, 0, 0, 0]);
+assert.equal(backlogCount([card({ column: "todo", title: "a" }), card({ column: "todo", title: "b" }), card({ column: "ready" })]), 2);
+assert.equal(backlogCount([card({ column: "todo", title: "login" }), card({ column: "todo", title: "b" })], "login"), 1);
 
-// todo limit 30 with more; done newest first and limited
-const manyTodo = Array.from({ length: 35 }, (_, i) => card({ number: 100 - i, column: "todo" }));
-kc = kanbanColumns(manyTodo);
-assert.equal(kc[3].count, 35); assert.equal(kc[3].cards.length, 30); assert.equal(kc[3].more, 5);
-assert.equal(kc[3].cards[0].number, 66);
-assert.equal(kanbanColumns(manyTodo, { todoLimit: 60 })[3].more, 0);
-kc = kanbanColumns([card({ number: 1, column: "done", ghUpdatedAt: null }), card({ number: 2, column: "done", ghUpdatedAt: "2026-01-02" }), card({ number: 3, column: "done", ghUpdatedAt: "2026-01-03" })], { doneLimit: 2 });
-assert.deepEqual(kc[4].cards.map((c) => c.number), [3, 2]);
-assert.equal(kc[4].count, 3); assert.equal(kc[4].more, 1);
+// limit 30 with more (not for NEEDS YOU or RUNNING); done and in review newest first
+const manyReady = Array.from({ length: 35 }, (_, i) => card({ number: 100 - i, column: "ready" }));
+kc = kanbanColumns(manyReady);
+assert.equal(kc[2].count, 35); assert.equal(kc[2].cards.length, 30); assert.equal(kc[2].more, 5);
+assert.equal(kc[2].cards[0].number, 66);
+assert.equal(kanbanColumns(manyReady, { limits: { ready: 60 } })[2].more, 0);
+const manyNeeds = Array.from({ length: 35 }, (_, i) => card({ number: i + 1, column: "needs_you" }));
+assert.equal(kanbanColumns(manyNeeds)[0].cards.length, 35);
+kc = kanbanColumns([card({ number: 1, column: "done", status: "Done", ghUpdatedAt: null }), card({ number: 2, column: "done", status: "Done", ghUpdatedAt: "2026-01-02" }), card({ number: 3, column: "done", status: "Done", ghUpdatedAt: "2026-01-03" })], { limits: { done: 2 } });
+assert.deepEqual(kc[5].cards.map((c) => c.number), [3, 2]);
+assert.equal(kc[5].count, 3); assert.equal(kc[5].more, 1);
+kc = kanbanColumns([card({ number: 1, column: "done", status: "In review", ghUpdatedAt: "2026-01-01" }), card({ number: 2, column: "done", status: "In review", ghUpdatedAt: "2026-01-02" })]);
+assert.deepEqual(kc[4].cards.map((c) => c.number), [2, 1]);
 
 // repo colors
 assert.deepEqual(REPO_COLORS, ["ansi4", "ansi5", "ansi6", "ansi2", "ansi3", "ansi1"]);
