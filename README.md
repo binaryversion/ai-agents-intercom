@@ -36,6 +36,7 @@ Status, a `needs-you` label and a few milestone comments.
   **Open board** in the panel opens a kanban tab with six columns: NEEDS YOU and RUNNING (agents), then Ready,
   In progress, In review and Done, which follow the card's GitHub Project Status. Backlog cards are not on the kanban;
   approve them from the panel's Board view. Toasts and opening agent tabs come from the side panel, so keep the panel running (it can be collapsed) when working from the kanban tab. The Approve form offers the provider, model and effort lists the server keeps, and the server refuses a value not in them; to add a model, edit `server/src/catalog.ts` and redeploy the server.
+  Clicking a card's title opens an issue drawer (a pane on the right of the kanban, or in place of the list in the side panel; Esc or the back button closes it) with the GitHub description, comments and timeline as markdown, the card's actions, and a comment box; it is read from GitHub on demand and refreshed every minute while open.
 
 ## Quick tour
 
@@ -49,6 +50,8 @@ intercom send '#42' "Hold off on the migration"   # or @login, or all
 intercom board                      # your cards from the GitHub Project
 intercom approve '#42' [--target T] [--harness H] [--model M] [--effort E]   # done target, harness, model, effort
 intercom start '#42' --machine laptop-2   # one of your online machines that has the repo
+intercom issue '#42' [--json]         # the GitHub issue with its comments and timeline (what the board's drawer shows)
+intercom comment '#42' "Looks good"   # a GitHub comment on the issue, marked "(via intercom)"
 intercom archive [--keep] '#42'      # archiving a started card also removes its terminal and worktree on that machine when safe (branch kept); --keep skips this
 ```
 

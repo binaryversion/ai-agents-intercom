@@ -1,0 +1,120 @@
+import assert from "node:assert/strict";
+import { parseMarkdown, parseInline, inlineText, stripHtmlComments } from "../markdown.js";
+
+const T = (text) => ({ t: "text", text });
+const kinds = (blocks) => blocks.map((b) => b.type);
+
+// headings and paragraphs
+let b = parseMarkdown("# Title\n\nSome text\nsecond line\n\n### Small ###\n#123 is not a heading");
+assert.deepEqual(kinds(b), ["heading", "paragraph", "heading", "paragraph"]);
+assert.equal(b[0].level, 1);
+assert.deepEqual(b[0].inline, [T("Title")]);
+assert.deepEqual(b[1].inline, [T("Some text"), { t: "br" }, T("second line")]);
+assert.equal(b[2].level, 3);
+assert.deepEqual(b[2].inline, [T("Small")]);
+assert.deepEqual(b[3].inline, [{ t: "ref", number: 123, repo: null }, T(" is not a heading")]);
+assert.deepEqual(parseMarkdown("Setext\n===\n\nTwo\n---")[1], { type: "heading", level: 2, inline: [T("Two")] });
+assert.deepEqual(parseMarkdown(""), []);
+assert.deepEqual(parseMarkdown(null), []);
+
+// emphasis, code, strike, escapes
+assert.deepEqual(parseInline("a **b** *c* ~~d~~ `e`"), [
+  T("a "), { t: "strong", children: [T("b")] }, T(" "), { t: "em", children: [T("c")] }, T(" "),
+  { t: "del", children: [T("d")] }, T(" "), { t: "code", text: "e" },
+]);
+assert.deepEqual(parseInline("__b__ _c_"), [{ t: "strong", children: [T("b")] }, T(" "), { t: "em", children: [T("c")] }]);
+assert.deepEqual(parseInline("snake_case_name and 2 * 3 * 4"), [T("snake_case_name and 2 * 3 * 4")]);
+assert.deepEqual(parseInline("**bold *and em***"), [{ t: "strong", children: [T("bold "), { t: "em", children: [T("and em")] }] }]);
+assert.deepEqual(parseInline("\\*not em\\*"), [T("*not em*")]);
+assert.deepEqual(parseInline("`` a ` b ``"), [{ t: "code", text: "a ` b" }]);
+assert.deepEqual(parseInline("**unclosed"), [T("**unclosed")]);
+assert.deepEqual(parseInline("`unclosed"), [T("`unclosed")]);
+
+// links, autolinks, images, html
+assert.deepEqual(parseInline("see [the **docs**](https://x.io/a_(b) \"t\") now"), [
+  T("see "), { t: "link", url: "https://x.io/a_(b)", children: [T("the "), { t: "strong", children: [T("docs")] }] }, T(" now"),
+]);
+assert.deepEqual(parseInline("go to https://example.com/x?y=1, then <https://b.io>."), [
+  T("go to "), { t: "link", url: "https://example.com/x?y=1", children: [T("https://example.com/x?y=1")] }, T(", then "),
+  { t: "link", url: "https://b.io", children: [T("https://b.io")] }, T("."),
+]);
+assert.deepEqual(parseInline("(see https://e.com/a)"), [T("(see "), { t: "link", url: "https://e.com/a", children: [T("https://e.com/a")] }, T(")")]);
+assert.deepEqual(parseInline("![shot](https://i.io/a.png)"), [{ t: "link", url: "https://i.io/a.png", children: [T("🖼 shot")] }]);
+assert.deepEqual(parseInline('<img width="3" src="https://i.io/b.png" alt="pic">'), [{ t: "link", url: "https://i.io/b.png", children: [T("🖼 pic")] }]);
+assert.deepEqual(parseInline("a<br>b <b>bold</b> <details>"), [T("a"), { t: "br" }, T("b bold ")]);
+assert.deepEqual(parseInline("[x]"), [T("[x]")]);
+
+// mentions and refs
+assert.deepEqual(parseInline("hi @alice-b, see #12 and acme/app#7, mail me@x.io, not a#1 or x@y"), [
+  T("hi "), { t: "mention", login: "alice-b" }, T(", see "), { t: "ref", number: 12, repo: null }, T(" and "),
+  { t: "ref", number: 7, repo: "acme/app" }, T(", mail me@x.io, not a#1 or x@y"),
+]);
+assert.deepEqual(parseInline("`@no #1`"), [{ t: "code", text: "@no #1" }]);
+
+// HTML comments are hidden, but not inside fenced code
+b = parseMarkdown("before <!-- hidden --> after\n\n<!--\nmulti\nline\n-->\n\nlast\n\n```\n<!-- kept -->\n```");
+assert.equal(inlineText(b[0].inline), "before  after");
+assert.deepEqual(kinds(b), ["paragraph", "paragraph", "code"]);
+assert.equal(b[2].text, "<!-- kept -->");
+assert.equal(stripHtmlComments("a<!-- x"), "a");
+
+// fenced code
+b = parseMarkdown("```js\nconst a = 1;\n\n  indented\n```\ntext\n~~~\nraw **x**\n~~~");
+assert.deepEqual(b[0], { type: "code", lang: "js", text: "const a = 1;\n\n  indented" });
+assert.deepEqual(b[1].inline, [T("text")]);
+assert.deepEqual(b[2], { type: "code", lang: null, text: "raw **x**" });
+assert.deepEqual(parseMarkdown("```\nnever closed\nmore")[0].text, "never closed\nmore");
+assert.equal(parseMarkdown("````\n```\ninner\n```\n````")[0].text, "```\ninner\n```");
+
+// rules and quotes
+b = parseMarkdown("---\n\n***\n\n> quoted **text**\n> more\n>\n> - item\n\nafter");
+assert.deepEqual(kinds(b), ["rule", "rule", "quote", "paragraph"]);
+assert.deepEqual(kinds(b[2].blocks), ["paragraph", "list"]);
+assert.deepEqual(b[2].blocks[0].inline, [T("quoted "), { t: "strong", children: [T("text")] }, { t: "br" }, T("more")]);
+assert.deepEqual(parseMarkdown("> a\n> > b")[0].blocks.map((x) => x.type), ["paragraph", "quote"]);
+
+// lists
+b = parseMarkdown("- one\n- two\n  continued\n  - nested\n  - nested2\n- three\n\ntext");
+assert.deepEqual(kinds(b), ["list", "paragraph"]);
+assert.equal(b[0].ordered, false);
+assert.equal(b[0].items.length, 3);
+assert.deepEqual(kinds(b[0].items[1].blocks), ["paragraph", "list"]);
+assert.equal(b[0].items[1].blocks[1].items.length, 2);
+assert.equal(inlineText(b[0].items[1].blocks[0].inline), "two\ncontinued");
+b = parseMarkdown("3. a\n4. b\n\n5. c");
+assert.equal(b[0].ordered, true);
+assert.equal(b[0].start, 3);
+assert.equal(b[0].items.length, 3);
+b = parseMarkdown("- [ ] todo\n- [x] done\n- [X] Done too\n- [x]nospace");
+assert.deepEqual(b[0].items.map((i) => i.checked), [false, true, true, null]);
+assert.deepEqual(b[0].items[0].blocks[0].inline, [T("todo")]);
+b = parseMarkdown("1. step\n\n   ```\n   code\n   ```\n2. next");
+assert.deepEqual(kinds(b[0].items[0].blocks), ["paragraph", "code"]);
+assert.equal(b[0].items[0].blocks[1].text, "code");
+assert.deepEqual(kinds(parseMarkdown("para\n- a\n- b")), ["paragraph", "list"]);
+assert.deepEqual(kinds(parseMarkdown("para\n2. not a list")), ["paragraph"]);
+assert.deepEqual(kinds(parseMarkdown("- a\n* b")), ["list"]); // one list per marker type is not modelled: one list
+
+// tables
+b = parseMarkdown("| Name | N | Where |\n|:-----|--:|:-----:|\n| a | 1 | x \\| y |\n| b | 2 |\n\nafter");
+assert.deepEqual(kinds(b), ["table", "paragraph"]);
+assert.deepEqual(b[0].align, ["left", "right", "center"]);
+assert.deepEqual(b[0].header.map(inlineText), ["Name", "N", "Where"]);
+assert.deepEqual(b[0].rows.map((r) => r.map(inlineText)), [["a", "1", "x | y"], ["b", "2", ""]]);
+b = parseMarkdown("a | b\n--|--\n1 | **2**");
+assert.equal(b[0].type, "table");
+assert.deepEqual(b[0].rows[0][1], [{ t: "strong", children: [T("2")] }]);
+assert.deepEqual(kinds(parseMarkdown("not | a table\njust text")), ["paragraph"]);
+
+// the tree carries no parser internals
+assert.equal("raw" in parseMarkdown("text")[0], false);
+assert.equal("raw" in parseMarkdown("- a")[0].items[0].blocks[0], false);
+
+// CRLF and tabs
+assert.deepEqual(kinds(parseMarkdown("# a\r\n\r\n- b\r\n\t- c\r\n")), ["heading", "list"]);
+
+// a realistic body does not throw
+const body = "## Problem\r\n\r\nThe **login** fails (see #42 / @bob).\r\n\r\n```sh\r\nnpm test\r\n```\r\n\r\n- [ ] fix\r\n- [x] repro\r\n\r\n<details><summary>Logs</summary>\r\n\r\nline\r\n\r\n</details>\r\n";
+assert.deepEqual(kinds(parseMarkdown(body)), ["heading", "paragraph", "code", "list", "paragraph", "paragraph", "paragraph"]);
+
+console.log("markdown ok");

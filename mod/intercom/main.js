@@ -8,10 +8,12 @@ import { BoardView } from "./board-view.js";
 import { agentTarget, herdrKnows, tabName, headerCounts, needsYouCount } from "./board.js";
 import { showAgent } from "./show.js";
 import { renderGroup } from "./card-view.js";
+import { setMonoFont } from "./markdown-view.js";
 import { exec, theme, notify, checking, machines, props, spaces, focused, run } from "herdr";
 
 const POLL_MS = 5000;
 const BOARD_POLL_MS = 10000;
+const ISSUE_POLL_MS = 60000;
 const SEEN_KEY = "seen";            // ids toasted from needsYou / waiting
 const SEEN_INBOX_KEY = "seenInbox"; // inbox delivery ids toasted (own key: the first run seeds it quietly)
 const MAX_TOASTS = 3;      // per poll; the rest are folded into one toast
@@ -76,9 +78,10 @@ export default class Intercom extends View {
     if (checking()) return;
     this.replyInput();
     if (!this.kanban) this.newInputs();
-    this.board.makeInputs();
+    this.board.makeInputs(cx);
     cx.timer.every(POLL_MS, (cx) => this.poll(cx));
     cx.timer.every(BOARD_POLL_MS, (cx) => this.board.poll(cx));
+    cx.timer.every(ISSUE_POLL_MS, (cx) => this.board.drawer.tick(cx)); // the open issue drawer re-reads GitHub
     this.poll(cx);
     this.board.poll(cx);
   }
@@ -96,6 +99,7 @@ export default class Intercom extends View {
 
   setView(view, cx) {
     this.view = view;
+    this.board.drawer.close(cx);
     this.replyTo = null;
     this.board.closeForms();
     this.board.actionError = null;
@@ -160,7 +164,7 @@ export default class Intercom extends View {
       if (saved && saved !== this.login && this.me.people.includes(saved)) {
         this.login = saved;
         this.data = { needsYou: [], waiting: [], recent: [] };
-        this.board.cards = []; this.board.machines = []; this.board.closeForms(); this.replyTo = null;
+        this.board.cards = []; this.board.machines = []; this.board.drawer.prune([]); this.board.closeForms(); this.replyTo = null;
         this.loginChanged = true;
       }
     }
@@ -327,6 +331,8 @@ export default class Intercom extends View {
     const counts = headerCounts(this.board.cards);
     const needs = needsYouCount(this.board.cards, d.needsYou);
     const people = this.me?.people ?? [];
+    try { setMonoFont(cx.theme().typography.mono); } catch { /* no theme tokens: markdown-view picks a font itself */ }
+    const drawer = this.view === "board" && Boolean(this.board.drawer.task); // the issue drawer replaces the list
     if (this.kanban) {
       return v_flex().id("intercom").size_full().bg(t.surface).text_color(t.foreground).text_size(12)
         .child(this.bars())
@@ -348,13 +354,14 @@ export default class Intercom extends View {
             this.login = people[(people.indexOf(this.login) + 1) % people.length];
             try { localStorage.setItem("login", this.login); } catch { /* ignore */ }
             // the board is not the previous person's any more; its first refresh for the new person is quiet
-            this.board.cards = []; this.board.machines = []; this.board.closeForms(); this.replyTo = null;
+            this.board.cards = []; this.board.machines = []; this.board.drawer.prune([]); this.board.closeForms(); this.replyTo = null;
             this.board.quietOnce = true;
             this.poll(cx); this.board.poll(cx); cx.notify();
           }, { tip: "Act as the next logged-in person" })))))
       .child(this.bars())
-      .when(this.view === "board", (el) => el.child(this.board.filterRow()))
-      .child(v_flex().id("intercom-scroll").flex_1().min_h(0).overflow_y_scrollbar().pb(8)
+      .when(this.view === "board" && !drawer, (el) => el.child(this.board.filterRow()))
+      .when(drawer, (el) => el.child(this.board.drawer.render("panel")))
+      .when(!drawer, (el) => el.child(v_flex().id("intercom-scroll").flex_1().min_h(0).overflow_y_scrollbar().pb(8)
         .when(this.view === "board", (el) => el.child(this.board.render(cx)))
         .when(this.view !== "board", (el) => el
           .child(this.section("n", "NEEDS YOU", n, "blocked", d.needsYou.map((m) => this.row(m, "n", { actions: true }))))
@@ -362,7 +369,7 @@ export default class Intercom extends View {
             this.row(i.msg, "f", { actions: true, onDismiss: (cx) => this.dismiss(i, cx) }))))
           .child(this.section("w", "WAITING TOO LONG", d.waiting.length, "ansi3", d.waiting.map((w) =>
             this.row(w.msg, "w", { note: `${w.msg.to ? `to ${w.msg.to} ` : ""}${w.reason}` }))))
-          .child(this.section("r", "RECENT", null, "dim", d.recent.map((m) => this.row(m, "r"))))))
+          .child(this.section("r", "RECENT", null, "dim", d.recent.map((m) => this.row(m, "r")))))))
       .when(this.view !== "board", (el) => el.child(this.composer(cx)));
   }
 
