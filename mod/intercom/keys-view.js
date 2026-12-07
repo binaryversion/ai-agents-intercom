@@ -65,7 +65,7 @@ export function helpPanel(view) {
   const t = theme();
   return v_flex().id("keys-help").gap(3).p(10).rounded(8).border_1().border_color(t.border).bg(t.raised).max_w(360)
     .child(div().text_size(11).font_semibold().text_color(t.muted).child("Keys"))
-    .children(KEY_HELP.map(([k, what]) => h_flex().gap(10)
+    .children(KEY_HELP.filter(([k]) => view.panel.kanban || k !== "Shift+T").map(([k, what]) => h_flex().gap(10)
       .child(div().w(130).flex_shrink_0().text_size(11.5).font_semibold().child(k))
       .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.dim).child(what))));
 }

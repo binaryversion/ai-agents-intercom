@@ -672,6 +672,12 @@ assert.equal(syncLine(sy({ lastErrorAt: at(60), lastError: "a\nb" }), NOW).text,
   assert.deepEqual(nums({ key: "board", dir: "asc" }), [4, 1, 2, 3, 6, 5]);
   assert.deepEqual(nums({ key: "number", dir: "desc" }), [6, 5, 4, 3, 2, 1]);
   assert.deepEqual(tableRows(cards, { key: "title", dir: "asc" }).map((c) => c.title).slice(-3), ["Apple", "banana", "cherry"]);
+  assert.deepEqual(tableRows(cards, { key: "title", dir: "desc" }).map((c) => c.title).slice(0, 3), ["cherry", "banana", "Apple"]);
+  // ties (no agent on any card, same column) fall back to the number, both directions
+  const ties = [t({ number: 8 }), t({ number: 7 }), t({ number: 9 })];
+  for (const key of ["agent", "column", "labels", "assignee"]) {
+    for (const dir of ["asc", "desc"]) assert.deepEqual(tableRows(ties, { key, dir }).map((c) => c.number), [7, 8, 9], `${key} ${dir} ties by number`);
+  }
   assert.deepEqual(nums({ key: "priority", dir: "asc" }).slice(0, 2), [1, 3], "P0 before P2");
   assert.deepEqual(nums({ key: "priority", dir: "desc" }).slice(0, 2), [3, 1]);
   assert.ok(nums({ key: "priority", dir: "desc" }).slice(2).includes(2), "no priority sorts after those that have one, in both directions");

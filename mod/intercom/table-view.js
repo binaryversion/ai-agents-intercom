@@ -42,6 +42,13 @@ export function setTableMode(view, on, cx) {
   cx.notify();
 }
 
+// Shift+click on a header: the table follows the board's Sort menu again.
+function resetSort(view, cx) {
+  view.tableSortState = null;
+  saveTableSort(view);
+  cx.notify();
+}
+
 function sortBy(view, key, cx) {
   view.tableSortState = tableSort(effectiveSort(view), key);
   saveTableSort(view);
@@ -52,8 +59,8 @@ function sortBy(view, key, cx) {
 export function viewSwitch(view) {
   const p = view.panel;
   return h_flex().gap(4).items_center().flex_shrink_0()
-    .child(p.button("view-board", "Board", (cx) => setTableMode(view, false, cx), { primary: !view.tableMode, tip: "Kanban columns (Shift+T)" }))
-    .child(p.button("view-table", "Table", (cx) => setTableMode(view, true, cx), { primary: view.tableMode, tip: "One row per card (Shift+T)" }));
+    .child(p.button("table-switch-board", "Board", (cx) => setTableMode(view, false, cx), { primary: !view.tableMode, tip: "Kanban columns (Shift+T)" }))
+    .child(p.button("table-switch-table", "Table", (cx) => setTableMode(view, true, cx), { primary: view.tableMode, tip: "One row per card (Shift+T)" }));
 }
 
 const cell = (width, child) => div().w(width).flex_shrink_0().px(6).overflow_hidden().child(child);
@@ -90,7 +97,7 @@ function row(view, card) {
     .border_color(picked ? t.accent : t.border).cursor_pointer().when(picked, (el) => el.bg(t.surface))
     .hover((s) => s.bg(t.surface))
     .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); view.openIssue(card, cx); })
-    .child(div().w(3).h_full().flex_shrink_0().bg(themed(t, repoColor(card.repo))))
+    .child(div().w(3).h_full().flex_shrink_0().bg(picked ? t.accent : themed(t, repoColor(card.repo))))
     .child(cell(64, text(t, card.number != null ? `#${card.number}` : card.task, themed(t, repoColor(card.repo)))))
     .child(cell(360, text(t, card.title ?? "")))
     .child(cell(120, h_flex().gap(6).items_center()
@@ -113,7 +120,7 @@ function headerRow(view) {
       const on = sort.key === key;
       return h_flex().id(`th-${key}`).w(width).h_full().flex_shrink_0().px(6).gap(4).items_center().cursor_pointer()
         .hover((s) => s.bg(t.surface))
-        .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); sortBy(view, key, cx); })
+        .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); if (e.modifiers?.shift) resetSort(view, cx); else sortBy(view, key, cx); })
         .child(div().truncate().text_size(11).font_semibold().text_color(on ? t.accent : t.muted).child(title))
         .when(on, (el) => el.child(div().flex_shrink_0().text_size(10).text_color(t.accent).child(sort.dir === "desc" ? "▼" : "▲")));
     }));
