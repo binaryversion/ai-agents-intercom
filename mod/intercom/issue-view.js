@@ -103,6 +103,7 @@ export class IssueDrawer {
     this.issue = null;
     this.typing = false;
     this.seq++;
+    try { this.view.keys?.focus(); } catch { /* the board takes the keyboard back on the next click */ }
     cx.notify();
   }
 

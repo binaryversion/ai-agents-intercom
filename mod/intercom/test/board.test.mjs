@@ -481,3 +481,83 @@ assert.equal(labelStyle("zz", true).ring, true);
   ]);
   assert.deepEqual(propertyRows(card({ harness: null, doneTarget: null })), []);
 }
+
+// ---------- filters, sort, selection ----------
+{
+  const { sortChoices, filterOptions, applyFilters, sortCards, moveSelection, parsePrefs, filterSummary, NO_LABELS, emptyFilters } = await import("../board.js");
+  const L = (name, color = "ff0000") => ({ name, color });
+  const cs = [
+    card({ number: 1, title: "b one", repo: "o/a", assignees: ["ann", "bob"], labels: [L("bug"), L("needs-you")], ghUpdatedAt: "2026-01-03" }),
+    card({ number: 2, title: "A two", repo: "o/a", assignees: ["ann"], labels: [L("bug"), L("ui", "00ff00")], ghUpdatedAt: "2026-01-01" }),
+    card({ number: 3, title: "c three", repo: "o/b", assignees: [], labels: [], ghUpdatedAt: null }),
+    card({ number: 10, title: "d ten", repo: "o/b", labels: undefined, ghUpdatedAt: "2026-01-02" }),
+  ];
+  // options and counts
+  assert.deepEqual(filterOptions(cs, "assignee").map((o) => [o.id, o.count]), [["ann", 2], ["bob", 1]]);
+  assert.deepEqual(filterOptions(cs, "repo").map((o) => [o.id, o.count]), [["o/a", 2], ["o/b", 2]]);
+  const lo = filterOptions(cs, "label");
+  assert.deepEqual(lo.map((o) => [o.id, o.count]), [[NO_LABELS, 2], ["bug", 2], ["ui", 1]]); // needs-you is not an option
+  assert.equal(lo[0].label, "No labels");
+  assert.equal(lo[2].color, "00ff00");
+  assert.deepEqual(filterOptions([], "label").map((o) => o.count), [0]);
+  assert.deepEqual(filterOptions(cs, "nope"), []);
+  // applying
+  const nums = (l) => l.map((c) => c.number);
+  assert.equal(applyFilters(cs, emptyFilters()), cs);
+  assert.equal(applyFilters(cs, undefined), cs);
+  assert.deepEqual(nums(applyFilters(cs, { ...emptyFilters(), assignee: ["bob"] })), [1]);
+  assert.deepEqual(nums(applyFilters(cs, { ...emptyFilters(), assignee: ["bob", "ann"] })), [1, 2]); // OR within
+  assert.deepEqual(nums(applyFilters(cs, { ...emptyFilters(), assignee: ["ann"], repo: ["o/b"] })), []); // AND between
+  assert.deepEqual(nums(applyFilters(cs, { ...emptyFilters(), label: [NO_LABELS] })), [3, 10]);
+  assert.deepEqual(nums(applyFilters(cs, { ...emptyFilters(), label: [NO_LABELS, "ui"] })), [2, 3, 10]);
+  assert.deepEqual(nums(applyFilters(cs, { ...emptyFilters(), label: ["needs-you"] })), []);
+  assert.deepEqual(nums(applyFilters(cs, { ...emptyFilters(), label: ["bug"], repo: ["o/a"] })), [1, 2]);
+  // sorting
+  assert.equal(sortCards(cs, { key: "board", dir: "desc" }), cs);
+  assert.equal(sortCards(cs, null), cs);
+  assert.deepEqual(nums(sortCards(cs, { key: "number", dir: "desc" })), [10, 3, 2, 1]);
+  assert.deepEqual(nums(sortCards(cs, { key: "number", dir: "asc" })), [1, 2, 3, 10]);
+  assert.deepEqual(nums(sortCards(cs, { key: "updated", dir: "asc" })), [2, 10, 1, 3]);
+  assert.deepEqual(nums(sortCards(cs, { key: "updated", dir: "desc" })), [1, 10, 2, 3]); // no time: last both ways
+  assert.deepEqual(nums(sortCards(cs, { key: "title", dir: "asc" })), [2, 1, 3, 10]); // case-insensitive
+  assert.deepEqual(nums(sortCards(cs, { key: "title", dir: "desc" })), [10, 3, 1, 2]);
+  assert.deepEqual(nums(sortCards(cs, { key: "created", dir: "desc" })), [1, 2, 3, 10]); // no creation time: by number
+  assert.deepEqual(sortChoices(cs).map((k) => k[0]), ["board", "updated", "number", "title"]);
+  const cr = [card({ number: 1, ghCreatedAt: "2026-02-01" }), card({ number: 2, ghCreatedAt: "2026-01-01" })];
+  assert.deepEqual(nums(sortCards(cr, { key: "created", dir: "asc" })), [2, 1]);
+  assert.deepEqual(nums(sortCards(cr, { key: "created", dir: "desc" })), [1, 2]);
+  assert.ok(sortChoices(cr).some((k) => k[0] === "created"));
+  assert.deepEqual(nums(cs), [1, 2, 3, 10]); // the input is not changed
+  // kanban and panel apply the sort inside each column
+  const kc = kanbanColumns([card({ number: 1, column: "running" }), card({ number: 2, column: "running" })], { sort: { key: "number", dir: "desc" } });
+  assert.deepEqual(nums(kc.find((c) => c.key === "running").cards), [2, 1]);
+  assert.deepEqual(nums(groupCards([card({ number: 1, column: "ready" }), card({ number: 2, column: "ready" })], { sort: { key: "number", dir: "desc" } }).find((s) => s.key === "ready").cards), [2, 1]);
+  // stored choices
+  assert.deepEqual(parsePrefs("junk"), { filters: emptyFilters(), sort: { key: "board", dir: "asc" } });
+  assert.deepEqual(parsePrefs(JSON.stringify({ filters: { label: ["bug", 3], x: ["y"] }, sort: { key: "title", dir: "desc" } })), { filters: { assignee: [], label: ["bug"], repo: [] }, sort: { key: "title", dir: "desc" } });
+  assert.equal(parsePrefs(JSON.stringify({ sort: { key: "weird" } })).sort.key, "board");
+  // button text
+  assert.equal(filterSummary("label", [], lo), "Label");
+  assert.equal(filterSummary("label", ["bug"], lo), "Label: bug");
+  assert.equal(filterSummary("label", ["bug", "ui"], lo), "Label: bug +1");
+  assert.equal(filterSummary("label", [NO_LABELS, "ui", "bug"], lo), "Label: No labels +2");
+  assert.equal(filterSummary("repo", ["gone"], []), "Repo: gone");
+  // keyboard selection: columns are arrays of ids
+  const cols = [["a", "b", "c"], [], ["d"], ["e", "f"]];
+  assert.equal(moveSelection(cols, null, "j"), "a");
+  assert.equal(moveSelection(cols, "gone", "l"), "a");
+  assert.equal(moveSelection(cols, "a", "j"), "b");
+  assert.equal(moveSelection(cols, "c", "down"), "c");
+  assert.equal(moveSelection(cols, "a", "k"), "a");
+  assert.equal(moveSelection(cols, "b", "up"), "a");
+  assert.equal(moveSelection(cols, "b", "l"), "d"); // skips the empty column, row clamped
+  assert.equal(moveSelection(cols, "d", "right"), "e");
+  assert.equal(moveSelection(cols, "f", "l"), "f"); // last column
+  assert.equal(moveSelection(cols, "f", "h"), "d");
+  assert.equal(moveSelection(cols, "a", "h"), "a"); // first column
+  assert.equal(moveSelection(cols, "c", "l"), "d");
+  assert.equal(moveSelection(cols, "f", "left"), "d");
+  assert.equal(moveSelection([[], []], "a", "j"), null);
+  assert.equal(moveSelection([], null, "j"), null);
+  assert.equal(moveSelection(cols, "b", "x"), "b"); // not a move key
+}

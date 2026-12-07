@@ -61,7 +61,7 @@ export function labelStyle(hex, isLight, background = null) {
   return { bg: `#${rgb}${alpha}`, dot: `#${rgb}`, ring: contrast(`#${rgb}`, base) < LABEL_RING_CONTRAST };
 }
 
-export function groupCards(cards, { filter = "", todoOpen = false, doneLimit = 20 } = {}) {
+export function groupCards(cards, { filter = "", todoOpen = false, doneLimit = 20, sort = null } = {}) {
   const hasFilter = String(filter).trim() !== "";
   const out = [];
   for (const [key, title] of SECTIONS) {
@@ -72,10 +72,11 @@ export function groupCards(cards, { filter = "", todoOpen = false, doneLimit = 2
     let folded = false;
     if (key === "done") {
       list = [...list].sort((a, b) => (a.ghUpdatedAt == null) - (b.ghUpdatedAt == null) || (a.ghUpdatedAt == null ? 0 : a.ghUpdatedAt < b.ghUpdatedAt ? 1 : a.ghUpdatedAt > b.ghUpdatedAt ? -1 : 0));
+      list = sortCards(list, sort);
       more = Math.max(0, list.length - doneLimit);
       list = list.slice(0, doneLimit);
     } else {
-      list = [...list].sort((a, b) => a.number - b.number);
+      list = sortCards([...list].sort((a, b) => a.number - b.number), sort);
     }
     if (key === "todo" && !todoOpen && !hasFilter) { folded = true; list = []; }
     out.push({ key, title, count, cards: list, more, folded });
@@ -119,10 +120,10 @@ export function kanbanKey(card) {
 }
 
 // `limits` maps a column key to how many cards it shows (default 30); NEEDS YOU and RUNNING show all.
-export function kanbanColumns(cards, { filter = "", limits = {} } = {}) {
+export function kanbanColumns(cards, { filter = "", limits = {}, sort = null } = {}) {
   return KANBAN_COLUMNS.map(([key, title, color, hint]) => {
     const newest = key === "done" || key === "in_review";
-    const list = cards.filter((c) => kanbanKey(c) === key && matchesFilter(c, filter)).sort(newest ? newestFirst : byNumber);
+    const list = sortCards(cards.filter((c) => kanbanKey(c) === key && matchesFilter(c, filter)).sort(newest ? newestFirst : byNumber), sort);
     const limit = key === "needs_you" || key === "running" ? Infinity : (limits[key] ?? KANBAN_LIMIT);
     return { key, title, color, hint, count: list.length, cards: list.slice(0, limit), more: Math.max(0, list.length - limit) };
   });
@@ -443,4 +444,121 @@ export function propertyRows(card) {
   add("Machine", card.machine ? `${card.machine.name}${card.terminal ? ` / ${card.terminal}` : ""}` : null);
   add("Branch", card.branch);
   return rows;
+}
+
+// ---------- filters, sort and keyboard selection (#115, #117) ----------
+
+export const NO_LABELS = "(no labels)"; // the "No labels" option of the Label filter
+export const FILTER_KINDS = ["assignee", "label", "repo"];
+export const emptyFilters = () => ({ assignee: [], label: [], repo: [] });
+
+const cardAssignees = (card) => (Array.isArray(card.assignees) ? card.assignees.filter((a) => typeof a === "string" && a) : []);
+
+/** The options of one filter, with counts over `cards`: [{ id, label, count, color? }], No labels first, then by count desc, then name. */
+export function filterOptions(cards, kind) {
+  const counts = new Map();
+  const colors = new Map();
+  let none = 0;
+  for (const c of cards) {
+    let ids;
+    if (kind === "assignee") ids = [...new Set(cardAssignees(c))];
+    else if (kind === "repo") ids = c.repo ? [c.repo] : [];
+    else if (kind === "label") {
+      const ls = cardLabels(c, Infinity).shown;
+      if (ls.length === 0) none++;
+      for (const l of ls) if (!colors.has(l.name)) colors.set(l.name, l.color ?? null);
+      ids = [...new Set(ls.map((l) => l.name))];
+    } else ids = [];
+    for (const id of ids) counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
+  const out = [...counts].map(([id, count]) => (kind === "label" ? { id, label: id, count, color: colors.get(id) } : { id, label: id, count }))
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  if (kind === "label") out.unshift({ id: NO_LABELS, label: "No labels", count: none, color: null });
+  return out;
+}
+
+/** Cards matching every filter that has a selection: any of the chosen values within one filter (OR), all filters together (AND). */
+export function applyFilters(cards, filters) {
+  const f = filters ?? {};
+  const want = (k) => (Array.isArray(f[k]) ? f[k] : []);
+  const [as, ls, rs] = [want("assignee"), want("label"), want("repo")];
+  if (!as.length && !ls.length && !rs.length) return cards;
+  return cards.filter((c) => {
+    if (as.length && !cardAssignees(c).some((a) => as.includes(a))) return false;
+    if (rs.length && !rs.includes(c.repo)) return false;
+    if (ls.length) {
+      const names = cardLabels(c, Infinity).shown.map((l) => l.name);
+      if (!(names.length === 0 ? ls.includes(NO_LABELS) : names.some((n) => ls.includes(n)))) return false;
+    }
+    return true;
+  });
+}
+
+export const SORT_KEYS = [["board", "Board order"], ["updated", "Updated"], ["created", "Created"], ["number", "Number"], ["title", "Title"]];
+
+const createdOf = (c) => c.ghCreatedAt ?? null; // cards carry no creation time yet: the menu offers Created only when one does
+
+/** The sort choices to offer for these cards (Created only when a card has a GitHub creation time). */
+export const sortChoices = (cards) => SORT_KEYS.filter(([k]) => k !== "created" || cards.some((c) => createdOf(c) != null));
+
+/**
+ * A sorted copy of `cards` (a column's cards). sort = { key, dir: "asc"|"desc" }. "board" keeps the order given.
+ * A card without the time sorts last whatever the direction. Ties fall back to the number.
+ */
+export function sortCards(cards, sort) {
+  const key = sort?.key ?? "board";
+  if (key === "board") return cards;
+  const sign = sort.dir === "desc" ? -1 : 1;
+  const byNum = (a, b) => (a.number ?? 0) - (b.number ?? 0);
+  const time = (get) => (a, b) => {
+    const x = get(a), y = get(b);
+    if (x == null || y == null) return (x == null) - (y == null) || byNum(a, b);
+    return x === y ? byNum(a, b) : (x < y ? -1 : 1) * sign;
+  };
+  let cmp;
+  if (key === "updated") cmp = time((c) => c.ghUpdatedAt ?? null);
+  else if (key === "created") cmp = time(createdOf);
+  else if (key === "number") cmp = (a, b) => byNum(a, b) * sign;
+  else if (key === "title") cmp = (a, b) => (String(a.title ?? "").toLowerCase().localeCompare(String(b.title ?? "").toLowerCase()) * sign) || byNum(a, b);
+  else return cards;
+  return [...cards].sort(cmp);
+}
+
+/** Stored choices back into shape (anything unknown is dropped). */
+export function parsePrefs(raw) {
+  let o = null;
+  try { o = JSON.parse(raw); } catch { /* none */ }
+  const filters = emptyFilters();
+  for (const k of FILTER_KINDS) if (Array.isArray(o?.filters?.[k])) filters[k] = o.filters[k].filter((x) => typeof x === "string");
+  const key = SORT_KEYS.some(([k]) => k === o?.sort?.key) ? o.sort.key : "board";
+  return { filters, sort: { key, dir: o?.sort?.dir === "desc" ? "desc" : "asc" } };
+}
+
+/** The text on a filter button: "Label" or "Label: bug +1" (the first chosen option, then how many more). */
+export function filterSummary(kind, selected, options) {
+  const name = { assignee: "Assignee", label: "Label", repo: "Repo" }[kind];
+  if (!selected.length) return name;
+  const first = options.find((o) => o.id === selected[0])?.label ?? (selected[0] === NO_LABELS ? "No labels" : selected[0]);
+  return `${name}: ${first}${selected.length > 1 ? ` +${selected.length - 1}` : ""}`;
+}
+
+const MOVE_KEYS = { up: "up", k: "up", down: "down", j: "down", left: "left", h: "left", right: "right", l: "right" };
+
+/**
+ * Moves the selection. `columns` is an array of arrays of card ids (left to right, top to bottom); `sel` the
+ * selected id or null; `key` one of up/down/left/right or k/j/h/l. Up and down stop at the ends; left and right
+ * skip empty columns and keep the row (clamped). Without a (still existing) selection any move picks the first card.
+ */
+export function moveSelection(columns, sel, key) {
+  const dir = MOVE_KEYS[key];
+  if (!dir) return sel;
+  const cols = columns.filter((c) => c.length > 0);
+  if (!cols.length) return null;
+  const at = cols.findIndex((c) => c.includes(sel));
+  if (at < 0) return cols[0][0];
+  const row = cols[at].indexOf(sel);
+  if (dir === "down") return cols[at][Math.min(row + 1, cols[at].length - 1)];
+  if (dir === "up") return cols[at][Math.max(row - 1, 0)];
+  const next = cols[dir === "left" ? Math.max(at - 1, 0) : Math.min(at + 1, cols.length - 1)];
+  return next[Math.min(row, next.length - 1)];
 }

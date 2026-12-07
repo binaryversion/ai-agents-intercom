@@ -334,11 +334,11 @@ export default class Intercom extends View {
     try { setMonoFont(cx.theme().typography.mono); } catch { /* no theme tokens: markdown-view picks a font itself */ }
     const drawer = this.view === "board" && Boolean(this.board.drawer.task); // the issue drawer replaces the list
     if (this.kanban) {
-      return v_flex().id("intercom").size_full().bg(t.surface).text_color(t.foreground).text_size(12)
+      return this.board.keyRoot(v_flex().id("intercom").size_full().bg(t.surface).text_color(t.foreground).text_size(12)
         .child(this.bars())
-        .child(this.board.renderKanban());
+        .child(this.board.renderKanban()));
     }
-    return v_flex().id("intercom").size_full().bg(t.surface).text_color(t.foreground).text_size(12)
+    const root = v_flex().id("intercom").size_full().bg(t.surface).text_color(t.foreground).text_size(12)
       .child(v_flex().flex_shrink_0().border_b_1().border_color(t.border)
         .child(h_flex().h(30).px(10).gap(8).items_center()
           .child(div().font_semibold().child("Intercom"))
@@ -371,6 +371,7 @@ export default class Intercom extends View {
             this.row(w.msg, "w", { note: `${w.msg.to ? `to ${w.msg.to} ` : ""}${w.reason}` }))))
           .child(this.section("r", "RECENT", null, "dim", d.recent.map((m) => this.row(m, "r")))))))
       .when(this.view !== "board", (el) => el.child(this.composer(cx)));
+    return this.view === "board" ? this.board.keyRoot(root) : root;
   }
 
   composer(cx) {

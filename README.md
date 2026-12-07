@@ -37,6 +37,18 @@ Status, a `needs-you` label and a few milestone comments.
   In progress, In review and Done, which follow the card's GitHub Project Status. Backlog cards are not on the kanban;
   approve them from the panel's Board view. Toasts and opening agent tabs come from the side panel, so keep the panel running (it can be collapsed) when working from the kanban tab. The Approve form offers the provider, model and effort lists the server keeps, and the server refuses a value not in them; to add a model, edit `server/src/catalog.ts` and redeploy the server.
   Clicking a card's title opens an issue drawer (a pane on the right of the kanban, or in place of the list in the side panel; Esc or the back button closes it) with the GitHub description, comments and timeline as markdown, the card's actions, and a comment box; it is read from GitHub on demand and refreshed every minute while open.
+  The board header (and the side panel's Board view) has Assignee, Label and Repo filters, each a searchable multi-select with counts (Label also offers No labels), and a Sort menu (board order, updated, created, number, title; ascending or descending, applied within each column); the choices are remembered per login.
+  Keys on the board (kanban tab and side panel Board view; they do nothing while a text box has the keyboard):
+
+  | Key | Does |
+  | --- | --- |
+  | arrows, `j` `k` `h` `l` | move the selection between cards and columns |
+  | Enter, `o` | open the selected card's issue drawer |
+  | Esc | close the drawer, open menu or form |
+  | `/` | focus the text filter |
+  | `g` | open the card on GitHub |
+  | `a`, `s`, `r` | Approve, Start or Reply on the selected card, when it offers it |
+  | `?` | show the key help |
 
 ## Quick tour
 
