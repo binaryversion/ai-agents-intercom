@@ -5,7 +5,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import {
   tableRows, tableSort, matchesFilter, applyFilters, kanbanKey, KANBAN_COLUMNS, TABLE_COLUMNS, TABLE_WIDTH, TABLE_ROW_HEIGHT,
-  agentText, cardLabels, labelStyle, isLightTheme, initials, repoColor, priorityColor, timeAgo,
+  agentText, cardLabels, labelStyle, isLightTheme, initials, repoColor, priorityColor, sinceText,
 } from "./board.js";
 import { themed } from "./card-view.js";
 import { theme } from "herdr";
@@ -108,7 +108,7 @@ function row(view, card) {
     .child(cell(70, text(t, card.priority ?? "", prio ? themed(t, prio) : t.dim)))
     .child(cell(56, text(t, card.size ?? "", t.dim)))
     .child(cell(190, text(t, agentText(card), t.muted)))
-    .child(cell(90, text(t, timeAgo(card.ghUpdatedAt), t.dim)));
+    .child(cell(90, text(t, sinceText(card.ghUpdatedAt), t.dim)));
 }
 
 function headerRow(view) {
