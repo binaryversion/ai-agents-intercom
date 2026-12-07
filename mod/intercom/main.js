@@ -2,7 +2,7 @@
 // Data comes only from the intercom CLI (`ls --json` and `inbox --json` every 5 s); replies, new messages and
 // marking read go through it too.
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
 import { decideToasts, forYouItems, loadSeen, saveSeen, oneLine } from "./seen.js";
 import { BoardView } from "./board-view.js";
 import { agentTarget, herdrKnows, tabName, headerCounts, needsYouCount } from "./board.js";
@@ -192,9 +192,9 @@ export default class Intercom extends View {
 
   newInputs() {
     if (!this.to) {
-      this.to = InputState.new({ value: "" });
-      this.text = InputState.new({ value: "" });
-      this.text.on("submit", (_e, cx) => this.sendNew(cx));
+      this.to = InputState.new({ value: "", placeholder: "all, @login, #task or person:login" });
+      // several lines: Enter adds a line, Send sends
+      this.text = TextareaState.new({ value: "", placeholder: "What do you want to say?", rows: 4 });
     }
     return { to: this.to, text: this.text };
   }
@@ -305,7 +305,7 @@ export default class Intercom extends View {
   section(key, title, count, color, rows) {
     const t = theme();
     const folded = this.folded(`msg:${key}`);
-    return renderGroup({ id: `msg-${key}`, title, count, color: t[color] ?? t.dim, folded, onToggle: (cx) => this.toggleFold(`msg:${key}`, cx), rows });
+    return renderGroup({ id: `msg-${key}`, title, count: count || null, color: t[color] ?? t.dim, folded, onToggle: (cx) => this.toggleFold(`msg:${key}`, cx), rows });
   }
 
   // The error lines above the content, in both layouts.
@@ -368,20 +368,26 @@ export default class Intercom extends View {
 
   composer(cx) {
     const t = theme();
-    const field = (state) => Input.new(state).h(28).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground);
     if (!this.composing) {
       return h_flex().px(10).py(8).flex_shrink_0().border_t_1().border_color(t.border)
         .child(button("new", "New message…", (cx) => { this.composing = true; cx.notify(); }));
     }
-    return v_flex().gap(6).p(10).flex_shrink_0().border_t_1().border_color(t.border)
-      .child(field(this.newInputs().to))
-      .child(field(this.newInputs().text))
+    const label = (text) => div().text_size(11).font_semibold().text_color(t.muted).child(text);
+    const frame = (el) => el.px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground);
+    return v_flex().gap(4).p(10).flex_shrink_0().border_t_1().border_color(t.border)
+      .child(label("To"))
+      .child(frame(Input.new(this.newInputs().to).h(28)))
+      .child(div().text_size(10.5).text_color(t.dim).child("all, @login, #task or person:login"))
+      .child(div().h(4))
+      .child(label("Message"))
+      .child(frame(Textarea.new(this.newInputs().text).h(84).py(6)))
+      .child(div().h(4))
+      .child(label("Kind"))
       .child(h_flex().gap(6).items_center()
         .children(["status", "question", "request"].map((k) =>
           button(`kind-${k}`, k, (cx) => { this.kind = k; cx.notify(); }, { primary: this.kind === k })))
         .child(div().flex_1())
         .child(button("new-cancel", "Cancel", (cx) => { this.composing = false; cx.notify(); }))
-        .child(button("new-send", "Send", (cx) => this.sendNew(cx), { primary: true })))
-      .child(div().text_size(10.5).text_color(t.dim).child("To: all, @login, #task or person:login"));
+        .child(button("new-send", "Send", (cx) => this.sendNew(cx), { primary: true })));
   }
 }

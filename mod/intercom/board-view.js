@@ -332,7 +332,8 @@ export class BoardView {
     const p = this.panel;
     // TO DO keeps its own remembered state (folded by default); a filter opens every group
     const folded = g.key === "todo" ? g.folded : !filtering && p.folded(`board:${g.key}`);
-    const toggle = g.key === "todo" ? (cx) => this.setTodoOpen(!this.todoOpen, cx) : (cx) => p.toggleFold(`board:${g.key}`, cx);
+    // while filtering every group is open, so a click there changes nothing
+    const toggle = filtering ? () => {} : g.key === "todo" ? (cx) => this.setTodoOpen(!this.todoOpen, cx) : (cx) => p.toggleFold(`board:${g.key}`, cx);
     const rows = folded ? [] : g.cards.map((c) => this.card(c));
     if (!folded && g.more > 0) rows.push(div().px(4).text_size(11.5).text_color(t.dim).child(`and ${g.more} more`));
     return renderGroup({ id: `board-${g.key}`, title: g.title, count: g.count, color: themed(t, SECTION_COLORS[g.key]), folded, onToggle: toggle, rows });
@@ -357,13 +358,13 @@ export class BoardView {
     const cols = kanbanColumns(this.cards, { filter, limits: this.limits });
     const backlog = backlogCount(this.cards, filter);
     const filterBox = checking()
-      ? div().w(260).text_size(11.5).text_color(t.dim).child("Filter by # or title")
-      : div().w(260).child(Input.new(this.filterState()).h(28).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground));
+      ? div().w(260).min_w(120).flex_shrink(1).text_size(11.5).text_color(t.dim).child("Filter by # or title")
+      : div().w(260).min_w(120).flex_shrink(1).child(Input.new(this.filterState()).h(28).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground));
     const header = h_flex().px(12).py(8).gap(10).items_center().flex_shrink_0().border_b_1().border_color(t.border)
       .child(div().font_semibold().text_size(13).child("Intercom board"))
       .child(div().text_size(11).text_color(t.dim).child(`${counts.running} running`))
       .when(needs > 0, (el) => el.child(div().px(8).py(1).rounded(10).bg(t.blocked).text_size(11).text_color(t.background).child(`${needs} needs you`)))
-      .when(backlog > 0, (el) => el.child(div().text_size(11).text_color(t.dim).child(`${backlog} in backlog: approve from the side panel`)))
+      .when(backlog > 0, (el) => el.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(`${backlog} in backlog: approve from the side panel`)))
       .child(div().flex_1())
       .when(Boolean(p.login), (el) => el.child(div().text_size(11).text_color(t.dim).child(`as ${p.login}`)))
       .child(filterBox)
