@@ -35,7 +35,7 @@ Status, a `needs-you` label and a few milestone comments.
   The panel's groups (Messages and Board) fold when you click their header; the panel remembers which are folded.
   **Open board** in the panel opens a kanban tab with six columns: NEEDS YOU and RUNNING (agents), then Ready,
   In progress, In review and Done, which follow the card's GitHub Project Status. Backlog cards are not on the kanban;
-  approve them from the panel's Board view. Toasts and opening agent tabs come from the side panel, so keep the panel running (it can be collapsed) when working from the kanban tab.
+  approve them from the panel's Board view. Toasts and opening agent tabs come from the side panel, so keep the panel running (it can be collapsed) when working from the kanban tab. The Approve form offers the provider, model and effort lists the server keeps, and the server refuses a value not in them; to add a model, edit `server/src/catalog.ts` and redeploy the server.
 
 ## Quick tour
 
