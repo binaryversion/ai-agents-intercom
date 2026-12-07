@@ -3,15 +3,17 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { loadSeen, oneLine } from "./seen.js";
-import { groupCards, kanbanColumns, headerCounts, needsYouCount, questionFor, cardActions, boardToastItems, machineChoices, nextBoardSeen, agentTarget, herdrKnows, tabName, spaceChoices, shouldAutoOpen, spaceForCard } from "./board.js";
+import { groupCards, kanbanColumns, backlogCount, headerCounts, needsYouCount, questionFor, cardActions, boardToastItems, machineChoices, nextBoardSeen, agentTarget, herdrKnows, tabName, spaceChoices, shouldAutoOpen, spaceForCard } from "./board.js";
 import { showAgent } from "./show.js";
-import { renderCard, themed } from "./card-view.js";
+import { renderCard, renderGroup, themed } from "./card-view.js";
 import { theme, notify, checking, machines, spaces } from "herdr";
 
 const SEEN_BOARD_KEY = "seenBoard"; // per login: seenBoard:<login>
 const MAX_TOASTS = 3;
 const TARGETS = ["none", "local", "draft-pr", "pr-ready", "merged"];
 const HARNESSES = ["claude-code", "codex"];
+const SECTION_COLORS = { needs_you: "blocked", running: "working", ready: "ansi3", done: "done", todo: "dim" };
+const COLUMN_WIDTH = 300; // kanban columns keep this width; the row scrolls sideways when the tab is narrower
 
 // localStorage read (one argument) or write (two); failures are ignored
 function store(key, value) {
@@ -41,8 +43,7 @@ export class BoardView {
     let open = false;
     try { open = localStorage.getItem("todoOpen") === "1"; } catch { /* ignore */ }
     this.todoOpen = open;
-    this.todoLimit = 30;    // kanban: To do cards shown, +30 per "more"
-    this.doneLimit = 30;
+    this.limits = {};       // kanban: cards shown per column, +30 per "more" (board.js default 30)
   }
 
   // called from the panel's init (InputState.new is refused during render)
@@ -326,16 +327,15 @@ export class BoardView {
 
   card(card) { return renderCard(this, card); }
 
-  section(g) {
+  section(g, filtering) {
     const t = theme();
-    const head = h_flex().px(10).pb(2).gap(8).items_center()
-      .child(div().flex_1().text_size(10.5).font_semibold().text_color(t.dim).child(`${g.title} (${g.count})`))
-      .when(g.key === "todo" && g.folded, (el) => el.child(this.panel.button("todo-show", "Show", (cx) => this.setTodoOpen(true, cx))))
-      .when(g.key === "todo" && !g.folded && this.todoOpen, (el) => el.child(this.panel.button("todo-hide", "Hide", (cx) => this.setTodoOpen(false, cx))));
-    const rows = g.cards.map((c) => div().px(8).pb(6).child(this.card(c)));
-    if (g.more > 0) rows.push(div().px(10).py(4).text_size(11.5).text_color(t.dim).child(`and ${g.more} more`));
-    if (!rows.length && !g.folded) rows.push(div().px(10).py(4).text_size(11.5).text_color(t.dim).child("nothing"));
-    return v_flex().gap(0).pt(8).child(head).children(rows);
+    const p = this.panel;
+    // TO DO keeps its own remembered state (folded by default); a filter opens every group
+    const folded = g.key === "todo" ? g.folded : !filtering && p.folded(`board:${g.key}`);
+    const toggle = g.key === "todo" ? (cx) => this.setTodoOpen(!this.todoOpen, cx) : (cx) => p.toggleFold(`board:${g.key}`, cx);
+    const rows = folded ? [] : g.cards.map((c) => this.card(c));
+    if (!folded && g.more > 0) rows.push(div().px(4).text_size(11.5).text_color(t.dim).child(`and ${g.more} more`));
+    return renderGroup({ id: `board-${g.key}`, title: g.title, count: g.count, color: themed(t, SECTION_COLORS[g.key]), folded, onToggle: toggle, rows });
   }
 
   // Filter box: above the scroll area. Not made while `herdr-app check` runs (no fonts there).
@@ -346,47 +346,56 @@ export class BoardView {
       .child(div().flex_1().child(Input.new(this.filterState()).h(28).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground)));
   }
 
-  // The kanban tab: header, then the five columns side by side (the row scrolls sideways when narrow,
-  // each column scrolls on its own).
+  // The kanban tab: header, then six fixed-width bordered columns side by side (the row scrolls sideways when
+  // the tab is narrower, each column scrolls on its own).
   renderKanban() {
     const t = theme();
     const p = this.panel;
     const counts = headerCounts(this.cards);
     const needs = needsYouCount(this.cards, p.data.needsYou);
     const filter = this.filterInput?.value() ?? "";
-    const cols = kanbanColumns(this.cards, { filter, todoLimit: this.todoLimit, doneLimit: this.doneLimit });
+    const cols = kanbanColumns(this.cards, { filter, limits: this.limits });
+    const backlog = backlogCount(this.cards, filter);
     const filterBox = checking()
-      ? div().flex_1().text_size(11.5).text_color(t.dim).child("Filter by # or title")
-      : div().flex_1().child(Input.new(this.filterState()).h(28).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground));
-    const header = h_flex().px(10).py(6).gap(8).items_center().flex_shrink_0().border_b_1().border_color(t.border)
-      .child(div().font_semibold().child("Intercom"))
-      .child(div().text_size(11).text_color(t.dim).child(`${counts.running}/${counts.total} running`))
+      ? div().w(260).text_size(11.5).text_color(t.dim).child("Filter by # or title")
+      : div().w(260).child(Input.new(this.filterState()).h(28).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground));
+    const header = h_flex().px(12).py(8).gap(10).items_center().flex_shrink_0().border_b_1().border_color(t.border)
+      .child(div().font_semibold().text_size(13).child("Intercom board"))
+      .child(div().text_size(11).text_color(t.dim).child(`${counts.running} running`))
       .when(needs > 0, (el) => el.child(div().px(8).py(1).rounded(10).bg(t.blocked).text_size(11).text_color(t.background).child(`${needs} needs you`)))
+      .when(backlog > 0, (el) => el.child(div().text_size(11).text_color(t.dim).child(`${backlog} in backlog: approve from the side panel`)))
+      .child(div().flex_1())
       .when(Boolean(p.login), (el) => el.child(div().text_size(11).text_color(t.dim).child(`as ${p.login}`)))
       .child(filterBox)
       .child(p.button("kanban-refresh", "↻", (cx) => { this.poll(cx); p.poll(cx); }, { tip: "Refresh" }));
     const column = (c) => {
       const color = themed(t, c.color);
-      const more = c.more > 0 && (c.key === "todo" || c.key === "done")
-        ? p.button(`more-${c.key}`, `+${c.more} more`, (cx) => { if (c.key === "todo") this.todoLimit += 30; else this.doneLimit += 30; cx.notify(); })
+      const more = c.more > 0
+        ? p.button(`more-${c.key}`, `+${c.more} more`, (cx) => { this.limits[c.key] = c.cards.length + 30; cx.notify(); })
         : null;
-      return v_flex().id(`col-${c.key}`).flex_1().min_w(260).min_h(0).gap(6)
-        .child(h_flex().gap(6).items_center().px(2).flex_shrink_0()
-          .child(div().text_size(11).font_semibold().text_color(color).child(c.title))
-          .child(div().text_size(11).text_color(t.dim).child(String(c.count))))
-        .child(v_flex().id(`colscroll-${c.key}`).flex_1().min_h(0).gap(8).overflow_y_scrollbar()
+      const head = v_flex().px(10).pt(8).pb(7).gap(2).flex_shrink_0().border_b_1().border_color(t.border)
+        .child(h_flex().gap(7).items_center()
+          .child(div().w(10).h(10).flex_shrink_0().rounded(5).bg(color))
+          .child(div().text_size(12.5).font_semibold().child(c.title))
+          .child(div().px(7).rounded(8).bg(t.surface).border_1().border_color(t.border).text_size(11).text_color(t.dim).child(String(c.count))))
+        .child(div().text_size(11).text_color(t.dim).child(c.hint));
+      return v_flex().id(`col-${c.key}`).w(COLUMN_WIDTH).flex_shrink_0().min_h(0).rounded(10).border_1().border_color(t.border).bg(t.raised).overflow_hidden()
+        .child(div().h(3).flex_shrink_0().bg(color))
+        .child(head)
+        .child(v_flex().id(`colscroll-${c.key}`).flex_1().min_h(0).gap(8).p(8).overflow_y_scrollbar()
           .children(c.cards.map((card) => this.card(card)))
-          .when(c.cards.length === 0, (el) => el.child(div().px(2).text_size(11.5).text_color(t.dim).child("nothing")))
+          .when(c.cards.length === 0, (el) => el.child(div().px(2).py(4).text_size(11.5).text_color(t.dim).child("nothing")))
           .when(Boolean(more), (el) => el.child(h_flex().child(more))));
     };
-    return v_flex().flex_1().min_h(0).w_full()
+    return v_flex().flex_1().min_h(0).w_full().bg(t.background)
       .child(header)
-      .child(h_flex().id("kanban-columns").flex_1().min_h(0).items_stretch().gap(8).p(8).overflow_x_scrollbar().children(cols.map(column)));
+      .child(h_flex().id("kanban-columns").flex_1().min_h(0).items_stretch().gap(12).p(12).overflow_x_scrollbar().children(cols.map(column)));
   }
 
   render(_cx) {
     const filter = this.filterInput?.value() ?? "";
     const groups = groupCards(this.cards, { filter, todoOpen: this.todoOpen });
-    return v_flex().gap(0).children(groups.map((g) => this.section(g)));
+    const filtering = filter.trim() !== "";
+    return v_flex().gap(0).children(groups.map((g) => this.section(g, filtering)));
   }
 }

@@ -29,18 +29,54 @@ export function groupCards(cards, { filter = "", todoOpen = false, doneLimit = 2
   return out;
 }
 
-// Kanban: key, title, theme color key.
-export const KANBAN_COLUMNS = [["needs_you", "NEEDS YOU", "blocked"], ["running", "RUNNING", "working"], ["ready", "READY", "ansi3"], ["todo", "TO DO", "dim"], ["done", "DONE", "done"]];
+// Kanban: key, title, theme color key, one-line hint. The first two follow intercom; the other four follow the
+// card's GitHub Project Status. Backlog cards (intercom "todo") are not on the kanban: they are approved from the
+// side panel.
+export const KANBAN_COLUMNS = [
+  ["needs_you", "NEEDS YOU", "blocked", "Waiting for your answer"],
+  ["running", "RUNNING", "working", "An agent is working"],
+  ["ready", "Ready", "ansi3", "Approved, not started"],
+  ["in_progress", "In progress", "ansi4", "Started before, no agent now"],
+  ["in_review", "In review", "ansi5", "Waiting for a review"],
+  ["done", "Done", "done", "Finished"],
+];
+const KANBAN_LIMIT = 30; // per column except NEEDS YOU and RUNNING; "+N more" adds 30
 
 const byNumber = (a, b) => a.number - b.number;
 const newestFirst = (a, b) => (a.ghUpdatedAt == null) - (b.ghUpdatedAt == null) || (a.ghUpdatedAt == null ? 0 : a.ghUpdatedAt < b.ghUpdatedAt ? 1 : a.ghUpdatedAt > b.ghUpdatedAt ? -1 : 0);
+const IN_REVIEW_TARGETS = ["draft-pr", "pr-ready"];
 
-export function kanbanColumns(cards, { filter = "", todoLimit = 30, doneLimit = 30 } = {}) {
-  return KANBAN_COLUMNS.map(([key, title, color]) => {
-    const list = cards.filter((c) => c.column === key && matchesFilter(c, filter)).sort(key === "done" ? newestFirst : byNumber);
-    const limit = key === "todo" ? todoLimit : key === "done" ? doneLimit : Infinity;
-    return { key, title, color, count: list.length, cards: list.slice(0, limit), more: Math.max(0, list.length - limit) };
+// The kanban column of a card, or null for a card the kanban does not show (backlog, unknown).
+// A Status not written back yet falls back to what intercom will write (see statusForCard on the server).
+export function kanbanKey(card) {
+  switch (card.column) {
+    case "needs_you":
+    case "running":
+      return card.column;
+    case "ready":
+      return card.status === "In progress" ? "in_progress" : "ready";
+    case "done":
+      if (card.status === "In review") return "in_review";
+      if (card.status === "Done") return "done";
+      return IN_REVIEW_TARGETS.includes(card.doneTarget) ? "in_review" : "done";
+    default:
+      return null;
+  }
+}
+
+// `limits` maps a column key to how many cards it shows (default 30); NEEDS YOU and RUNNING show all.
+export function kanbanColumns(cards, { filter = "", limits = {} } = {}) {
+  return KANBAN_COLUMNS.map(([key, title, color, hint]) => {
+    const newest = key === "done" || key === "in_review";
+    const list = cards.filter((c) => kanbanKey(c) === key && matchesFilter(c, filter)).sort(newest ? newestFirst : byNumber);
+    const limit = key === "needs_you" || key === "running" ? Infinity : (limits[key] ?? KANBAN_LIMIT);
+    return { key, title, color, hint, count: list.length, cards: list.slice(0, limit), more: Math.max(0, list.length - limit) };
   });
+}
+
+// Backlog cards (not on the kanban) that match the filter.
+export function backlogCount(cards, filter = "") {
+  return cards.filter((c) => c.column === "todo" && matchesFilter(c, filter)).length;
 }
 
 export const REPO_COLORS = ["ansi4", "ansi5", "ansi6", "ansi2", "ansi3", "ansi1"];

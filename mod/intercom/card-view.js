@@ -56,3 +56,21 @@ export function renderCard(view, card) {
     .child(div().w(3).flex_shrink_0().bg(stripe))
     .child(body);
 }
+
+// A group in the side panel: a bordered box whose header (arrow, color dot, title, count) folds it.
+// `extra` is an optional element at the right of the header; `rows` are drawn only while open.
+export function renderGroup({ id, title, count = null, color = null, folded = false, onToggle, extra = null, rows, empty = "nothing" }) {
+  const t = theme();
+  const head = h_flex().id(`grp-${id}`).h(30).px(8).gap(6).items_center().cursor_pointer()
+    .hover((s) => s.bg(t.surface))
+    .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); onToggle(cx); })
+    .child(div().w(10).flex_shrink_0().text_size(10).text_color(t.dim).child(folded ? "▸" : "▾"))
+    .child(div().w(8).h(8).flex_shrink_0().rounded(4).bg(color ?? t.dim))
+    .child(div().flex_1().truncate().text_size(11).font_semibold().child(title))
+    .when(count !== null, (el) => el.child(div().flex_shrink_0().px(6).rounded(8).bg(t.surface).text_size(10.5).text_color(t.dim).child(String(count))))
+    .when(Boolean(extra), (el) => el.child(extra));
+  return v_flex().id(`group-${id}`).mx(8).mt(8).rounded(8).border_1().border_color(t.border).bg(t.raised).overflow_hidden()
+    .child(head)
+    .when(!folded, (el) => el.child(v_flex().gap(6).px(6).pb(6)
+      .children(rows.length ? rows : [div().px(4).pb(2).text_size(11.5).text_color(t.dim).child(empty)])));
+}
