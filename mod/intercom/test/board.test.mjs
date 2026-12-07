@@ -727,3 +727,21 @@ assert.equal(syncLine(sy({ lastErrorAt: at(60), lastError: "a\nb" }), NOW).text,
   assert.equal(bad.tip, `sync failed 1 min ago: ${long}`, "the tooltip has the full error");
   assert.ok(bad.text.length < bad.tip.length);
 }
+
+// ---------- Settings view helpers ----------
+{
+  const { SETTINGS, settingStatus, settingToLoad } = await import("../board.js");
+  assert.deepEqual(SETTINGS.map((s) => s.key), ["start_prompt.claude-code", "start_prompt.codex", "maestro_prompt"]);
+  assert.ok(SETTINGS[2].rows > SETTINGS[0].rows && SETTINGS[2].rows > SETTINGS[1].rows); // the Maestro box is taller
+  for (const s of SETTINGS.slice(0, 2)) for (const p of ["{issues}", "{number}", "{repo}", "{title}", "{body}", "{target}"]) assert.ok(s.help.includes(p), `${s.key} help lists ${p}`);
+  assert.equal(settingStatus(null), "");
+  assert.equal(settingStatus({ isDefault: true }), "default");
+  assert.equal(settingStatus({ isDefault: false, updatedBy: "ana", updatedAt: "2026-12-07T10:00:00Z" }), "changed by ana, Dec 7, 2026");
+  const e = { value: "new" };
+  assert.equal(settingToLoad(e, "", undefined), "new");  // the first load fills the box
+  assert.equal(settingToLoad(e, "old", "old"), "new");   // untouched since the last load: refreshed
+  assert.equal(settingToLoad(e, "typed", "old"), null);  // edited and not saved: kept
+  assert.equal(settingToLoad(e, "new", "old"), null);    // already shows it
+  assert.equal(settingToLoad(null, "x", "x"), null);
+  console.log("PASS settings helpers");
+}

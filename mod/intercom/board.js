@@ -724,3 +724,33 @@ export function parseTableSort(raw) {
   if (!TABLE_COLUMNS.some((c) => c[0] === o?.key)) return null;
   return { key: o.key, dir: o.dir === "desc" ? "desc" : "asc" };
 }
+
+// ---------- Settings view (settings-view.js draws it) ----------
+
+const START_PLACEHOLDERS = "Placeholders: {issues} (#42), {number} (42), {repo} (owner/name), {title}, {body} (the issue text), {target} (the done target).";
+
+// The settings the Settings view edits, in order: key, label, help, box rows.
+export const SETTINGS = [
+  { key: "start_prompt.claude-code", label: "Start prompt for Claude Code",
+    help: `The first prompt of an agent a card starts with Claude Code. ${START_PLACEHOLDERS}`, rows: 3 },
+  { key: "start_prompt.codex", label: "Start prompt for Codex",
+    help: `The first prompt of an agent a card starts with Codex. ${START_PLACEHOLDERS}`, rows: 6 },
+  { key: "maestro_prompt", label: "Maestro prompt",
+    help: "The standing instructions of Claude Maestro and Codex Maestro (intercom maestro claude|codex), the conductor of a Herdr Space. Read when a Maestro starts.", rows: 16 },
+];
+
+// "default", or "changed by ana, Dec 7, 2026"; "" while not loaded.
+export function settingStatus(entry) {
+  if (!entry) return "";
+  if (entry.isDefault) return "default";
+  const when = dateText(entry.updatedAt);
+  return `changed by ${entry.updatedBy ?? "someone"}${when ? `, ${when}` : ""}`;
+}
+
+// What a load does to one box: the server's value, unless the person edited the box since the last load (its text
+// differs from what was loaded last). Returns the text to set, or null to leave the box alone.
+export function settingToLoad(entry, boxValue, lastLoaded) {
+  if (!entry || typeof entry.value !== "string") return null;
+  if (lastLoaded !== undefined && lastLoaded !== null && boxValue !== lastLoaded) return null; // unsaved edit
+  return boxValue === entry.value ? null : entry.value;
+}
