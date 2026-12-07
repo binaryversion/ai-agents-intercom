@@ -9,12 +9,15 @@ export type Msg = {
   id: string; short: string; clientId: string | null;
   from: { kind: 'person' | 'agent'; login: string; agentId: string | null; harness: string | null; machine: string | null; machineId: string | null; terminal: string | null; label: string };
   to: string; kind: string; subkind: string | null; body: string; task: string | null; replyTo: string | null;
+  options: string[];
   createdAt: string; closedAt: string | null; closedBy: string | null;
 };
 
-export type SendInput = { clientId?: unknown; to?: unknown; kind?: unknown; subkind?: unknown; body?: unknown; task?: unknown; replyTo?: unknown };
+export type SendInput = { clientId?: unknown; to?: unknown; kind?: unknown; subkind?: unknown; body?: unknown; task?: unknown; replyTo?: unknown; options?: unknown };
 
 export const MAX_BODY = 20000;
+export const MAX_OPTIONS = 10;
+export const MAX_OPTION = 200;
 const KINDS = ['question', 'request', 'status', 'reply'];
 const SUBKINDS: Record<string, string[]> = { request: ['review', 'verify'], status: ['done'], question: [], reply: [] };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -54,6 +57,7 @@ export function toMsg(r: any, defaultRepo: string | null): Msg {
     body: r.body,
     task: r.task ? displayTask(r.task, defaultRepo) : null,
     replyTo: r.reply_to ?? null,
+    options: r.options ?? [],
     createdAt: new Date(r.created_at).toISOString(),
     closedAt: r.closed_at ? new Date(r.closed_at).toISOString() : null,
     closedBy: r.closed_by ?? null,
@@ -63,6 +67,26 @@ export function toMsg(r: any, defaultRepo: string | null): Msg {
 async function loadMsg(c: Queryable, id: string, defaultRepo: string | null): Promise<Msg> {
   const r = await c.query(`${MSG_SELECT} WHERE m.id = $1`, [id]);
   return toMsg(r.rows[0], defaultRepo);
+}
+
+// The proposed answers of a question or request: absent or empty is none (stored as null); otherwise up to
+// MAX_OPTIONS distinct non-empty strings of at most MAX_OPTION characters each, trimmed.
+function parseOptions(raw: unknown, kind: string): string[] | null {
+  const bad = (m: string) => new HttpError(400, 'bad_request', m);
+  if (raw == null) return null;
+  if (!Array.isArray(raw)) throw bad('options must be an array of strings');
+  if (raw.length === 0) return null;
+  if (kind !== 'question' && kind !== 'request') throw bad('only a question or a request takes options');
+  if (raw.length > MAX_OPTIONS) throw bad(`at most ${MAX_OPTIONS} options`);
+  const out: string[] = [];
+  for (const o of raw) {
+    if (typeof o !== 'string' || !o.trim()) throw bad('each option must be a non-empty string');
+    const v = o.trim();
+    if (v.length > MAX_OPTION) throw bad(`an option is too long (max ${MAX_OPTION} characters)`);
+    if (out.includes(v)) throw bad(`option "${v}" is given twice`);
+    out.push(v);
+  }
+  return out;
 }
 
 type Delivery = { login?: string; agentId?: string | null; task?: string | null };
@@ -98,6 +122,7 @@ export async function sendMessage(
     replyTo = input.replyTo.toLowerCase();
   }
   if (kind === 'reply' && !replyTo) throw bad('a reply requires replyTo');
+  const options = parseOptions(input.options, kind);
   let explicitTask: string | null = null;
   if (typeof input.task === 'string' && input.task.trim()) explicitTask = normalizeTask(input.task, defaultRepo);
   // A blank `to` is never a recipient. Leaving `to` out is only for replies (routed back to the asker) and for an
@@ -185,10 +210,10 @@ export async function sendMessage(
 
     const id = randomUUID();
     const ins = await c.query(
-      `INSERT INTO messages(id, client_id, sender_login, sender_agent_id, to_addr, kind, subkind, body, task, reply_to)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+      `INSERT INTO messages(id, client_id, sender_login, sender_agent_id, to_addr, kind, subkind, body, task, reply_to, options)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
        ON CONFLICT ON CONSTRAINT messages_sender_client_uniq DO NOTHING RETURNING id`,
-      [id, clientId, auth.login, senderAgentId, to, kind, subkind, body, task, replyTo],
+      [id, clientId, auth.login, senderAgentId, to, kind, subkind, body, task, replyTo, options],
     );
     if (ins.rowCount === 0) {
       const ex = await c.query(

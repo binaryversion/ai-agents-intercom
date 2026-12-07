@@ -310,3 +310,60 @@ test('GET /messages/<prefix> shared by two messages is 409; a longer prefix reso
   assert.equal((await api('/messages/abcd0', {}, bob)).status, 200);
   assert.equal((await api('/messages/abcd2', {}, bob)).status, 404);
 });
+
+test('a question carries its options: stored trimmed, returned by POST, GET, overview and inbox', async () => {
+  const ag = await regAgent(ana, '#142', 't7');
+  const r = await send(ag.token, { kind: 'question', body: 'which db?', options: [' Postgres ', 'SQLite'] });
+  assert.equal(r.status, 201);
+  const m = (await r.json()) as any;
+  assert.deepEqual(m.options, ['Postgres', 'SQLite']);
+  const got = (await (await api(`/messages/${m.short}`, {}, ana)).json()) as any;
+  assert.deepEqual(got.options, ['Postgres', 'SQLite']);
+  const ov = (await (await api('/overview', {}, ana)).json()) as any;
+  assert.deepEqual(ov.needsYou.find((x: any) => x.id === m.id).options, ['Postgres', 'SQLite']);
+  const ib = (await (await api('/inbox', {}, ana)).json()) as any;
+  assert.deepEqual(ib.items.find((i: any) => i.msg.id === m.id).msg.options, ['Postgres', 'SQLite']);
+  // a request takes options too
+  const rq = (await (await send(ag.token, { kind: 'request', subkind: 'verify', body: 'ok?', options: ['Yes', 'No'] })).json()) as any;
+  assert.deepEqual(rq.options, ['Yes', 'No']);
+});
+
+test('a message without options has an empty list; an empty list is none', async () => {
+  const ag = await regAgent(ana, '#142', 't7');
+  const a = (await (await send(ag.token, { kind: 'question', body: 'q1' })).json()) as any;
+  assert.deepEqual(a.options, []);
+  const b = (await (await send(ag.token, { kind: 'question', body: 'q2', options: [] })).json()) as any;
+  assert.deepEqual(b.options, []);
+  assert.equal((await t.db.query('SELECT options FROM messages WHERE id = $1', [b.id])).rows[0].options, null);
+  const s = (await (await send(ag.token, { kind: 'status', body: 'hi' })).json()) as any;
+  assert.deepEqual(s.options, []);
+});
+
+test('options validation', async () => {
+  const ag = await regAgent(ana, '#142', 't7');
+  const bad = async (body: Record<string, unknown>, re: RegExp) => {
+    const r = await send(ag.token, { kind: 'question', body: 'q', ...body });
+    assert.equal(r.status, 400, JSON.stringify(body));
+    assert.match(((await r.json()) as any).error.message, re);
+  };
+  await bad({ options: 'A' }, /array/);
+  await bad({ options: ['A', ''] }, /non-empty/);
+  await bad({ options: ['A', '   '] }, /non-empty/);
+  await bad({ options: ['A', 3] }, /non-empty string/);
+  await bad({ options: Array.from({ length: 11 }, (_, i) => `o${i}`) }, /at most 10/);
+  await bad({ options: ['x'.repeat(201)] }, /too long/);
+  await bad({ options: ['A', ' A'] }, /twice/);
+  await bad({ kind: 'status', options: ['A'] }, /question or a request/);
+  const ok = await send(ag.token, { kind: 'question', body: 'q', options: Array.from({ length: 10 }, (_, i) => 'x'.repeat(199) + i) });
+  assert.equal(ok.status, 201);
+});
+
+test('a reply to a question with options closes it like any reply', async () => {
+  const ag = await regAgent(ana, '#142', 't7');
+  const q = (await (await send(ag.token, { kind: 'question', body: 'which db?', options: ['Postgres', 'SQLite'] })).json()) as any;
+  const r = await send(ana, { kind: 'reply', replyTo: q.id, body: 'Postgres' });
+  assert.equal(r.status, 201);
+  const got = (await (await api(`/messages/${q.short}`, {}, ana)).json()) as any;
+  assert.ok(got.closedAt);
+  assert.equal(got.closedBy, 'ana');
+});
