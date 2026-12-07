@@ -3,7 +3,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { loadSeen, oneLine } from "./seen.js";
-import { groupCards, kanbanColumns, backlogCount, headerCounts, needsYouCount, questionFor, cardActions, boardToastItems, machineChoices, nextBoardSeen, agentTarget, herdrKnows, tabName, spaceChoices, shouldAutoOpen, spaceForCard, providerOf, modelChoices, effortChoices, fixChoice } from "./board.js";
+import { groupCards, kanbanColumns, backlogCount, headerCounts, needsYouCount, questionFor, cardActions, boardToastItems, machineChoices, nextBoardSeen, agentTarget, herdrKnows, tabName, spaceChoices, shouldAutoOpen, spaceForCard, providerOf, modelChoices, effortChoices, fixChoice, syncLine } from "./board.js";
 import { showAgent } from "./show.js";
 import { renderCard, renderGroup, themed } from "./card-view.js";
 import { IssueDrawer } from "./issue-view.js";
@@ -17,6 +17,7 @@ const MAX_TOASTS = 3;
 const TARGETS = ["none", "local", "draft-pr", "pr-ready", "merged"];
 const HARNESSES = ["claude-code", "codex"]; // only without a server catalog (older server)
 const SECTION_COLORS = { needs_you: "blocked", running: "working", ready: "ansi3", done: "done", todo: "dim" };
+const FETCH_RECHECK_MS = 3000; // after Fetch now: the server polls GitHub in the background, so look again after this
 const COLUMN_WIDTH = 300; // kanban columns keep this width; the row scrolls sideways when the tab is narrower
 
 // localStorage read (one argument) or write (two); failures are ignored
@@ -34,6 +35,8 @@ export class BoardView {
     this.cards = [];
     this.catalog = null;    // provider / model / effort lists from the server; null on an older server
     this.machines = [];
+    this.sync = null;       // the board reply's sync block; null on an older server
+    this.fetching = false;  // Fetch now is running
     this.filterInput = null; // made by makeInputs() from the panel's init
     this.busy = false;
     this.again = false;     // a poll was asked for while one ran
@@ -116,6 +119,7 @@ export class BoardView {
     this.machines = data.machines ?? [];
     this.catalog = Array.isArray(data.catalog) ? data.catalog : null;
     this.drawer.prune(this.cards);
+    this.sync = data.sync ?? null;
     this.pruneForm();
     this.toast();
     this.autoOpen(cx);
@@ -195,6 +199,45 @@ export class BoardView {
       } finally { this.busy = false; }
       cx.notify();
     });
+  }
+
+  // "synced 2 min ago" / "sync failed 1 min ago: <error>"; null when sync is not configured on the server.
+  syncText() {
+    const line = syncLine(this.sync);
+    if (!line) return null;
+    const t = theme();
+    return div().min_w(0).truncate().text_size(11).text_color(line.failed ? t.ansi3 : t.dim).child(line.text);
+  }
+
+  // ↻ Fetch now: asks the server to poll GitHub at once, then looks at the board again after a few seconds.
+  fetchButton() {
+    if (!syncLine(this.sync)) return null;
+    return this.panel.button("fetch-now", "↻ Fetch now", (cx) => this.fetchNow(cx), { tip: "Ask the server to fetch from GitHub now" });
+  }
+
+  fetchNow(cx) {
+    if (this.fetching) return;
+    this.fetching = true;
+    this.actionError = null;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await this.panel.cli(["sync", ...this.panel.asArgs()]);
+        if (!r.ok) { this.actionError = `fetch failed: ${r.err}`; return; }
+        await cx.sleep(FETCH_RECHECK_MS);
+      } finally { this.fetching = false; }
+      try { cx.notify(); } catch { /* the view was reloaded meanwhile */ }
+      this.poll(cx);
+      this.panel.poll(cx);
+    });
+  }
+
+  // The side panel's row under the view switch: sync text and Fetch now; null when sync is not configured.
+  syncRow() {
+    const text = this.syncText();
+    if (!text) return null;
+    return h_flex().h(26).px(10).gap(8).items_center().flex_shrink_0()
+      .child(div().flex_1().min_w(0).child(text))
+      .child(this.fetchButton());
   }
 
   // Runs a CLI action for a card (one at a time per card); then polls both views at once (nothing is
@@ -485,6 +528,8 @@ export class BoardView {
     const cols = kanbanColumns(shown, { filter, limits: this.limits, sort: this.sort });
     const backlog = backlogCount(shown, filter);
     const onBoard = this.cards.filter((c) => kanbanKey(c) !== null); // option counts: the cards the columns can show
+    const syncText = this.syncText();
+    const fetchButton = this.fetchButton();
     const filterBox = checking()
       ? div().w(260).min_w(120).flex_shrink(1).text_size(11.5).text_color(t.dim).child("Filter by # or title")
       : div().w(260).min_w(120).flex_shrink(1).child(Input.new(this.filterState()).h(28).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground));
@@ -494,11 +539,13 @@ export class BoardView {
       .when(needs > 0, (el) => el.child(div().px(8).py(1).rounded(10).bg(t.blocked).text_size(11).text_color(t.background).child(`${needs} needs you`)))
       .when(backlog > 0, (el) => el.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(`${backlog} in backlog: approve from the side panel`)))
       .child(div().flex_1())
+      .when(Boolean(syncText), (el) => el.child(syncText))
       .when(Boolean(p.login), (el) => el.child(div().text_size(11).text_color(t.dim).child(`as ${p.login}`)))
       .child(filterBox)
       .child(h_flex().gap(6).items_center().flex_shrink_0().child(filterButtons(this, onBoard)))
       .child(p.button("kanban-help", "?", (cx) => { this.help = !this.help; cx.notify(); }, { tip: "Keys" }))
-      .child(p.button("kanban-refresh", "↻", (cx) => { this.poll(cx); p.poll(cx); }, { tip: "Refresh" }));
+      .child(p.button("kanban-refresh", "↻", (cx) => { this.poll(cx); p.poll(cx); }, { tip: "Refresh" }))
+      .when(Boolean(fetchButton), (el) => el.child(fetchButton));
     const column = (c) => {
       const color = themed(t, c.color);
       const more = c.more > 0

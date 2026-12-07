@@ -119,6 +119,8 @@ Things to know when sync is on:
   `INTERCOM_SYNC_POLL_SECONDS`, costs proportionally more. The item query also reads each issue's labels (no extra request). Label colours cost one more
   request per repo when it is first seen, then at most one every 10 minutes per repo, or sooner when an issue carries a label
   the repo had not shown yet. A repo that cannot be read is not tried again for 10 minutes. The server backs off on its own when GitHub limits it.
+- **Fetch now.** The kanban header shows when GitHub was last synced, and its **↻ Fetch now** button (or `intercom sync`)
+  makes the server poll at once instead of waiting for the next poll; the server allows one such poll every 10 s.
 - **The issue text is untrusted input to an agent.** A card's first prompt contains the issue title and body; anyone who
   can edit the issue can steer the agent. Only connect projects whose writers you trust.
 - **Editing a body from the panel** is refused with a conflict when the issue changed on GitHub since you opened it. That
