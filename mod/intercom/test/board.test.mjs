@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor, spaceChoices, resolveSpace, shouldAutoOpen, spaceForCard, KANBAN_COLUMNS, kanbanColumns, kanbanKey, backlogCount, REPO_COLORS, repoColor, metaLine, statusLines, targetTag, priorityColor, headerCounts, needsYouCount, providerOf, modelChoices, effortChoices, fixChoice, cardLabels, labelStyle, luminance, contrast, isLightTheme, timeAgo, dateText, initials, statePill, columnTitle, eventRow, pendingComments, propertyRows, agoText, syncLine, tableRows, tableSort, parseTableSort, agentText, TABLE_COLUMNS, sortChoices } from "../board.js";
+import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor, spaceChoices, resolveSpace, shouldAutoOpen, spaceForCard, KANBAN_COLUMNS, kanbanColumns, kanbanKey, backlogCount, REPO_COLORS, repoColor, metaLine, statusLines, targetTag, priorityColor, headerCounts, needsYouCount, providerOf, modelChoices, effortChoices, fixChoice, cardLabels, labelStyle, luminance, contrast, isLightTheme, timeAgo, dateText, initials, statePill, columnTitle, eventRow, pendingComments, propertyRows, agoText, syncLine, tableRows, tableSort, parseTableSort, agentText, TABLE_COLUMNS, sortChoices, statusParts } from "../board.js";
 
 const card = (o = {}) => ({ task: `#${o.number ?? 1}`, repo: "o/r", number: 1, title: "A title", url: "https://github.com/o/r/issues/1", column: "todo", doneTarget: "pr", harness: "claude", model: null, machine: null, terminal: null, warning: null, job: null, ghUpdatedAt: null, ...o });
 
@@ -708,4 +708,22 @@ assert.equal(syncLine(sy({ lastErrorAt: at(60), lastError: "a\nb" }), NOW).text,
   assert.equal(agentText(card({ agentId: "a", harness: "claude-code", model: "opus" })), "claude-code · opus");
   assert.equal(agentText(card({ machine: { id: "m", name: "box" }, terminal: "t1", harness: "", model: null })), "box / t1");
   assert.ok(sortChoices([card({ ghCreatedAt: "2024-01-01T00:00:00Z" })]).some((s) => s[0] === "created"), "Created is offered once cards carry ghCreatedAt");
+}
+
+// status line (#142)
+{
+  const keys = (o) => statusParts({ ...o, now: NOW }).map((p) => p.key);
+  assert.deepEqual(statusParts({ running: 0, now: NOW }), [{ key: "running", text: "0 running", tone: "dim", tip: "" }]);
+  assert.deepEqual(keys({ running: 1, needs: 2, backlog: 3, sync: sy({ lastOkAt: at(120) }), login: "me" }), ["running", "needs", "backlog", "sync", "login"]);
+  const full = statusParts({ running: 1, needs: 2, backlog: 182, sync: sy({ lastOkAt: at(120) }), login: "jmartins", now: NOW });
+  assert.deepEqual(full[1], { key: "needs", text: "2 needs you", tone: "blocked", tip: "" });
+  assert.deepEqual(full[2], { key: "backlog", text: "182 in backlog", tone: "dim", tip: "approve from the side panel" });
+  assert.deepEqual(full[3], { key: "sync", text: "synced 2 min ago", tone: "dim", tip: "" });
+  assert.deepEqual(full[4], { key: "login", text: "as jmartins", tone: "dim", tip: "jmartins" });
+  assert.deepEqual(keys({ running: 0, sync: { configured: false } }), ["running"], "sync off: no sync piece");
+  const long = "x".repeat(200);
+  const bad = statusParts({ running: 0, sync: sy({ lastErrorAt: at(60), lastError: long }), now: NOW })[1];
+  assert.equal(bad.tone, "blocked");
+  assert.equal(bad.tip, `sync failed 1 min ago: ${long}`, "the tooltip has the full error");
+  assert.ok(bad.text.length < bad.tip.length);
 }

@@ -641,6 +641,24 @@ export function syncLine(sync, now = Date.now(), maxError = 80) {
   return { text: "not synced yet", failed: false };
 }
 
+/**
+ * The board header's status line, in order: [{key, text, tone, tip}]. tone is "dim" or "blocked"; tip is "" when there is none.
+ * "running" always shows; "needs" and "backlog" only above 0; "sync" only when sync is configured (a failure is
+ * blocked-toned, with the full error as tip); "login" only when known.
+ */
+export function statusParts({ running = 0, needs = 0, backlog = 0, sync = null, login = "", now = Date.now() } = {}) {
+  const parts = [{ key: "running", text: `${running} running`, tone: "dim", tip: "" }];
+  if (needs > 0) parts.push({ key: "needs", text: `${needs} needs you`, tone: "blocked", tip: "" });
+  if (backlog > 0) parts.push({ key: "backlog", text: `${backlog} in backlog`, tone: "dim", tip: "approve from the side panel" });
+  const line = syncLine(sync, now);
+  if (line) {
+    const full = line.failed ? syncLine(sync, now, Infinity).text : "";
+    parts.push({ key: "sync", text: line.text, tone: line.failed ? "blocked" : "dim", tip: full });
+  }
+  if (login) parts.push({ key: "login", text: `as ${login}`, tone: "dim", tip: login });
+  return parts;
+}
+
 // ---------- table view (#119) ----------
 
 // Table columns: [sort key, title, width in px]. Every column sorts. The first (the # key) is "number".
