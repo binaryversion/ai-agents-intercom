@@ -4,9 +4,10 @@ import { HttpError, type Auth } from './http.ts';
 import { issueToken } from './auth.ts';
 import { onAgentRegistered, onAgentsGone } from './cards.ts';
 import { ensureTask, type Queryable } from './tasks.ts';
+import { HARNESS_IDS } from './catalog.ts';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-export const HARNESSES = ['claude-code', 'codex'];
+export const HARNESSES = HARNESS_IDS;
 
 // Unbound pending task deliveries (agent and person both NULL), each with the agent it should go to: the oldest
 // active agent on its task that did not send the message (NULL when there is none).

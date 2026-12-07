@@ -1,5 +1,5 @@
-import { HARNESS_IDS, checkChoice } from './catalog.ts';
 import { randomUUID } from 'node:crypto';
+import { HARNESS_IDS, checkChoice } from './catalog.ts';
 import type { Db } from './db.ts';
 import type { Config } from './config.ts';
 import { HttpError, type Auth } from './http.ts';
@@ -10,7 +10,6 @@ import { enqueueStatus, enqueueLabel, enqueueBody, setComment, appendComment } f
 export const ONLINE_MINUTES = 3;
 export const JOB_TIMEOUT_MINUTES = 10;
 const DONE_TARGETS = ['none', 'local', 'draft-pr', 'pr-ready', 'merged'];
-const HARNESSES = HARNESS_IDS;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LABEL = 'needs-you';
 
@@ -112,7 +111,7 @@ export async function approveCard(
   defaultRepo: string | null = null,
 ): Promise<Card> {
   if (opts.doneTarget !== undefined && !DONE_TARGETS.includes(opts.doneTarget as string)) throw new HttpError(400, 'bad_request', `doneTarget must be one of ${DONE_TARGETS.join(', ')}`);
-  if (opts.harness !== undefined && !HARNESSES.includes(opts.harness as string)) throw new HttpError(400, 'bad_request', `harness must be one of ${HARNESSES.join(', ')}`);
+  if (opts.harness !== undefined && !HARNESS_IDS.includes(opts.harness as string)) throw new HttpError(400, 'bad_request', `harness must be one of ${HARNESS_IDS.join(', ')}`);
   const model = optString(opts.model, 'model');
   const effort = optString(opts.effort, 'effort');
   return db.tx(async (c) => {

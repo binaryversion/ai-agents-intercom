@@ -215,7 +215,7 @@ export class BoardView {
       i.model.set_value(card.model ?? "");
       i.effort.set_value(card.effort ?? "");
       this.form = { type: "approve", key, card, target: card.doneTarget ?? "none", harness: card.harness ?? "claude-code",
-        model0: card.model ?? "", effort0: card.effort ?? "",
+        harness0: card.harness ?? "claude-code", model0: card.model ?? "", effort0: card.effort ?? "",
         // catalog drop-downs: the chosen values (null = Default) and the one open list ("harness"|"model"|"effort")
         sel: { harness: card.harness ?? "claude-code", model: card.model || null, effort: card.effort || null }, open: null };
     }
@@ -249,7 +249,9 @@ export class BoardView {
     const harness = useCatalog ? f.sel.harness : f.harness;
     this.form = null;
     // a changed value is sent even when empty: that clears it on the card
-    this.act("approve", ["approve", ...this.panel.asArgs(), "--target", f.target, "--harness", harness,
+    // only changed values are sent: the server checks them against the catalog, and a card holding a value the
+    // catalog no longer has can still be re-approved for its target
+    this.act("approve", ["approve", ...this.panel.asArgs(), "--target", f.target, ...(harness !== f.harness0 ? ["--harness", harness] : []),
       ...(model !== f.model0 ? ["--model", model] : []), ...(effort !== f.effort0 ? ["--effort", effort] : []),
       "--", f.card.task], f.card.task, cx);
     cx.notify();
@@ -317,7 +319,7 @@ export class BoardView {
     const open = f.open === key;
     const trigger = h_flex().id(`dd-${key}-${card.task}`).gap(6).px(8).h(28).items_center().rounded(6).border_1().border_color(t.input).bg(t.background)
       .cursor_pointer().on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); f.open = open ? null : key; cx.notify(); })
-      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(`${label}: ${value}`))
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(value))
       .child(div().text_size(11).text_color(t.dim).child(open ? "▴" : "▾"));
     return v_flex().gap(2)
       .child(trigger)
@@ -351,7 +353,8 @@ export class BoardView {
     const sel = f.sel;
     const apply = (changed, patch) => { f.sel = fixChoice(cat, { ...f.sel, ...patch }, changed); };
     const provider = providerOf(cat, sel.harness);
-    const models = modelChoices(cat, sel.harness, f.card.model || null);
+    // the card's own model is offered as "(not in list)" only under its own provider
+    const models = modelChoices(cat, sel.harness, sel.harness === f.card.harness ? f.card.model || null : null);
     const efforts = effortChoices(cat, sel.harness, sel.model);
     const modelLabel = models.find((m) => m.id === sel.model)?.label ?? sel.model ?? "Default";
     return v_flex().gap(6).pt(4)

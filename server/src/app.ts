@@ -1,5 +1,5 @@
-import { CATALOG } from './catalog.ts';
 import http from 'node:http';
+import { CATALOG } from './catalog.ts';
 import type { Config } from './config.ts';
 import { createDb, type Db } from './db.ts';
 import { Router, HttpError, requireAuth } from './http.ts';
