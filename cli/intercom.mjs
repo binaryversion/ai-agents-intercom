@@ -527,7 +527,7 @@ cmd('issue', async ({ pos, flags }) => {
 });
 
 cmd('comment', async ({ pos, flags }) => {
-  const usage = 'usage: intercom comment <task> <text> | intercom comment <task> --file <path> | intercom comment <task> - (reads stdin) [--client-id id]';
+  const usage = 'usage: intercom comment <task> <text> | intercom comment <task> --file <path> | intercom comment <task> - (reads stdin) [--client-id id]\n(the same --client-id again edits that comment instead of adding another)';
   if (pos.length < 1) throw new CliError(usage);
   let text;
   if (flags.file) {

@@ -41,31 +41,38 @@ function bracketPairs(s) {
   return pairs;
 }
 
-// `(url "title")` at s[i] === "(": { url, end } with end just after the `)`, or null.
+const MAX_TARGET = 512;  // a link target longer than this is not one (and scanning it would be quadratic)
+const skipSpaces = (s, j) => { for (let k = 0; k < 256 && s[j] === " "; k++) j++; return j; };
+
+// `(url "title")` at s[i] === "(": { url, end } with end just after the `)`, or null. Looks at most MAX_TARGET
+// characters ahead, so a text full of `[a](` costs a bounded amount per bracket.
 function linkTarget(s, i) {
   if (s[i] !== "(") return null;
-  let j = i + 1;
-  while (s[j] === " ") j++;
+  let j = skipSpaces(s, i + 1);
   let url = "";
   if (s[j] === "<") {
-    const e = s.indexOf(">", j);
+    const e = s.slice(j, j + MAX_TARGET).indexOf(">");
     if (e < 0) return null;
-    url = s.slice(j + 1, e);
-    j = e + 1;
+    url = s.slice(j + 1, j + e);
+    j = j + e + 1;
   } else {
     let depth = 0;
     const start = j;
-    for (; j < s.length; j++) {
+    for (; j < s.length && j - start < MAX_TARGET; j++) {
       const c = s[j];
       if (c === "\\") { j++; continue; }
-      if (/\s/.test(c)) break;
+      if (c <= " " || c === "\u00a0") break; // whitespace (a char code compare: this loop is the hot one)
       if (c === "(") depth++;
       else if (c === ")") { if (depth === 0) break; depth--; }
     }
     url = s.slice(start, j);
   }
-  while (s[j] === " ") j++;
-  if (s[j] === '"' || s[j] === "'") { const e = s.indexOf(s[j], j + 1); if (e < 0) return null; j = e + 1; while (s[j] === " ") j++; }
+  j = skipSpaces(s, j);
+  if (s[j] === '"' || s[j] === "'") {
+    const e = s.slice(j + 1, j + MAX_TARGET).indexOf(s[j]);
+    if (e < 0) return null;
+    j = skipSpaces(s, j + e + 2);
+  }
   return s[j] === ")" ? { url, end: j + 1 } : null;
 }
 
@@ -80,8 +87,11 @@ function closeRun(s, from, d, state) {
       // `*a**b*`: a longer run of the same character belongs to something else
       if (d.length === 1 && s[j + 1] === d && s[j - 1] !== d) { j++; continue; }
       // `**a *b***`: of a run of three, the last two close the strong, the first closes what is inside
-      if (d.length === 2 && s[j + 2] === d[0]) { let n = 2; while (s[j + n] === d[0]) n++; return j + n - 2; }
-      return j;
+      let k = j;
+      if (d.length === 2 && s[j + 2] === d[0]) { let n = 2; while (s[j + n] === d[0]) n++; k = j + n - 2; }
+      // `_` only closes at a word edge
+      if (d[0] === "_" && isAlnum(s[k + d.length])) continue;
+      return k;
     }
   }
   state.none[d] = Math.min(state.none[d] ?? Infinity, from);

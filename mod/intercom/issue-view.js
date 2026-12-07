@@ -8,7 +8,7 @@ import { oneLine } from "./seen.js";
 import { REPO_COLORS, timeAgo, dateText, initials, statePill, labelColors, columnTitle, eventRow, pendingComments, propertyRows } from "./board.js";
 import { cardButtons, themed } from "./card-view.js";
 import { renderMarkdown, renderInline } from "./markdown-view.js";
-import { theme, checking, exec, appHome, writeTextFile } from "herdr";
+import { theme, checking, exec, writeTextFile } from "herdr";
 
 export const DRAWER_WIDTH = 480;
 export const REFRESH_MS = 45000; // shorter than the server's 60 s cache, so every refresh sees something new
@@ -146,18 +146,20 @@ export class IssueDrawer {
     const id = this.tries?.text === text ? this.tries.id : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
     this.tries = { text, id };
     cx.spawn(async (cx) => {
-      let file = null;
+      let dir = null;
       let r;
       try {
-        const made = await exec("sh", ["-c", 'mktemp "${TMPDIR:-/tmp}/intercom-comment.XXXXXX"']);
-        file = made.stdout.trim().split("\n")[0];
-        if (made.code !== 0 || !file) throw new Error("cannot make a temporary file");
-        await writeTextFile(file, text, "");
+        // a private directory (mode 0700) holds the file: writeTextFile may replace a file with one of default mode
+        const made = await exec("sh", ["-c", 'mktemp -d "${TMPDIR:-/tmp}/intercom-comment.XXXXXX"']);
+        dir = made.stdout.trim().split("\n")[0];
+        if (made.code !== 0 || !dir) throw new Error("cannot make a temporary directory");
+        const file = `${dir}/comment.txt`;
+        await writeTextFile(file, text, null);
         r = await this.p.cli(["comment", ...this.p.asArgs(), "--client-id", id, "--file", file, "--", task]);
       } catch (e) {
         r = { ok: false, err: oneLine(e?.message ?? e, 300) };
       } finally {
-        if (file) { try { await exec("rm", ["-f", file]); } catch { /* a temp file is left behind */ } }
+        if (dir) { try { await exec("rm", ["-rf", dir]); } catch { /* a temp directory is left behind */ } }
       }
       this.sending = false;
       if (r.ok) {
@@ -311,10 +313,16 @@ export class IssueDrawer {
     if (from > 0) {
       scroll = scroll.child(h_flex().px(4).child(this.p.button("issue-earlier", `Show ${from} earlier`, (cx) => { this.showAll = true; cx.notify(); })));
     }
-    for (let i = from; i < all.length; i++) {
+    const seen = new Map();
+    for (let i = 0; i < all.length; i++) {
       const e = all[i];
+      // "Show more" state is kept by the entry (time, author, and which of equal ones), not by its place in the list
+      const id = `${e.at}|${e.actor}`;
+      const nth = seen.get(id) ?? 0;
+      seen.set(id, nth + 1);
+      if (i < from) continue;
       scroll = e.kind === "comment"
-        ? scroll.child(this.box(e.actor, "commented", e.at, this.markdown(`c${i}`, e.body, repo)))
+        ? scroll.child(this.box(e.actor, "commented", e.at, this.markdown(`c|${id}|${nth}`, e.body, repo)))
         : scroll.child(this.eventLine(e, repo));
     }
     for (const c of this.pending) {

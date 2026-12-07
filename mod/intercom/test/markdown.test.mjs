@@ -145,7 +145,7 @@ assert.deepEqual(kinds(parseMarkdown(body)), ["heading", "paragraph", "code", "l
 {
   const hostile = {
     "*a ": "*a ", "_a ": "_a ", "~~a ": "~~a ", "[": "[", "**a ": "**a ", "[a ": "[a ", "a.a.a.": "a.", "`a ": "`a ", "``a ": "``a ", "<img ": "<img ",
-    "http://": "http://", "http://a)": "http://a)", "@a-": "@a-", "#1 ": "#1 ", "<!-- ": "<!-- ", "![": "![", "[a](": "[a](b ", "a/b#": "a/b#", "\\": "\\", "<a ": "<a ",
+    "http://": "http://", "http://a)": "http://a)", "@a-": "@a-", "#1 ": "#1 ", "<!-- ": "<!-- ", "![": "![", "[a](": "[a](b ", "a/b#": "a/b#", "[a](": "[a](", "![a](": "![a](", "[a]( ": "[a]( ", "[a](<": "[a](<", '[a]("': '[a]("', "\\": "\\", "<a ": "<a ",
     "# a #": "# ", "> ": "> a\n", "- ": "- a\n", "1. ": "1. a\n", "| a |": "| a |\n", "---": "---\n", "``` ": "```\n", "spaces": " ", "a\n": "a\n\n",
   };
   for (const [name, unit] of Object.entries(hostile)) {
@@ -155,6 +155,12 @@ assert.deepEqual(kinds(parseMarkdown(body)), ["heading", "paragraph", "code", "l
     const ms = performance.now() - t0;
     assert.ok(ms < 200, `${JSON.stringify(name)} took ${Math.round(ms)} ms`);
   }
+  // a closer that is rejected (`_` followed by a letter) is remembered too
+  for (const text of ["_a ".repeat(20000) + "b_c", "*a ".repeat(20000) + "*", "~~a ~".repeat(10000), "_a_b ".repeat(10000)]) {
+    const t0 = performance.now();
+    parseMarkdown(text);
+    assert.ok(performance.now() - t0 < 200, `${text.slice(0, 8)} took ${Math.round(performance.now() - t0)} ms`);
+  }
   const tail = (u) => u.repeat(25000) + "x";
   for (const u of [" ", ".!", ")", "#", "-", "`", "="]) {
     const t0 = performance.now();
@@ -162,5 +168,10 @@ assert.deepEqual(kinds(parseMarkdown(body)), ["heading", "paragraph", "code", "l
     assert.ok(performance.now() - t0 < 200, `tail ${JSON.stringify(u)} took ${Math.round(performance.now() - t0)} ms`);
   }
 }
+
+// an emphasis closer in the middle of a word is still not a closer, and a long target is not a link
+assert.deepEqual(parseInline("_a_b c_"), [{ t: "em", children: [T("a_b c")] }]);
+assert.equal(parseInline("[a](" + "x".repeat(600) + ")").some((n) => n.t === "link"), false);
+assert.equal(parseInline("[a](" + "x".repeat(100) + ")").some((n) => n.t === "link"), true);
 
 console.log("markdown ok");

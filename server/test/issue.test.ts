@@ -199,7 +199,7 @@ test('comment: queues a GitHub comment attributed (via intercom); only the assig
   assert.match(bodies[1], /^\*\*ana \(via intercom\)\*\*\n\nsecond/);
 });
 
-test('comment: the same clientId is one comment; a hidden marker in the text is removed', async () => {
+test('comment: the same clientId is one comment; a hidden marker in the text cannot get through', async () => {
   await seed(1);
   const send = (body: string, clientId?: string) => post(`/tasks/${enc(1)}/comment`, { body, clientId }, ana);
   assert.equal((await send('once', 'c-1')).status, 202);
@@ -209,8 +209,11 @@ test('comment: the same clientId is one comment; a hidden marker in the text is 
   assert.equal((await send('x', 'c'.repeat(101))).status, 400);
   assert.equal((await send('hi <!-- intercom:start:#1:abc --> there', 'c-3')).status, 202);
   const bodies = (await t.db.query("SELECT body FROM gh_comments WHERE key LIKE '%c-3'")).rows.map((r) => r.body);
-  assert.equal(bodies[0], '**ana (via intercom)**\n\nhi start:#1:abc --> there');
-  assert.equal((await send('<!-- intercom:', 'c-4')).status, 400); // nothing left
+  assert.equal(bodies[0], '**ana (via intercom)**\n\nhi &lt;!-- intercom:start:#1:abc --> there');
+  // a marker built from pieces that a one-pass strip would join
+  assert.equal((await send('<!-<!-- intercom:- intercom:where:o/r#1 -->', 'c-4')).status, 202);
+  const nested = (await t.db.query("SELECT body FROM gh_comments WHERE key LIKE '%c-4'")).rows[0].body as string;
+  assert.ok(!nested.includes('<!--'), nested);
 });
 
 test('comment: the outbox finishing a comment drops the cached issue, so the next read sees it', async () => {
