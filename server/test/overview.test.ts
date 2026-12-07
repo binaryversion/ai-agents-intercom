@@ -183,3 +183,45 @@ test('ws terminates a client that stops answering pings; an upgrade after close 
     await assert.rejects(new Promise((r, j) => { late.once('open', r); late.once('unexpected-response', (_q, res) => j(new Error(`status ${res.statusCode}`))); late.once('error', j); }), /status 503/);
   } finally { w.close(); server.close(); }
 });
+
+test('dismiss: a stale unanswered question leaves waiting and needsYou; repeat is harmless', async () => {
+  const q = await send(bob, { to: 'person:ana', kind: 'question', body: 'ok?' });
+  await backdate(q.id, 30);
+  assert.equal((await overview()).waiting.length, 1);
+  const r = await post(`/messages/${q.short}/dismiss`, {}, ana);
+  assert.equal(r.status, 200);
+  assert.deepEqual(await r.json(), { ok: true, closed: true, dropped: 0 });
+  const o = await overview();
+  assert.deepEqual(o.waiting, []);
+  assert.deepEqual(o.needsYou, []);
+  const again = await post(`/messages/${q.id}/dismiss`, {}, ana);
+  assert.equal(again.status, 200);
+  assert.deepEqual(await again.json(), { ok: true, closed: false, dropped: 0 });
+});
+
+test('dismiss: drops a pending agent delivery so claim no longer returns it; people deliveries stay', async () => {
+  const m = (await (await post('/machines', { name: 'm2' }, ana)).json()) as any;
+  await post('/agents', { task: '#9', machineId: m.id, terminal: 't9', harness: 'codex' }, ana);
+  const s = await send(bob, { to: 'task:#9', kind: 'status', body: 'hello' });
+  await backdate(s.id, 20);
+  assert.equal((await overview()).waiting.length, 1);
+  const r = await post(`/messages/${s.short}/dismiss`, {}, ana);
+  assert.deepEqual(await r.json(), { ok: true, closed: false, dropped: 1 });
+  assert.deepEqual((await overview()).waiting, []);
+  const ids = (await t.db.query('SELECT id FROM deliveries WHERE message_id = $1', [s.id])).rows.map((x: any) => x.id);
+  const c = await post('/deliveries/claim', { ids }, m.token);
+  assert.deepEqual(((await c.json()) as any).claimed, []);
+  // a delivery to a person is left pending
+  const q = await send(bob, { to: 'person:ana', kind: 'question', body: 'x' });
+  await post(`/messages/${q.id}/dismiss`, {}, ana);
+  const st = (await t.db.query("SELECT state FROM deliveries WHERE message_id = $1 AND recipient_login = 'ana'", [q.id])).rows[0];
+  assert.equal(st.state, 'pending');
+});
+
+test('dismiss: agents get 403, unknown message 404', async () => {
+  const reg = (await (await post('/agents', { task: '#1', machineId, terminal: 't1', harness: 'codex' }, ana)).json()) as any;
+  const q = await send(bob, { to: 'person:ana', kind: 'question', body: 'ok?' });
+  assert.equal((await post(`/messages/${q.id}/dismiss`, {}, reg.token)).status, 403);
+  assert.equal((await post('/messages/00000000-0000-4000-8000-000000000000/dismiss', {}, ana)).status, 404);
+  assert.equal((await post('/messages/zzzz/dismiss', {}, ana)).status, 404);
+});

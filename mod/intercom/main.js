@@ -56,6 +56,7 @@ export default class Intercom extends View {
     this.data = { needsYou: [], waiting: [], recent: [] };
     this.forYou = [];          // inbox items ({deliveryId, msg}) not already under Needs you
     this.dismissed = new Set(); // delivery ids marked read here (hidden at once)
+    this.dismissedMsgs = new Set(); // message ids dismissed from Waiting too long (hidden at once)
     this.error = null;
     this.bin = null;
     this.me = null;
@@ -186,7 +187,14 @@ export default class Intercom extends View {
       for (const id of this.dismissed) if (!listed.has(id)) this.dismissed.delete(id);
     }
     else this.error = `inbox: ${ib.ok ? "unreadable output" : ib.err}`; // keep the last good list
+    this.forgetDismissedMsgs();
     this.toastNew();
+  }
+
+  // an id the server no longer lists as waiting is gone for good: forget it
+  forgetDismissedMsgs() {
+    const listed = new Set(this.data.waiting.map((w) => w.msg.id));
+    for (const id of this.dismissedMsgs) if (!listed.has(id)) this.dismissedMsgs.delete(id);
   }
 
   replyInput() {
@@ -209,7 +217,7 @@ export default class Intercom extends View {
     if (this.quiet) return;
     const items = [
       ...this.data.needsYou.map((m) => ({ id: `n:${m.short}`, m, title: `${who(m)} needs you`, level: "warning" })),
-      ...this.data.waiting.map((w) => ({ id: `w:${w.msg.short}`, m: w.msg, title: `Waiting too long: ${w.msg.short}`, level: "error" })),
+      ...this.data.waiting.filter((w) => !this.dismissedMsgs.has(w.msg.id)).map((w) => ({ id: `w:${w.msg.short}`, m: w.msg, title: `Waiting too long: ${w.msg.short}`, level: "error" })),
     ];
     const inbox = this.forYou.map((i) => ({
       id: `f:${i.deliveryId}`, m: i.msg, level: "info",
@@ -233,6 +241,20 @@ export default class Intercom extends View {
       const r = await this.cli(["read", ...this.asArgs(), "--", id]);
       // on success the id stays in `dismissed`, so a poll that was already running cannot bring the row back
       if (!r.ok) { this.error = `mark read failed: ${r.err}`; this.dismissed.delete(id); }
+      cx.notify();
+      this.poll(cx);
+    });
+    cx.notify();
+  }
+
+  // ✕ on a Waiting too long row: `intercom dismiss <id>` (handled outside intercom).
+  dismissWaiting(m, cx) {
+    const id = m.id;
+    this.dismissedMsgs.add(id);
+    cx.spawn(async (cx) => {
+      const r = await this.cli(["dismiss", ...this.asArgs(), "--json", "--", id]);
+      // on success the id stays in `dismissedMsgs`, so a poll that was already running cannot bring the row back
+      if (!r.ok) { this.error = `dismiss failed: ${r.err}`; this.dismissedMsgs.delete(id); }
       cx.notify();
       this.poll(cx);
     });
@@ -282,7 +304,7 @@ export default class Intercom extends View {
     });
   }
 
-  row(m, section, { note = null, actions = false, onDismiss = null } = {}) {
+  row(m, section, { note = null, actions = false, onDismiss = null, dismissGlyph = "✓", dismissTip = "Mark read" } = {}) {
     const t = theme();
     const p = `${section}-${m.short}`;
     const open = this.replyTo?.key === p;
@@ -299,7 +321,9 @@ export default class Intercom extends View {
       .when(actions, (el) => el.child(h_flex().gap(6).pt(2)
         .child(button(`reply-${p}`, "Reply…", (cx) => { this.replyTo = open ? null : { key: p, short: m.short }; this.replyInput().set_value(""); cx.notify(); }))
         .when(canShow, (h) => h.child(button(`show-${p}`, "Show", (cx) => this.show(m, target, cx), { tip: "Show the agent in Herdr" })))
-        .when(Boolean(onDismiss), (h) => h.child(button(`read-${p}`, "✓", (cx) => onDismiss(cx), { tip: "Mark read" })))))
+        .when(Boolean(onDismiss), (h) => h.child(button(`read-${p}`, dismissGlyph, (cx) => onDismiss(cx), { tip: dismissTip })))))
+      .when(!actions && Boolean(onDismiss), (el) => el.child(h_flex().gap(6).pt(2)
+        .child(button(`read-${p}`, dismissGlyph, (cx) => onDismiss(cx), { tip: dismissTip }))))
       .when(open, (el) => el.child(h_flex().gap(6).pt(4).items_center()
         .child(div().flex_1().child(Input.new(this.replyInput()).h(28).px(8).rounded(6).border_1().border_color(t.accent).bg(t.background).text_size(12).text_color(t.foreground)))
         .child(button(`send-${p}`, "Send", (cx) => this.sendReply(cx), { primary: true }))));
@@ -328,6 +352,7 @@ export default class Intercom extends View {
     const d = this.data;
     const n = d.needsYou.length;
     const forYou = this.forYou.filter((i) => !this.dismissed.has(i.deliveryId));
+    const waiting = d.waiting.filter((w) => !this.dismissedMsgs.has(w.msg.id));
     const counts = headerCounts(this.board.cards);
     const needs = needsYouCount(this.board.cards, d.needsYou);
     const people = this.me?.people ?? [];
@@ -369,8 +394,11 @@ export default class Intercom extends View {
           .child(this.section("n", "NEEDS YOU", n, "blocked", d.needsYou.map((m) => this.row(m, "n", { actions: true }))))
           .child(this.section("f", "FOR YOU", forYou.length, "accent", forYou.map((i) =>
             this.row(i.msg, "f", { actions: true, onDismiss: (cx) => this.dismiss(i, cx) }))))
-          .child(this.section("w", "WAITING TOO LONG", d.waiting.length, "ansi3", d.waiting.map((w) =>
-            this.row(w.msg, "w", { note: `${w.msg.to ? `to ${w.msg.to} ` : ""}${w.reason}` }))))
+          .child(this.section("w", "WAITING TOO LONG", waiting.length, "ansi3", waiting.map((w) =>
+            this.row(w.msg, "w", {
+              note: `${w.msg.to ? `to ${w.msg.to} ` : ""}${w.reason}`,
+              onDismiss: (cx) => this.dismissWaiting(w.msg, cx), dismissGlyph: "✕", dismissTip: "Dismiss: handled elsewhere",
+            }))))
           .child(this.section("r", "RECENT", null, "dim", d.recent.map((m) => this.row(m, "r")))))))
       .when(this.view !== "board", (el) => el.child(this.composer(cx)));
     return this.view === "board" ? this.board.keyRoot(root) : root;

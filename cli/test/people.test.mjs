@@ -65,6 +65,17 @@ test('reply by short id and inbox/read round trip', async () => {
   assert.equal(hist.stdout.trim().split('\n').length, 2);
 });
 
+test('dismiss closes an open question by short id', async () => {
+  await setupAndLogin('ana', 'bob');
+  const q = (await cli(['send', '@ana', 'ready?', '--kind', 'question', '--as', 'bob', '--json'])).json();
+  const r = await cli(['dismiss', q.short, '--as', 'ana', '--json']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(r.json(), { ok: true, closed: true, dropped: 0 });
+  assert.equal((await cli(['dismiss', q.id, '--as', 'ana'])).code, 0);
+  assert.equal((await cli(['dismiss', 'ffffffff', '--as', 'ana'])).code, 1);
+  assert.equal((await cli(['dismiss', '--as', 'ana'])).code, 1);
+});
+
 test('send retried after first attempt times out creates one message', async () => {
   await setupAndLogin('ana');
   const proxy = await startDroppingProxy(app.url);
