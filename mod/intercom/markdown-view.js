@@ -26,10 +26,18 @@ function monoFont() {
   return mono;
 }
 
+// The text as plain paragraphs: what is shown when parsing fails.
+function plain(text) {
+  const inline = [];
+  String(text).slice(0, 64000).split("\n").forEach((l, i) => { if (i) inline.push({ t: "br" }); inline.push({ t: "text", text: l }); });
+  return [{ type: "paragraph", inline }];
+}
+
+// The block tree of `text`, kept per text. A parse that throws is shown as plain text, and that is kept too.
 function parsed(text) {
   let b = PARSED.get(text);
   if (!b) {
-    b = parseMarkdown(text);
+    try { b = parseMarkdown(text); } catch { b = plain(text); }
     if (PARSED.size >= 300) PARSED.delete(PARSED.keys().next().value);
     PARSED.set(text, b);
   }

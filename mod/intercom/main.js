@@ -13,7 +13,7 @@ import { exec, theme, notify, checking, machines, props, spaces, focused, run } 
 
 const POLL_MS = 5000;
 const BOARD_POLL_MS = 10000;
-const ISSUE_POLL_MS = 60000;
+const ISSUE_POLL_MS = 45000; // shorter than the server's 60 s issue cache
 const SEEN_KEY = "seen";            // ids toasted from needsYou / waiting
 const SEEN_INBOX_KEY = "seenInbox"; // inbox delivery ids toasted (own key: the first run seeds it quietly)
 const MAX_TOASTS = 3;      // per poll; the rest are folded into one toast

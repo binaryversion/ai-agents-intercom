@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { parseMarkdown, parseInline, inlineText, stripHtmlComments } from "../markdown.js";
+import { parseMarkdown, parseInline, inlineText, stripHtmlComments, MAX_LENGTH, MAX_BLOCK_DEPTH } from "../markdown.js";
 
 const T = (text) => ({ t: "text", text });
 const kinds = (blocks) => blocks.map((b) => b.type);
@@ -116,5 +116,51 @@ assert.deepEqual(kinds(parseMarkdown("# a\r\n\r\n- b\r\n\t- c\r\n")), ["heading"
 // a realistic body does not throw
 const body = "## Problem\r\n\r\nThe **login** fails (see #42 / @bob).\r\n\r\n```sh\r\nnpm test\r\n```\r\n\r\n- [ ] fix\r\n- [x] repro\r\n\r\n<details><summary>Logs</summary>\r\n\r\nline\r\n\r\n</details>\r\n";
 assert.deepEqual(kinds(parseMarkdown(body)), ["heading", "paragraph", "code", "list", "paragraph", "paragraph", "paragraph"]);
+
+// deep nesting does not overflow the stack: the depth is capped and the rest stays plain text
+{
+  const depthOf = (blocks, key) => (blocks.length && blocks[0][key] ? 1 + depthOf(blocks[0].type === "list" ? blocks[0].items[0].blocks : blocks[0].blocks, key) : 0);
+  const q = parseMarkdown(">".repeat(50000));
+  assert.ok(depthOf(q, "blocks") <= MAX_BLOCK_DEPTH + 1);
+  const lists = Array.from({ length: 2000 }, (_, i) => `${"  ".repeat(i)}- x`).join("\n");
+  assert.ok(parseMarkdown(lists).length >= 1);
+  const links = "[".repeat(5000) + "a" + "](https://x.io)".repeat(5000);
+  assert.ok(parseInline(links).length >= 1);
+  assert.ok(parseInline("*".repeat(5000) + "a" + "*".repeat(5000)).length >= 1);
+  assert.ok(parseInline("**".repeat(3000) + "a" + "**".repeat(3000)).length >= 1);
+  assert.ok(parseMarkdown("- ".repeat(20000) + "x").length >= 1);
+  // the text of a too-deep quote is kept
+  assert.match(inlineText(parseMarkdown("> ".repeat(30) + "kept text").at(0).blocks[0].blocks[0].blocks[0].blocks[0].blocks[0].blocks[0].blocks[0].blocks[0].blocks[0].inline), /kept text/);
+}
+
+// a body longer than MAX_LENGTH is cut with a note
+{
+  const big = parseMarkdown("word ".repeat(40000));
+  assert.equal(inlineText(big.at(-1).inline), "(truncated)");
+  assert.ok(inlineText(big[0].inline).length <= MAX_LENGTH);
+  assert.notEqual(inlineText(parseMarkdown("short").at(-1).inline), "(truncated)");
+}
+
+// no input of about 50 kB takes long (quadratic scans were measured at seconds)
+{
+  const hostile = {
+    "*a ": "*a ", "_a ": "_a ", "~~a ": "~~a ", "[": "[", "**a ": "**a ", "[a ": "[a ", "a.a.a.": "a.", "`a ": "`a ", "``a ": "``a ", "<img ": "<img ",
+    "http://": "http://", "http://a)": "http://a)", "@a-": "@a-", "#1 ": "#1 ", "<!-- ": "<!-- ", "![": "![", "[a](": "[a](b ", "a/b#": "a/b#", "\\": "\\", "<a ": "<a ",
+    "# a #": "# ", "> ": "> a\n", "- ": "- a\n", "1. ": "1. a\n", "| a |": "| a |\n", "---": "---\n", "``` ": "```\n", "spaces": " ", "a\n": "a\n\n",
+  };
+  for (const [name, unit] of Object.entries(hostile)) {
+    const text = unit.repeat(Math.ceil(50000 / unit.length));
+    const t0 = performance.now();
+    parseMarkdown(text);
+    const ms = performance.now() - t0;
+    assert.ok(ms < 200, `${JSON.stringify(name)} took ${Math.round(ms)} ms`);
+  }
+  const tail = (u) => u.repeat(25000) + "x";
+  for (const u of [" ", ".!", ")", "#", "-", "`", "="]) {
+    const t0 = performance.now();
+    parseMarkdown(`# ${tail(u)}\n\nhttp://a${tail(u)}\n\n${tail(u)}\n${tail(u)}`);
+    assert.ok(performance.now() - t0 < 200, `tail ${JSON.stringify(u)} took ${Math.round(performance.now() - t0)} ms`);
+  }
+}
 
 console.log("markdown ok");

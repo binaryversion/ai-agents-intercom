@@ -51,7 +51,7 @@ intercom board                      # your cards from the GitHub Project
 intercom approve '#42' [--target T] [--harness H] [--model M] [--effort E]   # done target, harness, model, effort
 intercom start '#42' --machine laptop-2   # one of your online machines that has the repo
 intercom issue '#42' [--json]         # the GitHub issue with its comments and timeline (what the board's drawer shows)
-intercom comment '#42' "Looks good"   # a GitHub comment on the issue, marked "(via intercom)"
+intercom comment '#42' "Looks good"   # a GitHub comment on the issue, marked "(via intercom)"; long text: --file <path>, or - to read stdin
 intercom archive [--keep] '#42'      # archiving a started card also removes its terminal and worktree on that machine when safe (branch kept); --keep skips this
 ```
 

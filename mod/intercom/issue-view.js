@@ -8,10 +8,12 @@ import { oneLine } from "./seen.js";
 import { REPO_COLORS, timeAgo, dateText, initials, statePill, labelColors, columnTitle, eventRow, pendingComments, propertyRows } from "./board.js";
 import { cardButtons, themed } from "./card-view.js";
 import { renderMarkdown, renderInline } from "./markdown-view.js";
-import { theme, checking } from "herdr";
+import { theme, checking, exec, appHome, writeTextFile } from "herdr";
 
 export const DRAWER_WIDTH = 480;
-export const REFRESH_MS = 60000;
+export const REFRESH_MS = 45000; // shorter than the server's 60 s cache, so every refresh sees something new
+export const LONG_BODY = 3000;    // a body longer than this is cut behind "Show more"
+export const RECENT_ENTRIES = 30; // timeline entries shown until "Show N earlier"
 const SETTLE_MS = [3000, 8000]; // fetches after a comment was sent: the outbox needs a moment to post it
 
 const hash = (s) => [...String(s ?? "")].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
@@ -43,39 +45,67 @@ export class IssueDrawer {
     this.copiedAt = 0;
     this.comment = null;    // TextareaState, made by makeInputs()
     this.focus = null;
+    this.typing = false;    // the comment box has the keyboard: Esc is for it, not for the drawer
+    this.drafts = new Map(); // task -> unsent comment text, kept while the drawer is closed or on another card
+    this.tries = null;      // { text, id } of the last Comment press: the same text keeps its id when retried
+    this.timers = [];       // the after-comment refresh timers
+    this.expanded = new Set(); // "Show more" bodies of this card, by key
+    this.showAll = false;   // the whole timeline, not only the newest RECENT_ENTRIES
   }
 
   // called from the panel's init (state objects are refused during render, and missing in `herdr-app check`)
   makeInputs(cx) {
     if (this.comment) return;
     this.comment = TextareaState.new({ value: "", placeholder: "Leave a comment", rows: 4 });
+    this.comment.on("focus", () => { this.typing = true; });
+    this.comment.on("blur", () => { this.typing = false; });
     this.focus = cx.focus_handle();
+  }
+
+  // Saves the comment box's text for the card shown (so closing the drawer does not lose it).
+  stash() {
+    if (!this.task || !this.comment) return;
+    const text = this.comment.value();
+    if (text.trim()) this.drafts.set(this.task, text); else this.drafts.delete(this.task);
+  }
+
+  cancelTimers() {
+    for (const t of this.timers) { try { t.cancel(); } catch { /* already done */ } }
+    this.timers = [];
   }
 
   get p() { return this.view.panel; }
 
   open(card, cx) {
     if (this.task === card.task) { this.fetch(cx); return; }
+    this.stash();
+    this.cancelTimers();
     this.task = card.task;
     this.issue = null;
     this.error = null;
     this.pending = [];
-    this.comment?.set_value("");
+    this.expanded = new Set();
+    this.showAll = false;
+    this.typing = false;
+    this.comment?.set_value(this.drafts.get(card.task) ?? "");
     this.fetch(cx);
     try { this.focus?.focus(); } catch { /* not drawn yet: Esc works after the first click inside */ }
     cx.notify();
   }
 
   close(cx) {
+    this.stash();
+    this.cancelTimers();
     this.task = null;
     this.issue = null;
+    this.typing = false;
     this.seq++;
     cx.notify();
   }
 
   // The card is gone from the board (archived, or no longer yours): nothing to show.
   prune(cards) {
-    if (this.task && !cards.some((c) => c.task === this.task)) { this.task = null; this.issue = null; this.seq++; }
+    if (this.task && !cards.some((c) => c.task === this.task)) { this.stash(); this.cancelTimers(); this.task = null; this.issue = null; this.seq++; }
   }
 
   card() { return this.view.cards.find((c) => c.task === this.task) ?? null; }
@@ -101,27 +131,47 @@ export class IssueDrawer {
     });
   }
 
-  // every 60 s while open (the panel's timer)
+  // every REFRESH_MS while open (the panel's timer)
   tick(cx) {
     if (this.task && !this.loading) this.fetch(cx);
   }
 
+  // Posts the comment box's text. The text goes to the CLI through a private temporary file (a long comment does
+  // not fit in an argument), with one id per press so a repeated press of the same text is one comment.
   send(cx) {
     const text = this.comment?.value().trim();
     const task = this.task;
     if (!text || !task || this.sending) return;
     this.sending = true;
+    const id = this.tries?.text === text ? this.tries.id : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+    this.tries = { text, id };
     cx.spawn(async (cx) => {
-      const r = await this.p.cli(["comment", ...this.p.asArgs(), "--", task, text]);
+      let file = null;
+      let r;
+      try {
+        const made = await exec("sh", ["-c", 'mktemp "${TMPDIR:-/tmp}/intercom-comment.XXXXXX"']);
+        file = made.stdout.trim().split("\n")[0];
+        if (made.code !== 0 || !file) throw new Error("cannot make a temporary file");
+        await writeTextFile(file, text, "");
+        r = await this.p.cli(["comment", ...this.p.asArgs(), "--client-id", id, "--file", file, "--", task]);
+      } catch (e) {
+        r = { ok: false, err: oneLine(e?.message ?? e, 300) };
+      } finally {
+        if (file) { try { await exec("rm", ["-f", file]); } catch { /* a temp file is left behind */ } }
+      }
       this.sending = false;
       if (r.ok) {
+        this.tries = null;
         if (this.task === task) {
-          this.comment.set_value("");
+          // keep what was typed meanwhile
+          if (this.comment.value().trim() === text) this.comment.set_value("");
           this.pending.push({ text, at: Date.now() });
           this.error = null;
           // the server posts it through its outbox: look again shortly
-          for (const ms of SETTLE_MS) cx.timer.after(ms, (cx) => { if (this.task === task) { this.fetch(cx); } });
-        }
+          for (const ms of SETTLE_MS) {
+            this.timers.push(cx.timer.after(ms, (cx) => { try { if (this.task === task) this.fetch(cx); } catch { /* reloaded */ } }));
+          }
+        } else this.drafts.delete(task);
       } else this.view.actionError = `comment failed: ${r.err}`;
       try { cx.notify(); } catch { /* the view was reloaded meanwhile */ }
     });
@@ -160,6 +210,20 @@ export class IssueDrawer {
     return h_flex().w_full().min_w(0).gap(8).px(4).items_start()
       .child(div().w(20).flex_shrink_0().text_size(12).text_color(themed(t, r.color)).child(r.glyph))
       .child(div().flex_1().min_w(0).child(renderInline(nodes, { repo, size: 11.5, color: t.muted })));
+  }
+
+  // A markdown body; one longer than LONG_BODY is cut (the element tree is rebuilt on every render) behind "Show more".
+  markdown(key, text, repo) {
+    const t = theme();
+    const body = String(text ?? "");
+    if (body.length <= LONG_BODY || this.expanded.has(key)) return renderMarkdown(body, { repo });
+    const cutAt = body.lastIndexOf("\n", LONG_BODY);
+    const head = body.slice(0, cutAt > LONG_BODY / 2 ? cutAt : LONG_BODY);
+    return v_flex().gap(8).min_w(0)
+      .child(renderMarkdown(head, { repo }))
+      .child(h_flex().gap(8).items_center()
+        .child(this.p.button(`issue-more-${key}`, "Show more", (cx) => { this.expanded.add(key); cx.notify(); }))
+        .child(div().text_size(11).text_color(t.dim).child(`${body.length - head.length} more characters`)));
   }
 
   property(name, value) {
@@ -204,7 +268,7 @@ export class IssueDrawer {
       .when(layout === "kanban", (el) => el.w(DRAWER_WIDTH).flex_shrink_0().border_l_1().border_color(t.border))
       .when(layout === "panel", (el) => el.flex_1().w_full())
       .when(Boolean(this.focus), (el) => el.track_focus(this.focus))
-      .on_key_down((e, cx) => { if (e.key === "escape") { cx.stop_propagation(); this.close(cx); } });
+      .on_key_down((e, cx) => { if (e.key === "escape" && !this.typing) { cx.stop_propagation(); this.close(cx); } });
     root = root.child(this.bar(layout, url));
     let scroll = v_flex().id("issue-scroll").flex_1().min_h(0).gap(10).p(12).overflow_y_scrollbar();
     if (!card) return root.child(scroll.child(div().text_color(t.dim).child("This card is no longer on your board.")));
@@ -238,14 +302,23 @@ export class IssueDrawer {
     const props = this.properties(card, issue);
     if (props) scroll = scroll.child(props);
     const repo = issue.repo;
-    scroll = scroll.child(this.box(issue.author, "opened this", issue.createdAt, renderMarkdown(issue.body, { repo })));
-    for (const e of issue.timeline ?? []) {
+    scroll = scroll.child(this.box(issue.author, "opened this", issue.createdAt, this.markdown("body", issue.body, repo)));
+    const all = issue.timeline ?? [];
+    const from = this.showAll ? 0 : Math.max(0, all.length - RECENT_ENTRIES);
+    if (issue.truncated) {
+      scroll = scroll.child(h_flex().px(4).child(this.p.button("issue-older", "Older entries on GitHub ↗", (cx) => cx.open_url(url), { tip: "Only the newest 300 entries are shown here" })));
+    }
+    if (from > 0) {
+      scroll = scroll.child(h_flex().px(4).child(this.p.button("issue-earlier", `Show ${from} earlier`, (cx) => { this.showAll = true; cx.notify(); })));
+    }
+    for (let i = from; i < all.length; i++) {
+      const e = all[i];
       scroll = e.kind === "comment"
-        ? scroll.child(this.box(e.actor, "commented", e.at, renderMarkdown(e.body, { repo })))
+        ? scroll.child(this.box(e.actor, "commented", e.at, this.markdown(`c${i}`, e.body, repo)))
         : scroll.child(this.eventLine(e, repo));
     }
     for (const c of this.pending) {
-      scroll = scroll.child(this.box(this.p.login, "sending…", null, renderMarkdown(c.text, { repo }), { dim: true }));
+      scroll = scroll.child(this.box(this.p.login, "sending…", null, this.markdown(`p${c.at}`, c.text, repo), { dim: true }));
     }
     scroll = scroll.child(this.commentBox());
     return root.child(scroll);
