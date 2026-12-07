@@ -7,6 +7,9 @@ import { groupCards, kanbanColumns, backlogCount, headerCounts, needsYouCount, q
 import { showAgent } from "./show.js";
 import { renderCard, renderGroup, themed } from "./card-view.js";
 import { IssueDrawer } from "./issue-view.js";
+import { applyFilters, emptyFilters, kanbanKey } from "./board.js";
+import { loadPrefs, filterButtons, menuPanel } from "./filters-view.js";
+import { makeNavInputs, keyRoot, selectable, helpPanel } from "./keys-view.js";
 import { theme, notify, checking, machines, spaces } from "herdr";
 
 const SEEN_BOARD_KEY = "seenBoard"; // per login: seenBoard:<login>
@@ -46,13 +49,46 @@ export class BoardView {
     try { open = localStorage.getItem("todoOpen") === "1"; } catch { /* ignore */ }
     this.todoOpen = open;
     this.drawer = new IssueDrawer(this); // the issue drawer (issue-view.js)
+    this.filters = emptyFilters(); // Assignee / Label / Repo choices, remembered per login (filters-view.js)
+    this.sort = { key: "board", dir: "asc" };
+    this.prefsFor = undefined;
+    this.menu = null;       // the open filter or sort menu: { kind }
+    this.menuOut = null;
+    this.menuSearch = null; // the menus' search box, made by makeInputs()
+    this.sel = null;        // keyboard selection: a card's task id (keys-view.js)
+    this.help = false;
+    this.keys = null;       // the focus handle the board's root tracks
+    this.typing = new Set(); // text boxes that have the keyboard: keys do nothing meanwhile
+    this.scrolls = {};      // kanban column key -> ScrollHandle
     this.limits = {};       // kanban: cards shown per column, +30 per "more" (board.js default 30)
   }
 
   // called from the panel's init (InputState.new is refused during render)
-  makeInputs(cx) { this.filterState(); this.approveInputs(); this.drawer.makeInputs(cx); }
+  makeInputs(cx) { this.filterState(); this.approveInputs(); this.drawer.makeInputs(cx); makeNavInputs(this, cx); }
 
-  openIssue(card, cx) { this.drawer.open(card, cx); }
+  openIssue(card, cx) { this.sel = card.task; this.drawer.open(card, cx); }
+
+  // The reply box of a card that asks a question (the Reply button's action, also the r key).
+  openReply(card, cx) {
+    const p = this.panel;
+    const q = questionFor(card, p.data.needsYou);
+    if (!q) return;
+    const key = `b-${card.task}`;
+    this.form = null;
+    p.replyTo = p.replyTo?.key === key ? null : { key, short: q.short };
+    p.replyInput().set_value("");
+    if (p.replyTo) cx.timer.after(60, () => { try { p.replyInput().focus(); } catch { /* not drawn */ } });
+    cx.notify();
+  }
+
+  // The cards the keys move over, column by column (kanban) or group by group (side panel), as drawn.
+  navColumns() {
+    loadPrefs(this);
+    const filter = this.filterInput?.value() ?? "";
+    const shown = applyFilters(this.cards, this.filters);
+    if (this.panel.kanban) return kanbanColumns(shown, { filter, limits: this.limits, sort: this.sort }).map((c) => ({ key: c.key, cards: c.cards }));
+    return groupCards(shown, { filter, todoOpen: this.todoOpen, sort: this.sort }).map((g) => ({ key: g.key, cards: g.cards }));
+  }
 
   filterState() {
     if (!this.filterInput) {
@@ -189,6 +225,9 @@ export class BoardView {
   }
 
   closeForms() { this.form = null; }
+
+  // the board's root element takes the keyboard (keys-view.js)
+  keyRoot(root) { return keyRoot(this, root); }
 
   lastMachine(repo) {
     try { return localStorage.getItem(`lastMachine:${repo}`) || null; } catch { return null; }
@@ -383,7 +422,7 @@ export class BoardView {
     cx.notify();
   }
 
-  card(card) { return renderCard(this, card); }
+  card(card) { return selectable(this, card, renderCard(this, card)); }
 
   section(g, filtering) {
     const t = theme();
@@ -400,9 +439,15 @@ export class BoardView {
   // Filter box: above the scroll area. Not made while `herdr-app check` runs (no fonts there).
   filterRow() {
     const t = theme();
-    if (checking()) return div().px(10).pt(8).text_size(11.5).text_color(t.dim).child("Filter by # or title");
-    return h_flex().px(10).py(6).flex_shrink_0()
-      .child(div().flex_1().child(Input.new(this.filterState()).h(28).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground)));
+    loadPrefs(this);
+    const box = checking()
+      ? div().text_size(11.5).text_color(t.dim).child("Filter by # or title")
+      : Input.new(this.filterState()).h(28).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground);
+    return v_flex().gap(6).px(10).py(6).flex_shrink_0()
+      .child(div().w_full().child(box))
+      .child(filterButtons(this, this.cards))
+      .when(Boolean(this.menu), (el) => el.child(menuPanel(this, this.cards)))
+      .when(this.help, (el) => el.child(helpPanel(this)));
   }
 
   // The kanban tab: header, then six fixed-width bordered columns side by side (the row scrolls sideways when
@@ -410,11 +455,14 @@ export class BoardView {
   renderKanban() {
     const t = theme();
     const p = this.panel;
+    loadPrefs(this);
     const counts = headerCounts(this.cards);
     const needs = needsYouCount(this.cards, p.data.needsYou);
     const filter = this.filterInput?.value() ?? "";
-    const cols = kanbanColumns(this.cards, { filter, limits: this.limits });
-    const backlog = backlogCount(this.cards, filter);
+    const shown = applyFilters(this.cards, this.filters);
+    const cols = kanbanColumns(shown, { filter, limits: this.limits, sort: this.sort });
+    const backlog = backlogCount(shown, filter);
+    const onBoard = this.cards.filter((c) => kanbanKey(c) !== null); // option counts: the cards the columns can show
     const filterBox = checking()
       ? div().w(260).min_w(120).flex_shrink(1).text_size(11.5).text_color(t.dim).child("Filter by # or title")
       : div().w(260).min_w(120).flex_shrink(1).child(Input.new(this.filterState()).h(28).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground));
@@ -426,6 +474,8 @@ export class BoardView {
       .child(div().flex_1())
       .when(Boolean(p.login), (el) => el.child(div().text_size(11).text_color(t.dim).child(`as ${p.login}`)))
       .child(filterBox)
+      .child(h_flex().gap(6).items_center().flex_shrink_0().child(filterButtons(this, onBoard)))
+      .child(p.button("kanban-help", "?", (cx) => { this.help = !this.help; cx.notify(); }, { tip: "Keys" }))
       .child(p.button("kanban-refresh", "↻", (cx) => { this.poll(cx); p.poll(cx); }, { tip: "Refresh" }));
     const column = (c) => {
       const color = themed(t, c.color);
@@ -442,12 +492,16 @@ export class BoardView {
         .child(div().h(3).flex_shrink_0().bg(color))
         .child(head)
         .child(v_flex().id(`colscroll-${c.key}`).flex_1().min_h(0).gap(8).p(8).overflow_y_scrollbar()
+          .when(Boolean(this.scrolls[c.key]), (el) => el.track_scroll(this.scrolls[c.key]))
           .children(c.cards.map((card) => this.card(card)))
           .when(c.cards.length === 0, (el) => el.child(div().px(2).py(4).text_size(11.5).text_color(t.dim).child("nothing")))
           .when(Boolean(more), (el) => el.child(h_flex().child(more))));
     };
     return v_flex().flex_1().min_h(0).w_full().bg(t.background)
       .child(header)
+      .when(Boolean(this.menu) || this.help, (el) => el.child(v_flex().gap(6).px(12).py(8).flex_shrink_0().border_b_1().border_color(t.border)
+        .when(Boolean(this.menu), (m) => m.child(menuPanel(this, onBoard)))
+        .when(this.help, (m) => m.child(helpPanel(this)))))
       .child(h_flex().flex_1().min_h(0).w_full()
         .child(h_flex().id("kanban-columns").flex_1().min_w(0).min_h(0).items_stretch().gap(12).p(12).overflow_x_scrollbar().children(cols.map(column)))
         .when(Boolean(this.drawer.task), (el) => el.child(this.drawer.render("kanban"))));
@@ -455,7 +509,8 @@ export class BoardView {
 
   render(_cx) {
     const filter = this.filterInput?.value() ?? "";
-    const groups = groupCards(this.cards, { filter, todoOpen: this.todoOpen });
+    loadPrefs(this);
+    const groups = groupCards(applyFilters(this.cards, this.filters), { filter, todoOpen: this.todoOpen, sort: this.sort });
     const filtering = filter.trim() !== "";
     return v_flex().gap(0).children(groups.map((g) => this.section(g, filtering)));
   }
