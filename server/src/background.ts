@@ -8,6 +8,7 @@ import { startSync } from './sync.ts';
 import { startOutbox } from './outbox.ts';
 
 type Stoppable = { stop(): void };
+export type Background = Stoppable & { pollNow(): void };
 export type BackgroundDeps = {
   fetch?: typeof fetch;
   /** Receives the `github check: ` lines (default console.log / console.error). */
@@ -18,8 +19,9 @@ export type BackgroundDeps = {
 };
 
 /** Starts the sweep, and the GitHub sync loops only when sync is configured. */
-export function startBackground(app: App, config: Config, deps: BackgroundDeps = {}): Stoppable {
+export function startBackground(app: App, config: Config, deps: BackgroundDeps = {}): Background {
   const loops: Stoppable[] = [(deps.startSweep ?? startSweep)(app.db, config)];
+  let pollNow = () => {};
   if (config.sync) {
     const f = deps.fetch ?? fetch;
     const tokens = createTokenSource(config, f);
@@ -29,8 +31,10 @@ export function startBackground(app: App, config: Config, deps: BackgroundDeps =
     checkGithub(config, f, { tokens })
       .then((r) => { for (const l of r.lines) log(`github check: ${l}`); })
       .catch((e) => log(`github check: failed: ${(e as Error).message}`));
-    loops.push((deps.startSync ?? startSync)(app.db, gh, config));
+    const sync = (deps.startSync ?? startSync)(app.db, gh, config);
+    loops.push(sync);
+    pollNow = () => sync.pollNow?.();
     loops.push((deps.startOutbox ?? startOutbox)(app.db, gh));
   }
-  return { stop() { for (const l of loops) l.stop(); } };
+  return { stop() { for (const l of loops) l.stop(); }, pollNow: () => pollNow() };
 }

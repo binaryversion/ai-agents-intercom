@@ -8,13 +8,18 @@ import { registerAgent, markGone } from './agents.ts';
 import { sendMessage, getMessage, listMessages } from './messages.ts';
 import { inbox, machineAgents, machineReport, claim, ack, release, markRead } from './deliveries.ts';
 import { board, approveCard, startCard, archiveCard, saveBody, machineJobs, ackJob, machineCleanups, ackCleanup } from './cards.ts';
+import { readSyncStatus } from './sync.ts';
 import { overview } from './overview.ts';
 import { createGithub, type Github } from './github.ts';
 import { createIssueReader } from './issue.ts';
 import { attachWs } from './ws.ts';
 import { githubLogin, headerAuthenticator, issueToken, registerMachine } from './auth.ts';
 
-export type Deps = { db?: Db; fetch?: typeof fetch; github?: Github; now?: () => number };
+/** pollNow asks the running sync loop to poll at once; now is the clock (ms) for the issue cache and the forced-poll rate limit. */
+export type Deps = { db?: Db; fetch?: typeof fetch; github?: Github; now?: () => number; pollNow?: () => void };
+
+/** At most one forced poll per this many ms. */
+export const FORCED_POLL_GAP_MS = 10_000;
 export type App = { server: http.Server; db: Db; router: Router; close(): Promise<void> };
 
 export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
@@ -152,7 +157,17 @@ export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
   router.route('GET', '/api/v1/board', async (req) => {
     const a = requireAuth(req, 'person');
     syncOn();
-    return { status: 200, body: { ...(await board(db, a.login, config)), catalog: CATALOG } };
+    const sync = { configured: true, ...(await readSyncStatus(db)) };
+    return { status: 200, body: { ...(await board(db, a.login, config)), catalog: CATALOG, sync } };
+  }, ['person']);
+
+  let lastForced = -Infinity;
+  router.route('POST', '/api/v1/sync', async (req) => {
+    requireAuth(req, 'person');
+    if (!config.sync || !deps.pollNow) throw new HttpError(503, 'sync_off', 'GitHub sync is not configured on this server');
+    const t = (deps.now ?? Date.now)();
+    if (t - lastForced >= FORCED_POLL_GAP_MS) { lastForced = t; deps.pollNow(); }
+    return { status: 202, body: { ok: true } };
   }, ['person']);
 
   router.route('POST', '/api/v1/cards/:task/approve', async (req) => {

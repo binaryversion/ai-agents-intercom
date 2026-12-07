@@ -3,7 +3,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { loadConfig, type Config } from '../src/config.ts';
 import { createDb, type Db } from '../src/db.ts';
-import { buildApp } from '../src/app.ts';
+import { buildApp, type Deps } from '../src/app.ts';
 
 export const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL ?? 'postgres://postgres:test@localhost:55432/postgres';
 
@@ -456,7 +456,7 @@ export class FakeGithub {
 /** Added to the clock the app reads for its issue cache: a test moves it forward to start with an empty cache. */
 export const testClock = { offset: 0 };
 
-export async function startTestApp(overrides: Partial<Config> = {}) {
+export async function startTestApp(overrides: Partial<Config> = {}, deps: Omit<Deps, 'db'> = {}) {
   const github = new FakeGithub();
   await github.start();
   const config: Config = {
@@ -466,7 +466,7 @@ export async function startTestApp(overrides: Partial<Config> = {}) {
   const db = createDb(config.databaseUrl);
   await db.migrate();
   await resetDb(db);
-  const app = await buildApp(config, { db, now: () => Date.now() + testClock.offset });
+  const app = await buildApp(config, { now: () => Date.now() + testClock.offset, ...deps, db });
   await new Promise<void>((r) => app.server.listen(0, '127.0.0.1', r));
   const url = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;
   return {

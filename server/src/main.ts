@@ -3,12 +3,13 @@ import { buildApp } from './app.ts';
 import { startBackground } from './background.ts';
 
 const config = loadConfig(process.env);
-const app = await buildApp(config);
+let background: ReturnType<typeof startBackground> | undefined;
+const app = await buildApp(config, { pollNow: () => background?.pollNow() });
 app.server.listen(config.port, () => console.log(`intercom listening on :${config.port}`));
-const background = startBackground(app, config);
+background = startBackground(app, config);
 
 async function shutdown() {
-  background.stop();
+  background?.stop();
   await app.close();
   process.exit(0);
 }
