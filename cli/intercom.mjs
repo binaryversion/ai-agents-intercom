@@ -238,8 +238,9 @@ async function postMessage(flags, who, body) {
 
 cmd('send', async ({ pos, flags }) => {
   if (pos.length < 2) throw new CliError('usage: intercom send <to> <text> [--kind k] [--sub s] [--task t]');
+  if (!pos[0].trim()) throw new CliError('send needs a recipient: all, @login, #task or person:login');
   const who = callerIdentity(flags); // from an agent terminal (a Maestro, say): the agent sends it
-  const body = { to: toAddress(pos[0]), kind: flags.kind || 'status', body: pos.slice(1).join(' ') };
+  const body = { to: toAddress(pos[0].trim()), kind: flags.kind || 'status', body: pos.slice(1).join(' ') };
   if (flags.sub) body.subkind = flags.sub;
   if (flags.task) body.task = flags.task;
   await postMessage(flags, who, body);
