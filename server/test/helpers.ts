@@ -62,6 +62,10 @@ export type FakeIssue = {
   updatedAt: string;
   comments: { id: number; body: string; createdAt: string }[];
   labels: string[];
+  /** IssueTimeline: author login, createdAt, stateReason (COMPLETED|NOT_PLANNED), label colors by name (default ededed). */
+  author?: string; createdAt?: string; stateReason?: string; labelColors?: Record<string, string>;
+  /** IssueTimeline: raw GraphQL timeline nodes (with __typename and createdAt), served `first` at a time. */
+  timeline: any[];
   /** When set, the project item's updatedAt (content.updatedAt stays `updatedAt`). */
   itemUpdatedAt?: string;
   /** The bot cannot read this issue: its item has content null plus a FORBIDDEN error under items.nodes[i].content. */
@@ -248,6 +252,21 @@ export class FakeGithub {
         pageInfo: { hasNextPage: end < all.length, endCursor: Buffer.from(String(end)).toString('base64') }, nodes: page,
       } } } });
     }
+    if (/\bIssueTimeline\b/.test(q)) {
+      const issue = this.issue(`${v.owner}/${v.name}`, v.number);
+      if (!issue) return json(200, { data: { repository: { issue: null } }, errors: [{ type: 'NOT_FOUND', path: ['repository', 'issue'], message: `Could not resolve to an Issue with the number ${v.number}.` }] });
+      const start = v.cursor ? Number(Buffer.from(String(v.cursor), 'base64').toString('utf8')) : 0;
+      const nodes = issue.timeline.slice(start, start + this.pageSize);
+      const end = start + nodes.length;
+      return json(200, { data: { repository: { issue: {
+        number: issue.number, title: issue.title, body: issue.body, state: issue.state === 'open' ? 'OPEN' : 'CLOSED',
+        stateReason: issue.stateReason ?? null, createdAt: issue.createdAt ?? '2024-01-01T00:00:00Z',
+        author: issue.author ? { login: issue.author } : null,
+        assignees: { nodes: issue.assignees.map((login) => ({ login })) },
+        labels: { nodes: issue.labels.map((name) => ({ name, color: issue.labelColors?.[name] ?? 'ededed' })) },
+        timelineItems: { pageInfo: { hasNextPage: end < issue.timeline.length, endCursor: Buffer.from(String(end)).toString('base64') }, nodes },
+      } } } });
+    }
     if (/\bSetStatus\b/.test(q)) {
       const issue = this.issues.find((i) => i.itemId === v.item);
       const option = STATUS_OPTIONS.find((n) => this.optionId(n) === v.option);
@@ -361,7 +380,7 @@ export class FakeGithub {
       repo: o.repo, number: o.number, nodeId: `I_kwDOAbCdEf${String(n).padStart(6, '0')}`, itemId: `PVTI_lADOAbCdEf4AAWxyzgAb${String(n).padStart(4, '0')}`,
       title: o.title, body: o.body, assignees: [...o.assignees], state: o.state ?? 'open',
       status: o.status ?? null, priority: o.priority ?? null, size: o.size ?? null,
-      updatedAt: this.now(), comments: [], labels: [],
+      updatedAt: this.now(), comments: [], labels: [], timeline: [],
     };
     this.issues.push(issue);
     return issue;
@@ -423,6 +442,9 @@ export class FakeGithub {
   }
 }
 
+/** Added to the clock the app reads for its issue cache: a test moves it forward to start with an empty cache. */
+export const testClock = { offset: 0 };
+
 export async function startTestApp(overrides: Partial<Config> = {}) {
   const github = new FakeGithub();
   await github.start();
@@ -433,7 +455,7 @@ export async function startTestApp(overrides: Partial<Config> = {}) {
   const db = createDb(config.databaseUrl);
   await db.migrate();
   await resetDb(db);
-  const app = await buildApp(config, { db });
+  const app = await buildApp(config, { db, now: () => Date.now() + testClock.offset });
   await new Promise<void>((r) => app.server.listen(0, '127.0.0.1', r));
   const url = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;
   return {

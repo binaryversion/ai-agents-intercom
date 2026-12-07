@@ -9,10 +9,12 @@ import { sendMessage, getMessage, listMessages } from './messages.ts';
 import { inbox, machineAgents, machineReport, claim, ack, release, markRead } from './deliveries.ts';
 import { board, approveCard, startCard, archiveCard, saveBody, machineJobs, ackJob, machineCleanups, ackCleanup } from './cards.ts';
 import { overview } from './overview.ts';
+import { createGithub, type Github } from './github.ts';
+import { createIssueReader } from './issue.ts';
 import { attachWs } from './ws.ts';
 import { githubLogin, headerAuthenticator, issueToken, registerMachine } from './auth.ts';
 
-export type Deps = { db?: Db; fetch?: typeof fetch };
+export type Deps = { db?: Db; fetch?: typeof fetch; github?: Github; now?: () => number };
 export type App = { server: http.Server; db: Db; router: Router; close(): Promise<void> };
 
 export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
@@ -175,6 +177,23 @@ export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
     const a = requireAuth(req, 'person');
     syncOn();
     return { status: 200, body: await saveBody(db, a, cardTask(req), req.body?.body, req.body?.baseUpdatedAt, config.defaultRepo) };
+  }, ['person']);
+
+  let ghClient: Github | null = null;
+  const issues = createIssueReader(db, () => {
+    // built on first use, and only while sync is configured
+    if (!deps.github && !config.sync) return null;
+    return (ghClient ??= deps.github ?? createGithub(config, fetchFn));
+  }, deps.now);
+
+  router.route('GET', '/api/v1/tasks/:task/issue', async (req) => {
+    const a = requireAuth(req, 'person');
+    return { status: 200, body: await issues.read(a, cardTask(req)) };
+  }, ['person']);
+
+  router.route('POST', '/api/v1/tasks/:task/comment', async (req) => {
+    const a = requireAuth(req, 'person');
+    return { status: 202, body: await issues.comment(a, cardTask(req), req.body?.body) };
   }, ['person']);
 
   router.route('GET', '/api/v1/machines/:id/jobs', async (req) => {
