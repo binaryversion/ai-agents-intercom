@@ -581,7 +581,9 @@ export class BoardView {
       .when(Boolean(this.menu) || this.help, (el) => el.child(v_flex().gap(6).px(12).py(8).flex_shrink_0().border_b_1().border_color(t.border)
         .when(Boolean(this.menu), (m) => m.child(menuPanel(this, onBoard)))
         .when(this.help, (m) => m.child(helpPanel(this)))))
-      .child(h_flex().flex_1().min_h(0).w_full()
+      // items_stretch: an h_flex centers its children vertically, which would size the drawer and the table by their
+      // content (a tall issue overflowing off screen, no scrollbar) instead of by this row
+      .child(h_flex().flex_1().min_h(0).w_full().items_stretch()
         .child(this.tableMode ? renderTable(this)
           : h_flex().id("kanban-columns").flex_1().min_w(0).min_h(0).items_stretch().gap(12).p(12).overflow_x_scrollbar().children(cols.map(column)))
         .when(Boolean(this.drawer.task), (el) => el.child(this.drawer.render("kanban"))));
