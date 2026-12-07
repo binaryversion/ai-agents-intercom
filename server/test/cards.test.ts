@@ -238,7 +238,10 @@ test('jobs: machine gets its pending job once; failed ack moves the card to need
   const j1 = (await (await api(`/machines/${machineId}/jobs`, {}, machineTok)).json()) as any;
   assert.equal(j1.jobs.length, 1);
   const job = j1.jobs[0];
-  assert.deepEqual({ ...job, id: 'x' }, { id: 'x', task: ID(1), repo: REPO, number: 1, title: 'T1', body: 'b', doneTarget: 'pr-ready', harness: 'codex', model: null, effort: null, owner: 'ana' });
+  const { prompt, ...rest } = job;
+  assert.deepEqual({ ...rest, id: 'x' }, { id: 'x', task: ID(1), repo: REPO, number: 1, title: 'T1', body: 'b', doneTarget: 'pr-ready', harness: 'codex', model: null, effort: null, owner: 'ana' });
+  // the Codex default is the old built-in first prompt
+  assert.equal(prompt, `Work on GitHub issue ${ID(1)}: T1.\n\nb\n\nDone target: pr-ready. You are registered with intercom on ${ID(1)}; use intercom status for progress, intercom ask when you need a person, intercom done when the target is reached. Write intercom status as three short lines: "◎ <goal>", "✓ <what is done>", "→ <next step>".`);
   assert.deepEqual(((await (await api(`/machines/${machineId}/jobs`, {}, machineTok)).json()) as any).jobs, []);
   const before = (await outbox()).length;
   assert.equal((await post(`/jobs/${job.id}/ack`, { ok: false, error: 'repo folder missing' }, machineTok)).status, 204);
@@ -254,6 +257,17 @@ test('jobs: machine gets its pending job once; failed ack moves the card to need
   const again = (await (await start()).json()) as any;
   assert.equal(again.column, 'running'); assert.equal(again.warning, null);
   assert.deepEqual((await outbox()).slice(mark).map((o) => `${o.op}:${o.args.name ?? ''}`).sort(), ['comment_upsert:', 'remove_label:needs-you']);
+});
+
+test('jobs: carry the start prompt rendered from the harness setting', async () => {
+  await seed(); await approve(); await start();
+  const job = (((await (await api(`/machines/${machineId}/jobs`, {}, machineTok)).json()) as any).jobs[0]);
+  assert.equal(job.prompt, '/factory-lead #1');
+  await seed(2); await approve(2); await start(2);
+  const put = await api('/settings/start_prompt.claude-code', { method: 'PUT', body: JSON.stringify({ value: 'Do {repo}#{number} ({title}) to {target}. {unknown}' }) }, ana);
+  assert.equal(put.status, 200);
+  const j2 = (((await (await api(`/machines/${machineId}/jobs`, {}, machineTok)).json()) as any).jobs[0]);
+  assert.equal(j2.prompt, `Do ${REPO}#2 (T2) to pr-ready. {unknown}`);
 });
 
 test('jobs: ok ack records terminal and agent; a job taken over 10 minutes fails on the next call', async () => {

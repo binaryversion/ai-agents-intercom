@@ -7,7 +7,7 @@ import { buildApp, type Deps } from '../src/app.ts';
 
 export const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL ?? 'postgres://postgres:test@localhost:55432/postgres';
 
-const TABLES = ['cleanup_jobs', 'start_jobs', 'outbox', 'gh_comments', 'cards', 'machine_repos', 'sync_state', 'repo_labels', 'deliveries', 'messages', 'tokens', 'agents', 'tasks', 'machines', 'persons'];
+const TABLES = ['settings_history', 'settings', 'cleanup_jobs', 'start_jobs', 'outbox', 'gh_comments', 'cards', 'machine_repos', 'sync_state', 'repo_labels', 'deliveries', 'messages', 'tokens', 'agents', 'tasks', 'machines', 'persons'];
 
 export async function resetDb(db: Db): Promise<void> {
   await db.query(`TRUNCATE ${TABLES.join(', ')} RESTART IDENTITY CASCADE`);

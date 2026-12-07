@@ -13,6 +13,7 @@ import { overview } from './overview.ts';
 import { createGithub, type Github } from './github.ts';
 import { createIssueReader } from './issue.ts';
 import { attachWs } from './ws.ts';
+import { readSettings, settingHistory, writeSetting } from './settings.ts';
 import { githubLogin, headerAuthenticator, issueToken, registerMachine } from './auth.ts';
 
 /** pollNow asks the running sync loop to poll at once; now is the clock (ms) for the issue cache and the forced-poll rate limit. */
@@ -217,6 +218,20 @@ export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
   router.route('POST', '/api/v1/tasks/:task/comment', async (req) => {
     const a = requireAuth(req, 'person');
     return { status: 202, body: await issues.comment(a, cardTask(req), req.body?.body, req.body?.clientId) };
+  }, ['person']);
+
+  router.route('GET', '/api/v1/settings', async () => {
+    return { status: 200, body: await readSettings(db) };
+  }, ['person', 'machine']);
+
+  router.route('PUT', '/api/v1/settings/:key', async (req) => {
+    const a = requireAuth(req, 'person');
+    return { status: 200, body: await writeSetting(db, a.login, req.params.key, req.body?.value) };
+  }, ['person']);
+
+  router.route('GET', '/api/v1/settings/:key/history', async (req) => {
+    requireAuth(req, 'person');
+    return { status: 200, body: { history: await settingHistory(db, req.params.key) } };
   }, ['person']);
 
   router.route('GET', '/api/v1/machines/:id/jobs', async (req) => {

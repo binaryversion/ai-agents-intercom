@@ -6,6 +6,7 @@ import { HttpError, type Auth } from './http.ts';
 import { displayTask, type Queryable } from './tasks.ts';
 import { statusForCard, type Column } from './mapping.ts';
 import { enqueueStatus, enqueueLabel, enqueueBody, setComment, appendComment } from './outbox.ts';
+import { renderStartPrompt, startPromptKey, startTemplates } from './settings.ts';
 
 export const ONLINE_MINUTES = 3;
 export const JOB_TIMEOUT_MINUTES = 10;
@@ -220,7 +221,9 @@ export async function saveBody(db: Db, auth: Auth, task: string, body: unknown, 
 
 // ---- start jobs ----
 
-export type JobInfo = { id: string; task: string; repo: string; number: number; title: string | null; body: string | null; doneTarget: string; harness: string; model: string | null; effort: string | null; owner: string };
+export type JobInfo = { id: string; task: string; repo: string; number: number; title: string | null; body: string | null; doneTarget: string; harness: string; model: string | null; effort: string | null; owner: string;
+  /** The first prompt, rendered from the harness's start prompt setting; absent for a harness without one. */
+  prompt?: string };
 
 /** A job failed: the card needs the person, and GitHub learns it. The card row is locked by the caller. */
 async function failJob(c: Queryable, job: { id: string; task: string }, error: string): Promise<void> {
@@ -254,6 +257,8 @@ export async function expireJobs(db: Db): Promise<number> {
 
 export async function machineJobs(db: Db, machineId: string): Promise<JobInfo[]> {
   await expireJobs(db);
+  // read before the jobs are claimed: a failure here leaves them pending, not taken without their prompt
+  const templates = await startTemplates(db);
   const r = await db.query(
     `UPDATE start_jobs j SET state = 'taken', taken_at = now()
      FROM cards c, tasks t
@@ -262,12 +267,17 @@ export async function machineJobs(db: Db, machineId: string): Promise<JobInfo[]>
      RETURNING j.id, j.created_at, j.task, j.requested_by, t.repo, t.issue_number, t.title, t.body, c.done_target, c.harness, c.model, c.effort`,
     [machineId],
   );
-  return r.rows
-    .sort((a, b) => a.created_at - b.created_at)
-    .map((x) => ({
+  const jobs: JobInfo[] = [];
+  for (const x of r.rows.sort((a, b) => a.created_at - b.created_at)) {
+    const job: JobInfo = {
       id: x.id, task: x.task, repo: x.repo, number: x.issue_number, title: x.title, body: x.body,
       doneTarget: x.done_target, harness: x.harness, model: x.model, effort: x.effort, owner: x.requested_by,
-    }));
+    };
+    const key = startPromptKey(job.harness);
+    if (key) job.prompt = renderStartPrompt(templates.get(key)!, job);
+    jobs.push(job);
+  }
+  return jobs;
 }
 
 /**

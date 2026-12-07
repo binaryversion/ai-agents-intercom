@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 
 // ---------- errors & output ----------
 
@@ -132,13 +132,17 @@ function hc(args, timeoutMs = 20000) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** api(method, path, body, token): retries network errors and 5xx (3 retries, 0.5/1/2 s). */
-export async function api(method, apiPath, body, token) {
+/**
+ * api(method, path, body, token, opts): retries network errors and 5xx (3 retries, 0.5/1/2 s).
+ * opts.attempts (default 4) and opts.timeoutMs (per attempt) shorten that for callers that have a fallback.
+ */
+export async function api(method, apiPath, body, token, opts = {}) {
   const base = serverUrl();
   const baseMs = Number(process.env.INTERCOM_RETRY_BASE_MS ?? 500);
-  const timeoutMs = Number(process.env.INTERCOM_TIMEOUT_MS ?? 15000);
+  const timeoutMs = Math.min(Number(process.env.INTERCOM_TIMEOUT_MS ?? 15000), opts.timeoutMs ?? Infinity);
+  const attempts = opts.attempts ?? 4;
   let last;
-  for (let attempt = 0; attempt <= 3; attempt++) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     if (attempt > 0) await sleep(baseMs * 2 ** (attempt - 1));
     let res, text;
     try {
@@ -234,7 +238,7 @@ async function postMessage(flags, who, body) {
 
 cmd('send', async ({ pos, flags }) => {
   if (pos.length < 2) throw new CliError('usage: intercom send <to> <text> [--kind k] [--sub s] [--task t]');
-  const who = personIdentity(flags);
+  const who = callerIdentity(flags); // from an agent terminal (a Maestro, say): the agent sends it
   const body = { to: toAddress(pos[0]), kind: flags.kind || 'status', body: pos.slice(1).join(' ') };
   if (flags.sub) body.subkind = flags.sub;
   if (flags.task) body.task = flags.task;
@@ -559,6 +563,205 @@ cmd('comment', async ({ pos, flags }) => {
   flags.json ? printJson(r) : out(`comment queued on ${pos[0]}`);
 });
 
+// ---------- settings ----------
+
+const changesText = (n) => (n ? ` · ${n} past change${n === 1 ? '' : 's'}` : '');
+const settingStatus = (e) => (e.isDefault ? 'default' : `changed by ${e.updatedBy ?? '?'}, ${String(e.updatedAt ?? '').slice(0, 10)}`) + changesText(e.changes);
+
+cmd('config', async ({ pos, flags }) => {
+  const usage = 'usage: intercom config [get [key]] [--json] | intercom config set <key> <value> | intercom config set <key> - (reads stdin)'
+    + ' | intercom config set <key> --file <path> | intercom config reset <key> | intercom config history <key> [--json]'
+    + '\n(a value that starts with -- or needs its spacing kept: use - or --file, or put -- before the key: intercom config set -- <key> <value>)';
+  const sub = pos[0] ?? 'get';
+  const who = personIdentity(flags);
+  const settingPath = (key) => `/settings/${encodeURIComponent(key)}`;
+  const done = (key, e) => (flags.json ? printJson(e) : out(`${key}: ${settingStatus(e)}`));
+  if (sub === 'get') {
+    if (pos.length > 2) throw new CliError(usage);
+    const all = await api('GET', '/settings', undefined, who.token);
+    if (pos[1]) {
+      const e = all[pos[1]];
+      if (!e) throw new CliError(`unknown setting "${pos[1]}"; known: ${Object.keys(all).join(', ')}`);
+      if (flags.json) return printJson(e);
+      return process.stdout.write(e.value.endsWith('\n') ? e.value : e.value + '\n');
+    }
+    if (flags.json) return printJson(all);
+    for (const [k, e] of Object.entries(all)) {
+      out(`${k} (${settingStatus(e)}):`);
+      for (const l of e.value.replace(/\n+$/, '').split('\n')) out(`  ${l}`);
+    }
+    return;
+  }
+  if (sub === 'set') {
+    let value;
+    if (flags.file) {
+      if (pos.length !== 2) throw new CliError(usage);
+      try { value = fs.readFileSync(flags.file, 'utf8'); } catch (e) { throw new CliError(`cannot read ${flags.file}: ${e.message}`); }
+    } else if (pos.length === 3 && pos[2] === '-') value = fs.readFileSync(0, 'utf8');
+    else if (pos.length >= 3) value = pos.slice(2).join(' ');
+    else throw new CliError(usage);
+    if (!value.trim()) throw new CliError(`the value is empty (to go back to the default: intercom config reset ${pos[1]})`);
+    return done(pos[1], await api('PUT', settingPath(pos[1]), { value }, who.token));
+  }
+  if (sub === 'reset') {
+    if (pos.length !== 2) throw new CliError(usage);
+    return done(pos[1], await api('PUT', settingPath(pos[1]), { value: null }, who.token));
+  }
+  if (sub === 'history') {
+    if (pos.length !== 2) throw new CliError(usage);
+    const r = await api('GET', `${settingPath(pos[1])}/history`, undefined, who.token);
+    if (flags.json) return printJson(r);
+    if (r.history.length === 0) return out(`${pos[1]}: never changed (default)`);
+    for (const h of r.history) {
+      out(`${h.at}  ${h.by}  ${h.action}${h.action === 'set' ? ` (${h.value.length} chars): ${firstLine(h.value, 60)}` : ''}`);
+    }
+    return;
+  }
+  throw new CliError(usage);
+});
+
+// ---------- maestro ----------
+
+const maestroFile = () => path.join(home(), 'maestro.md');
+const maestroTasksFile = () => path.join(home(), 'maestro-tasks.json');
+const MAESTRO_HARNESS = { claude: 'claude-code', 'claude-code': 'claude-code', codex: 'codex' };
+// the Maestro has a fallback (its cached prompt): it does not wait out api()'s full retries
+const MAESTRO_API = { timeoutMs: 5000, attempts: 2 };
+
+/** A TOML basic string (for codex's -c key=value, whose value is parsed as TOML). */
+export function tomlString(s) {
+  return '"' + String(s).replace(/[\\"\u0000-\u001f\u007f]/g, (c) => {
+    if (c === '\\') return '\\\\';
+    if (c === '"') return '\\"';
+    if (c === '\n') return '\\n';
+    if (c === '\t') return '\\t';
+    if (c === '\r') return '\\r';
+    return '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0');
+  }) + '"';
+}
+
+/**
+ * The harness command line for a Maestro session: the prompt as Claude Code's --append-system-prompt, or as
+ * Codex's developer_instructions config value.
+ */
+export function maestroArgv(harness, base, text, extra) {
+  if (harness === 'claude-code') return [...base, '--append-system-prompt', text, ...extra];
+  return [...base, '-c', `developer_instructions=${tomlString(text)}`, ...extra];
+}
+
+/**
+ * The person the Maestro acts for: --as, INTERCOM_USER, or the only login. Several logins and no choice: null
+ * (the prompt is fetched with the machine token, and the Maestro gets no agent identity).
+ */
+function maestroPerson(as) {
+  if (as || process.env.INTERCOM_USER) return personIdentity({ as });
+  const logins = listLogins();
+  return logins.length === 1 ? logins[0] : null;
+}
+
+/**
+ * The Maestro prompt from the server, cached in maestro.md (mode 600). The cache is used when the server cannot be
+ * reached or answers 5xx (a proxy's 502/503). Any other refusal, such as a 404 from a server older than the
+ * settings, is an error.
+ */
+async function maestroPrompt(person) {
+  const token = person?.token ?? readJson(machineFile())?.token;
+  if (!token) throw new CliError('not logged in: run `intercom login`');
+  try {
+    let s;
+    try { s = await api('GET', '/settings', undefined, token, MAESTRO_API); } catch (e) {
+      if (e.status === 404) throw new CliError('this server has no settings (it is older than intercom maestro): update the server', 1, 404);
+      throw e;
+    }
+    const text = s?.maestro_prompt?.value;
+    if (typeof text !== 'string') throw new CliError('the server has no maestro_prompt setting (update the server)');
+    fs.mkdirSync(home(), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(maestroFile(), text, { mode: 0o600 });
+    fs.chmodSync(maestroFile(), 0o600);
+    return { text, cached: false };
+  } catch (e) {
+    if (!(e.exitCode === 2 || e.status >= 500)) throw e;
+    let text;
+    try { text = fs.readFileSync(maestroFile(), 'utf8'); } catch { throw new CliError(`${e.message}, and there is no cached Maestro prompt (${maestroFile()})`, 2); }
+    log(`intercom: ${e.message}; using the cached Maestro prompt`);
+    return { text, cached: true };
+  }
+}
+
+/**
+ * The Herdr Space of this terminal, from `hc get`'s labels: its stable id (`herdr.space`, kept across renames), else
+ * the Space name, the part of `where` ("<Space> / <tab>") before the slash; null if unknown.
+ */
+function hcSpace(terminal) {
+  const labels = hc(['get', terminal, '--json']).json?.labels ?? {};
+  const id = labels['herdr.space'];
+  if (typeof id === 'string' && id.trim()) return id.trim();
+  const where = labels.where;
+  if (typeof where !== 'string' || !where.trim()) return null;
+  return where.split(' / ')[0].trim() || null;
+}
+
+/**
+ * The Maestro's identity: an agent registered on an ad-hoc task by the harness's SessionStart hook (the same path as
+ * card agents), through INTERCOM_TASK and INTERCOM_USER. One ad-hoc task per person and Space, made once and kept in
+ * maestro-tasks.json, so a restarted Maestro has the same task and thread. Returns the env to add, or null (with a
+ * warning) when it cannot have one.
+ */
+async function maestroIdentity(person) {
+  const terminal = process.env.HC_TERMINAL_ID;
+  if (!person) { log('intercom: several people are logged in here: the Maestro runs without an agent identity (use intercom maestro --as <login> ...)'); return null; }
+  if (!terminal) { log('intercom: not inside an hc terminal: the Maestro runs without an agent identity'); return null; }
+  // the SessionStart hook registers the agent with this machine's token, and hides a failure: say it here
+  if (!readJson(machineFile())) { log('intercom: this computer is not registered as a machine (intercom machine add <name>): the Maestro runs without an agent identity'); return null; }
+  const space = hcSpace(terminal) ?? '(no space)';
+  const key = `${person.login}\n${space}`;
+  const known = readJson(maestroTasksFile()) ?? {};
+  let task = known[key];
+  if (!task) {
+    try { task = (await api('POST', '/tasks', {}, person.token, MAESTRO_API)).id; } catch (e) {
+      log(`intercom: ${e.message}: the Maestro runs without an agent identity`);
+      return null;
+    }
+    writeJson(maestroTasksFile(), { ...known, [key]: task });
+  }
+  return { INTERCOM_TASK: task, INTERCOM_USER: person.login };
+}
+
+/** Replaces this process with argv (execve) when Node can; otherwise runs it with this terminal and exits with its code. */
+function execHarness(argv, extraEnv) {
+  const env = { ...process.env, ...extraEnv };
+  if (process.env.INTERCOM_MAESTRO_DRY_RUN) { printJson({ argv, env: extraEnv }); return; }
+  let file = argv[0];
+  if (!file.includes('/')) {
+    file = whichIn(file, process.env.PATH || '');
+    if (!file) throw new CliError(`${argv[0]} not found on PATH`);
+  }
+  if (typeof process.execve === 'function') process.execve(file, argv, env); // does not return
+  const child = spawn(file, argv.slice(1), { stdio: 'inherit', env });
+  // Ctrl+C reaches the harness from the terminal itself; this process only waits for it
+  process.on('SIGINT', () => {});
+  for (const sig of ['SIGTERM', 'SIGHUP']) process.on(sig, () => child.kill(sig));
+  child.on('error', (e) => { log(`intercom: cannot start ${argv[0]}: ${e.message}`); process.exit(1); });
+  child.on('exit', (code, signal) => process.exit(code ?? 128 + (os.constants.signals[signal] ?? 0)));
+}
+
+/** `intercom maestro [--as login] claude|codex [harness args...]`: the arguments after the harness go to it untouched. */
+async function maestro(argv) {
+  const usage = 'usage: intercom maestro [--as login] claude|codex [harness args...]';
+  let as = null;
+  let i = 0;
+  if (argv[0] === '--as') { as = argv[1]; i = 2; if (!as) throw new CliError(usage); }
+  else if (argv[0]?.startsWith('--as=')) { as = argv[0].slice(5); i = 1; }
+  const harness = MAESTRO_HARNESS[argv[i]];
+  if (!harness) throw new CliError(usage);
+  const bin = HARNESS_BIN[harness];
+  const base = (process.env[bin[1]] || bin[0]).split(/\s+/).filter(Boolean);
+  const person = maestroPerson(as);
+  const p = await maestroPrompt(person);
+  const identity = await maestroIdentity(person);
+  execHarness(maestroArgv(harness, base, p.text, argv.slice(i + 1)), identity ?? {});
+}
+
 // ---------- waker ----------
 
 const log = (s) => process.stderr.write(s + '\n');
@@ -739,6 +942,9 @@ const firstPrompt = (job) => `Work on GitHub issue ${job.task}: ${job.title}.\n\
   + 'intercom done when the target is reached. '
   + 'Write intercom status as three short lines: "◎ <goal>", "✓ <what is done>", "→ <next step>".';
 
+/** The first prompt: the one the server rendered from its start prompt setting, or the built-in one (an older server). */
+export const startPrompt = (job) => (typeof job.prompt === 'string' && job.prompt ? job.prompt : firstPrompt(job));
+
 /** Undoes a started job: its agent record, agent file and terminal. */
 async function abortStarted(terminal, agentId, token) {
   // the start already failed: cleaning up must not hide that error, but a leftover is worth a log line
@@ -802,7 +1008,7 @@ async function runJob(machine, job) {
   // without a trustworthy first list every terminal would look new: then a failed run is not cleaned up
   const before = lsBefore.code === 0 && Array.isArray(lsBefore.json?.terminals) ? new Set(lsBefore.json.terminals.map((t) => t.address)) : null;
   const run = hc(['run', '--bg', '--json', '--no-parent', '--no-notify', '--name', name, '--cwd', wt,
-    ...env, ...base, ...(job.model ? ['--model', job.model] : []), ...effortArgs(job), firstPrompt(job)], 60000);
+    ...env, ...base, ...(job.model ? ['--model', job.model] : []), ...effortArgs(job), startPrompt(job)], 60000);
   const terminal = run.json?.address;
   if (run.code !== 0 || !terminal) {
     // hc may have created the terminal and then failed, or printed something unparsable. Remove only a terminal that
@@ -1107,12 +1313,14 @@ cmd('wake', async () => {
 // ---------- main ----------
 
 export async function main(argv) {
-  const usage = `usage: intercom <${[...commands.keys()].join('|')}> [--json]\n(text that starts with -- needs a \`--\` before it: intercom ask -- "--force is not working")`;
+  const usage = `usage: intercom <${[...commands.keys(), 'maestro'].join('|')}> [--json]\n(text that starts with -- needs a \`--\` before it: intercom ask -- "--force is not working")`;
   if (argv.length > 0 && ['--help', '-h', 'help'].includes(argv[0])) {
     process.stdout.write(usage + '\n');
     return;
   }
   if (argv.length === 0) throw new CliError(usage); // bare `intercom` is a usage error, like an unknown command
+  // the Maestro passes everything after the harness to it untouched, flags included
+  if (argv[0] === 'maestro') return maestro(argv.slice(1));
   const { pos, flags } = parseArgs(argv);
   const name = pos.shift();
   const fn = commands.get(name);
