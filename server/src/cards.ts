@@ -1,3 +1,4 @@
+import { HARNESS_IDS, checkChoice } from './catalog.ts';
 import { randomUUID } from 'node:crypto';
 import type { Db } from './db.ts';
 import type { Config } from './config.ts';
@@ -9,7 +10,7 @@ import { enqueueStatus, enqueueLabel, enqueueBody, setComment, appendComment } f
 export const ONLINE_MINUTES = 3;
 export const JOB_TIMEOUT_MINUTES = 10;
 const DONE_TARGETS = ['none', 'local', 'draft-pr', 'pr-ready', 'merged'];
-const HARNESSES = ['claude-code', 'codex'];
+const HARNESSES = HARNESS_IDS;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LABEL = 'needs-you';
 
@@ -118,9 +119,17 @@ export async function approveCard(
     const card = await lockCard(c, auth, task);
     if (card.col !== 'todo' && card.col !== 'ready') throw new HttpError(409, 'conflict', `card is ${card.col}, only a todo or ready card can be approved`);
     const doneTarget = (opts.doneTarget as string | undefined) ?? card.done_target;
+    const harness = (opts.harness as string | undefined) ?? card.harness;
+    const newModel = model === undefined ? card.model : model;
+    const newEffort = effort === undefined ? card.effort : effort;
+    // only when the request sets one of them: a target-only re-approve keeps whatever the card holds
+    if (opts.harness !== undefined || model !== undefined || effort !== undefined) {
+      const bad = checkChoice(harness, newModel, newEffort);
+      if (bad) throw new HttpError(400, 'bad_request', bad);
+    }
     await c.query(
       'UPDATE cards SET done_target = $2, harness = $3, model = $4, effort = $5, warning = NULL WHERE task = $1',
-      [task, doneTarget, (opts.harness as string | undefined) ?? card.harness, model === undefined ? card.model : model, effort === undefined ? card.effort : effort],
+      [task, doneTarget, harness, newModel, newEffort],
     );
     await setColumn(c, task, 'ready', doneTarget);
     return loadCard(c, task, defaultRepo);

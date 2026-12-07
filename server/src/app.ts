@@ -1,3 +1,4 @@
+import { CATALOG } from './catalog.ts';
 import http from 'node:http';
 import type { Config } from './config.ts';
 import { createDb, type Db } from './db.ts';
@@ -149,7 +150,7 @@ export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
   router.route('GET', '/api/v1/board', async (req) => {
     const a = requireAuth(req, 'person');
     syncOn();
-    return { status: 200, body: await board(db, a.login, config) };
+    return { status: 200, body: { ...(await board(db, a.login, config)), catalog: CATALOG } };
   }, ['person']);
 
   router.route('POST', '/api/v1/cards/:task/approve', async (req) => {
