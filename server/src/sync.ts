@@ -267,12 +267,34 @@ export function backoffMs(err: unknown, attempts: number, pollSeconds: number): 
   return Math.max(1000, e.retryAfterMs ?? Math.min(2 ** attempts * 5, 300) * 1000);
 }
 
-export function startSync(db: Db, gh: Github, config: Config): { stop(): void } {
+export type SyncStatus = { lastOkAt: string | null; lastErrorAt: string | null; lastError: string | null; nextAt: string | null };
+
+/** What the board shows about the sync loop; all null before the first poll. */
+export async function readSyncStatus(db: Queryable): Promise<SyncStatus> {
+  const v = (await db.query("SELECT value FROM sync_state WHERE key = 'status'")).rows[0]?.value ?? {};
+  return { lastOkAt: v.lastOkAt ?? null, lastErrorAt: v.lastErrorAt ?? null, lastError: v.lastError ?? null, nextAt: v.nextAt ?? null };
+}
+
+async function writeSyncStatus(db: Db, patch: Partial<SyncStatus>): Promise<void> {
+  try {
+    await db.query(
+      `INSERT INTO sync_state(key, value) VALUES ('status', $1::jsonb)
+       ON CONFLICT (key) DO UPDATE SET value = sync_state.value || EXCLUDED.value`,
+      [JSON.stringify(patch)],
+    );
+  } catch (e) {
+    console.error('sync: status not saved', (e as Error).message);
+  }
+}
+
+export function startSync(db: Db, gh: Github, config: Config): { stop(): void; pollNow(): void } {
   const pollMs = (config.sync?.pollSeconds ?? 30) * 1000;
   let stopped = false;
   let timer: NodeJS.Timeout | undefined;
   let lock: pg.Client | null = null;
   let attempts = 0;
+  let running = false;
+  let again = false;
 
   // The lock lives on its own connection, so it is released if this process dies.
   const hasLock = async (): Promise<boolean> => {
@@ -293,13 +315,20 @@ export function startSync(db: Db, gh: Github, config: Config): { stop(): void } 
     }
   };
 
-  const tick = async () => {
+  const tick = async (): Promise<void> => {
+    if (stopped) return;
+    running = true;
+    again = false;
     let delay = pollMs;
+    let ran = false; // this instance held the lock for this tick: only then does it write the status
+    const patch: Partial<SyncStatus> = {};
     try {
       if (await hasLock()) {
+        ran = true;
         const r = await syncOnce(db, gh, config);
         console.log(`sync: ${r.items} items`);
         attempts = 0;
+        patch.lastOkAt = new Date().toISOString();
       }
     } catch (e) {
       attempts++;
@@ -309,11 +338,29 @@ export function startSync(db: Db, gh: Github, config: Config): { stop(): void } 
       } else {
         console.error('github sync failed', (e as Error).message);
       }
+      // `ran` stays true when the lock connection died during the poll (lock is null then): this instance did poll
+      if (ran) { patch.lastErrorAt = new Date().toISOString(); patch.lastError = String((e as Error).message).slice(0, 300); }
     }
-    if (!stopped) { timer = setTimeout(tick, delay); timer.unref(); }
+    if (ran) {
+      patch.nextAt = new Date(Date.now() + delay).toISOString();
+      // `running` stays true over this write, so a pollNow() meanwhile only sets `again`
+      await writeSyncStatus(db, patch);
+    }
+    // no await below: nothing can interleave between clearing `running` and arming the timer
+    running = false;
+    if (stopped) return;
+    if (again) { void tick(); return; } // a poll was asked for while this one ran
+    timer = setTimeout(tick, delay); timer.unref();
   };
   timer = setTimeout(tick, 0);
   return {
+    /** Polls now: the timer is cleared and a tick runs at once; during a tick, one more runs right after it. Never two at once. */
+    pollNow() {
+      if (stopped) return;
+      if (running) { again = true; return; }
+      clearTimeout(timer);
+      void tick();
+    },
     stop() {
       stopped = true;
       clearTimeout(timer);

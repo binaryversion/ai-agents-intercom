@@ -613,3 +613,30 @@ export function moveSelection(columns, sel, key) {
   const next = cols[dir === "left" ? Math.max(at - 1, 0) : Math.min(at + 1, cols.length - 1)];
   return next[Math.min(row, next.length - 1)];
 }
+
+// "just now", "2 min ago", "3 h ago", "4 d ago" for an ISO time; "" when it is not a time. A clock a little
+// behind the server's counts as just now.
+export function agoText(iso, now = Date.now()) {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const s = Math.max(0, (now - ms) / 1000);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  return `${Math.floor(s / 86400)} d ago`;
+}
+
+// The kanban header's sync line from the board reply's `sync` block: { text, failed }, or null when sync is not
+// configured (or the server is too old to say). The last failure shows only while it is newer than the last success.
+export function syncLine(sync, now = Date.now(), maxError = 80) {
+  if (!sync || sync.configured !== true) return null;
+  const ok = Date.parse(sync.lastOkAt);
+  const bad = Date.parse(sync.lastErrorAt);
+  if (Number.isFinite(bad) && !(Number.isFinite(ok) && ok >= bad)) {
+    let err = String(sync.lastError ?? "").replace(/\s+/g, " ").trim();
+    if (err.length > maxError) err = `${err.slice(0, maxError - 1)}…`;
+    return { text: `sync failed ${agoText(sync.lastErrorAt, now)}${err ? `: ${err}` : ""}`, failed: true };
+  }
+  if (Number.isFinite(ok)) return { text: `synced ${agoText(sync.lastOkAt, now)}`, failed: false };
+  return { text: "not synced yet", failed: false };
+}

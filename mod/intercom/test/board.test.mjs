@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor, spaceChoices, resolveSpace, shouldAutoOpen, spaceForCard, KANBAN_COLUMNS, kanbanColumns, kanbanKey, backlogCount, REPO_COLORS, repoColor, metaLine, statusLines, targetTag, priorityColor, headerCounts, needsYouCount, providerOf, modelChoices, effortChoices, fixChoice, cardLabels, labelStyle, luminance, contrast, isLightTheme, timeAgo, dateText, initials, statePill, columnTitle, eventRow, pendingComments, propertyRows } from "../board.js";
+import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor, spaceChoices, resolveSpace, shouldAutoOpen, spaceForCard, KANBAN_COLUMNS, kanbanColumns, kanbanKey, backlogCount, REPO_COLORS, repoColor, metaLine, statusLines, targetTag, priorityColor, headerCounts, needsYouCount, providerOf, modelChoices, effortChoices, fixChoice, cardLabels, labelStyle, luminance, contrast, isLightTheme, timeAgo, dateText, initials, statePill, columnTitle, eventRow, pendingComments, propertyRows, agoText, syncLine } from "../board.js";
 
 const card = (o = {}) => ({ task: `#${o.number ?? 1}`, repo: "o/r", number: 1, title: "A title", url: "https://github.com/o/r/issues/1", column: "todo", doneTarget: "pr", harness: "claude", model: null, machine: null, terminal: null, warning: null, job: null, ghUpdatedAt: null, ...o });
 
@@ -632,3 +632,25 @@ assert.equal(labelStyle("zz", true).ring, true);
   assert.deepEqual(d.archived.cards.map((c) => c.number), [2, 3]);
   assert.ok(sortCards);
 }
+// sync line
+const NOW = Date.parse("2026-01-01T12:00:00.000Z");
+const at = (secAgo) => new Date(NOW - secAgo * 1000).toISOString();
+assert.equal(agoText(at(5), NOW), "just now");
+assert.equal(agoText(at(-30), NOW), "just now");
+assert.equal(agoText(at(60), NOW), "1 min ago");
+assert.equal(agoText(at(120), NOW), "2 min ago");
+assert.equal(agoText(at(3599), NOW), "59 min ago");
+assert.equal(agoText(at(7200), NOW), "2 h ago");
+assert.equal(agoText(at(3 * 86400), NOW), "3 d ago");
+assert.equal(agoText("nope", NOW), "");
+assert.equal(agoText(null, NOW), "");
+const sy = (o) => ({ configured: true, lastOkAt: null, lastErrorAt: null, lastError: null, nextAt: null, ...o });
+assert.equal(syncLine(undefined, NOW), null);
+assert.equal(syncLine({ configured: false, lastOkAt: null, lastErrorAt: null, lastError: null, nextAt: null }, NOW), null);
+assert.deepEqual(syncLine(sy({}), NOW), { text: "not synced yet", failed: false });
+assert.deepEqual(syncLine(sy({ lastOkAt: at(120) }), NOW), { text: "synced 2 min ago", failed: false });
+assert.deepEqual(syncLine(sy({ lastOkAt: at(300), lastErrorAt: at(60), lastError: "rate limited" }), NOW), { text: "sync failed 1 min ago: rate limited", failed: true });
+assert.deepEqual(syncLine(sy({ lastErrorAt: at(60), lastError: "boom" }), NOW), { text: "sync failed 1 min ago: boom", failed: true });
+assert.deepEqual(syncLine(sy({ lastOkAt: at(10), lastErrorAt: at(300), lastError: "old" }), NOW), { text: "synced just now", failed: false });
+assert.equal(syncLine(sy({ lastErrorAt: at(60), lastError: "x".repeat(200) }), NOW).text.length, "sync failed 1 min ago: ".length + 80);
+assert.equal(syncLine(sy({ lastErrorAt: at(60), lastError: "a\nb" }), NOW).text, "sync failed 1 min ago: a b");

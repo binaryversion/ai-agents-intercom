@@ -488,6 +488,14 @@ cmd('board', async ({ flags }) => {
   }
 });
 
+cmd('sync', async ({ pos, flags }) => {
+  if (pos.length !== 0) throw new CliError('usage: intercom sync');
+  const who = personIdentity(flags);
+  const r = await api('POST', '/sync', {}, who.token);
+  if (flags.json) printJson(r ?? { ok: true });
+  else out(r?.throttled ? 'sync already requested in the last 10 s' : 'sync requested');
+});
+
 const printCard = (flags, c) => (flags.json ? printJson(c) : out(`${c.task}  ${c.column}  ${c.title}`));
 
 cmd('approve', async ({ pos, flags }) => {

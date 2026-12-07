@@ -537,3 +537,98 @@ test('sync: any retryable label error (GraphQL RATE_LIMITED without retry-after,
   await t.db.query("DELETE FROM sync_state WHERE key = 'repo_labels_tried'");
   await assert.rejects(syncOnce(t.db, down, t.config), (e: any) => e.status === 502);
 });
+
+const status = async () => (await t.db.query("SELECT value FROM sync_state WHERE key = 'status'")).rows[0]?.value;
+const until = async (f: () => boolean | Promise<boolean>) => { for (let i = 0; i < 200 && !(await f()); i++) await new Promise((r) => setTimeout(r, 25)); };
+
+test('sync: startSync records the last ok poll, the last error, and the next poll time', async () => {
+  const cfg = { ...t.config, sync: { ...t.config.sync!, pollSeconds: 600 } };
+  let fail = false;
+  const flaky = { ...gh, projectItems: async () => { if (fail) throw new Error('rate limited'); return []; } };
+  const s = startSync(t.db, flaky, cfg);
+  try {
+    await until(async () => !!(await status())?.nextAt);
+    let v = await status();
+    assert.ok(Date.parse(v.lastOkAt) > 0);
+    assert.ok(Date.parse(v.nextAt) > Date.now() + 500_000);
+    assert.equal(v.lastError, undefined);
+    fail = true;
+    s.pollNow();
+    await until(async () => !!(await status())?.lastError);
+    v = await status();
+    assert.equal(v.lastError, 'rate limited');
+    assert.ok(Date.parse(v.lastErrorAt) > 0);
+    assert.ok(v.lastOkAt, 'the last ok time is kept');
+  } finally { s.stop(); }
+});
+
+test('sync: pollNow polls at once, and calls during a poll run exactly one more right after it, never two at once', async () => {
+  const cfg = { ...t.config, sync: { ...t.config.sync!, pollSeconds: 600 } };
+  let started = 0, active = 0, maxActive = 0;
+  let release: (() => void) | null = null;
+  let block = false;
+  const slow = { ...gh, projectItems: async () => {
+    started++; active++; maxActive = Math.max(maxActive, active);
+    if (block) await new Promise<void>((r) => { release = r; });
+    active--;
+    return [];
+  } };
+  const s = startSync(t.db, slow, cfg);
+  try {
+    await until(async () => started === 1 && !!(await status())?.nextAt);
+    s.pollNow(); // the 600 s timer is cleared and a poll runs now
+    await until(() => started === 2);
+    assert.equal(started, 2);
+    await until(() => active === 0);
+    block = true;
+    s.pollNow();
+    await until(() => started === 3 && release !== null);
+    s.pollNow(); s.pollNow(); s.pollNow(); // while one runs: coalesced into one more
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(started, 3);
+    block = false;
+    (release as (() => void) | null)?.();
+    await until(() => started === 4);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(started, 4, 'exactly one more poll');
+    assert.equal(maxActive, 1);
+  } finally { s.stop(); }
+});
+
+test('sync: pollNow during the status write gives no overlap, and no tick runs after stop()', async () => {
+  const cfg = { ...t.config, sync: { ...t.config.sync!, pollSeconds: 600 } };
+  let started = 0, active = 0, maxActive = 0;
+  let writing = 0, releaseWrite: (() => void) | null = null, hold = false;
+  const slowDb = { ...t.db, query: async (sql: string, params?: unknown[]) => {
+    if (hold && sql.includes("'status'") && sql.includes('INSERT')) {
+      writing++;
+      await new Promise<void>((r) => { releaseWrite = r; });
+    }
+    return t.db.query(sql, params);
+  } } as typeof t.db;
+  const counting = { ...gh, projectItems: async () => { started++; active++; maxActive = Math.max(maxActive, active); await new Promise((r) => setTimeout(r, 10)); active--; return []; } };
+  const s = startSync(slowDb, counting, cfg);
+  try {
+    await until(async () => started === 1 && !!(await status())?.nextAt);
+    hold = true;
+    s.pollNow();
+    await until(() => writing === 1);
+    s.pollNow(); // lands during the status write
+    hold = false;
+    (releaseWrite as (() => void) | null)?.();
+    await until(() => started === 3);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(started, 3, 'the queued poll ran once; no timer was doubled');
+    assert.equal(maxActive, 1);
+    // stop() while a status write is pending: nothing ticks afterwards
+    hold = true;
+    s.pollNow();
+    await until(() => writing === 2);
+    s.stop();
+    hold = false;
+    (releaseWrite as (() => void) | null)?.();
+    s.pollNow();
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(started, 4);
+  } finally { s.stop(); }
+});
