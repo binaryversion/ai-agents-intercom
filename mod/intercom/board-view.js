@@ -218,9 +218,9 @@ export class BoardView {
   // The status line: parts from statusParts() joined by "|". The counts never shrink; the sync text and the login
   // truncate (the login first, at 120 px), so a narrow window cuts the line from its end.
   statusLine(parts, t) {
-    const row = h_flex().flex_1().min_w(0).gap(8).items_center().overflow_hidden().text_size(11);
+    let row = h_flex().flex_1().min_w(0).gap(8).items_center().overflow_hidden().text_size(11);
     parts.forEach((part, i) => {
-      if (i > 0) row.child(div().flex_shrink_0().text_color(t.border).child("|"));
+      if (i > 0) row = row.child(div().flex_shrink_0().text_color(t.border).child("|"));
       const blocked = part.tone === "blocked";
       let el = div().id(`status-${part.key}`).text_size(11).text_color(blocked ? t.blocked : t.dim);
       if (part.key === "needs") el = el.flex_shrink_0().px(8).py(1).rounded(10).bg(t.blocked).text_color(t.background);
@@ -228,7 +228,7 @@ export class BoardView {
       else if (part.key === "login") el = el.flex_shrink(1).min_w(0).max_w(120).truncate();
       else el = el.flex_shrink_0();
       if (part.tip) el = el.tooltip(part.tip);
-      row.child(el.child(part.text));
+      row = row.child(el.child(part.text));
     });
     return row;
   }
@@ -554,7 +554,6 @@ export class BoardView {
     const cols = kanbanColumns(shown, { filter, limits: this.limits, sort: this.sort });
     const backlog = backlogCount(shown, filter);
     const onBoard = this.cards.filter((c) => kanbanKey(c) !== null); // option counts: the cards the columns can show
-    const syncText = this.syncText();
     const fetchButton = this.fetchButton();
     const filterBox = checking()
       ? div().w(260).min_w(120).flex_shrink(1).text_size(11.5).text_color(t.dim).child("Filter by # or title")
