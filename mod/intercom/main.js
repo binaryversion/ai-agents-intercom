@@ -380,7 +380,7 @@ export default class Intercom extends View {
       .child(div().text_size(10.5).text_color(t.dim).child("all, @login, #task or person:login"))
       .child(div().h(4))
       .child(label("Message"))
-      .child(frame(Textarea.new(this.newInputs().text).h(84).py(6)))
+      .child(frame(Textarea.new(this.newInputs().text).h(96).py(6)))
       .child(div().h(4))
       .child(label("Kind"))
       .child(h_flex().gap(6).items_center()
