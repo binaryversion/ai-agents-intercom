@@ -19,6 +19,8 @@ const printJson = (v) => out(JSON.stringify(v, null, 2));
 // ---------- argument parsing ----------
 
 const BOOLEAN_FLAGS = new Set(['json', 'force', 'quiet', 'keep']);
+// flags that may be given more than once: their value is the list of every value, in order
+const REPEATABLE_FLAGS = new Set(['option']);
 export function parseArgs(argv) {
   const pos = [];
   const flags = {};
@@ -27,10 +29,13 @@ export function parseArgs(argv) {
     if (a === '--') { pos.push(...argv.slice(i + 1)); break; }
     if (a.startsWith('--') && a.length > 2) {
       const [k, inline] = a.slice(2).split(/=(.*)/s);
-      if (inline !== undefined) flags[k] = inline;
-      else if (BOOLEAN_FLAGS.has(k)) flags[k] = true;
-      else if (i + 1 < argv.length) flags[k] = argv[++i];
+      let v;
+      if (inline !== undefined) v = inline;
+      else if (BOOLEAN_FLAGS.has(k)) v = true;
+      else if (i + 1 < argv.length) v = argv[++i];
       else throw new CliError(`--${k} needs a value`);
+      if (REPEATABLE_FLAGS.has(k)) (flags[k] ??= []).push(v);
+      else flags[k] = v;
     } else pos.push(a);
   }
   return { pos, flags };
@@ -236,14 +241,22 @@ async function postMessage(flags, who, body) {
   flags.json ? printJson(msg) : out(renderMsg(msg));
 }
 
+// --option, repeatable: the answers proposed with a question or request (the person can pick one or write another)
+function withOptions(body, flags) {
+  const options = flags.option ?? [];
+  if (options.length === 0) return body;
+  if (body.kind !== 'question' && body.kind !== 'request') throw new CliError('--option goes with a question or a request');
+  return { ...body, options };
+}
+
 cmd('send', async ({ pos, flags }) => {
-  if (pos.length < 2) throw new CliError('usage: intercom send <to> <text> [--kind k] [--sub s] [--task t]');
+  if (pos.length < 2) throw new CliError('usage: intercom send <to> <text> [--kind k] [--sub s] [--task t] [--option text]...');
   if (!pos[0].trim()) throw new CliError('send needs a recipient: all, @login, #task or person:login');
   const who = callerIdentity(flags); // from an agent terminal (a Maestro, say): the agent sends it
   const body = { to: toAddress(pos[0].trim()), kind: flags.kind || 'status', body: pos.slice(1).join(' ') };
   if (flags.sub) body.subkind = flags.sub;
   if (flags.task) body.task = flags.task;
-  await postMessage(flags, who, body);
+  await postMessage(flags, who, withOptions(body, flags));
 });
 
 cmd('reply', async ({ pos, flags }) => {
@@ -287,7 +300,7 @@ cmd('ls', async ({ flags }) => {
   const r = await api('GET', '/overview', undefined, who.token);
   if (flags.json) return printJson(r);
   const section = (title, lines) => { out(`${title} (${lines.length})`); lines.forEach((l) => out('  ' + l)); };
-  section('needs you', r.needsYou.map(renderMsg));
+  section('needs you', r.needsYou.map((m) => renderMsg(m) + (m.options?.length ? ` [options: ${m.options.join(' | ')}]` : '')));
   section('waiting', r.waiting.map((w) => `${renderMsg(w.msg)} [${w.reason}]`));
   section('recent', r.recent.map(renderMsg));
 });
@@ -428,27 +441,27 @@ const textArg = (pos, usage) => {
 };
 
 cmd('ask', async ({ pos, flags }) => {
-  const body = textArg(pos, 'intercom ask <question>');
+  const body = textArg(pos, 'intercom ask <question> [--option text]...');
   const me = agentIdentity();
-  const msg = await api('POST', '/messages', { clientId: randomUUID(), kind: 'question', body }, me.token);
+  const msg = await api('POST', '/messages', { clientId: randomUUID(), ...withOptions({ kind: 'question', body }, flags) }, me.token);
   flags.json ? printJson(msg) : out(`Question sent (${msg.short}). End your turn now; the answer will be typed here.`);
 });
 
 cmd('request', async ({ pos, flags }) => {
-  const usage = 'intercom request review|verify <text>';
+  const usage = 'intercom request review|verify <text> [--option text]...';
   if (!['review', 'verify'].includes(pos[0])) throw new CliError(`usage: ${usage}`);
   const body = textArg(pos.slice(1), usage);
-  await postMessage(flags, agentIdentity(), { kind: 'request', subkind: pos[0], body });
+  await postMessage(flags, agentIdentity(), withOptions({ kind: 'request', subkind: pos[0], body }, flags));
 });
 
 cmd('status', async ({ pos, flags }) => {
   const body = textArg(pos, 'intercom status <text>');
-  await postMessage(flags, agentIdentity(), { kind: 'status', body });
+  await postMessage(flags, agentIdentity(), withOptions({ kind: 'status', body }, flags));
 });
 
 cmd('done', async ({ pos, flags }) => {
   const body = textArg(pos, 'intercom done <summary>');
-  await postMessage(flags, agentIdentity(), { kind: 'status', subkind: 'done', body });
+  await postMessage(flags, agentIdentity(), withOptions({ kind: 'status', subkind: 'done', body }, flags));
 });
 
 // ---------- repos (which GitHub repos have a checkout on this machine) ----------
