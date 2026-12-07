@@ -638,3 +638,16 @@ test('board cards carry sub-issue progress, null when there are none', async () 
   assert.equal(b.cards.find((c: any) => c.number === 2).subIssues, null);
   assert.deepEqual((await rows('SELECT sub_total, sub_done FROM tasks WHERE id = $1', [ID(1)]))[0], { sub_total: 5, sub_done: 2 });
 });
+
+test('board: a card has the GitHub creation time of its issue; a row stored before it is filled once, then unchanged', async () => {
+  const i = t.github.addIssue({ repo: REPO, number: 1, title: 'T1', body: '', assignees: ['ana'], status: 'Backlog' });
+  i.createdAt = '2025-03-04T05:06:07.000Z';
+  await syncOnce(t.db, gh, t.config);
+  const created = async () => ((await (await api('/board', {}, ana)).json()) as any).cards[0].ghCreatedAt;
+  assert.equal(await created(), '2025-03-04T05:06:07.000Z');
+  await t.db.query('UPDATE tasks SET gh_created_at = NULL');
+  assert.equal(await created(), null);
+  assert.equal((await syncOnce(t.db, gh, t.config)).changed, 1, 'updatedAt did not move, the null still gets filled');
+  assert.equal(await created(), '2025-03-04T05:06:07.000Z');
+  assert.equal((await syncOnce(t.db, gh, t.config)).changed, 0, 'then the item is unchanged');
+});

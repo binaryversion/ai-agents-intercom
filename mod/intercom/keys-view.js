@@ -1,17 +1,19 @@
 // Keyboard navigation of the board (kanban tab and side panel Board view): a selection highlight that moves
-// between cards, and keys for the selected card. The root element of the board tracks a focus handle, and key
+// between cards (or table rows), and keys for the selected card. The root element of the board tracks a focus handle, and key
 // events from anything inside it arrive at its on_key_down: while a text box has the keyboard they are ignored
 // (typing flags set by the boxes' focus and blur events).
 import { div } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { moveSelection, cardActions, questionFor, KANBAN_COLUMNS } from "./board.js";
 import { makeMenuInput, closeMenu } from "./filters-view.js";
+import { setTableMode } from "./table-view.js";
 import { theme } from "herdr";
 
 export const KEY_HELP = [
   ["↑ ↓ ← →  j k h l", "Move the selection"],
   ["Enter  o", "Open the issue"],
   ["Esc", "Close the issue, menu or form"],
+  ["Shift+T", "Switch between board and table"],
   ["/", "Focus the text filter"],
   ["g", "Open on GitHub"],
   ["a", "Approve…"],
@@ -25,7 +27,7 @@ export function makeNavInputs(view, cx) {
   makeMenuInput(view);
   view.keys = cx.focus_handle();
   // kanban columns scroll to the selection; the side panel list is one scroll area and is not moved
-  if (view.panel.kanban) for (const [key] of KANBAN_COLUMNS) view.scrolls[key] = ScrollHandle.new();
+  if (view.panel.kanban) for (const key of [...KANBAN_COLUMNS.map((c) => c[0]), "table"]) view.scrolls[key] = ScrollHandle.new();
   const watch = (state, name) => {
     if (!state) return;
     state.on("focus", () => { view.typing.add(name); });
@@ -63,7 +65,7 @@ export function helpPanel(view) {
   const t = theme();
   return v_flex().id("keys-help").gap(3).p(10).rounded(8).border_1().border_color(t.border).bg(t.raised).max_w(360)
     .child(div().text_size(11).font_semibold().text_color(t.muted).child("Keys"))
-    .children(KEY_HELP.map(([k, what]) => h_flex().gap(10)
+    .children(KEY_HELP.filter(([k]) => view.panel.kanban || k !== "Shift+T").map(([k, what]) => h_flex().gap(10)
       .child(div().w(130).flex_shrink_0().text_size(11.5).font_semibold().child(k))
       .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.dim).child(what))));
 }
@@ -130,6 +132,7 @@ export function onKey(view, e, cx) {
   const done = () => { cx.stop_propagation(); cx.notify(); };
   const dir = ARROWS[name] ?? (["j", "k", "h", "l"].includes(ch) ? ch : null);
   if (dir) { moveTo(view, dir); return done(); }
+  if (p.kanban && (ch === "T" || (name === "t" && m.shift))) { setTableMode(view, !view.tableMode, cx); return done(); }
   if (ch === "?" || (name === "/" && m.shift)) { view.help = !view.help; return done(); }
   if (ch === "/") {
     try { view.filterInput?.focus(); } catch { /* ignore */ }

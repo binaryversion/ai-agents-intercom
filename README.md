@@ -41,6 +41,7 @@ Status, a `needs-you` label and a few milestone comments.
   The kanban header shows when GitHub was last synced (or the last sync error), and **↻ Fetch now** (or `intercom sync`) asks the server to sync at once.
   Clicking a card's title opens an issue drawer (a pane on the right of the kanban, or in place of the list in the side panel; Esc or the back button closes it) with the GitHub description, comments and timeline as markdown, the card's actions, and a comment box; it is read from GitHub on demand and refreshed every minute while open.
   The board header (and the side panel's Board view) has Assignee, Label and Repo filters, each a searchable multi-select with counts (Label also offers No labels), and a Sort menu (board order, updated, created, number, title; ascending or descending, applied within each column); the choices are remembered per login.
+  The kanban header has a Board | Table switch (also Shift+T, remembered): the table lists the same filtered cards, one row per card, a click on a column header sorts by it (a second click reverses; Shift+click goes back to the board's Sort menu), and a row opens the issue drawer.
   Keys on the board (kanban tab and side panel Board view; they do nothing while a text box has the keyboard):
 
   | Key | Does |
@@ -51,6 +52,7 @@ Status, a `needs-you` label and a few milestone comments.
   | `/` | focus the text filter |
   | `g` | open the card on GitHub |
   | `a`, `s`, `r` | Approve, Start or Reply on the selected card, when it offers it |
+  | `T` (Shift+T) | switch the kanban tab between Board and Table |
   | `?` | show the key help |
 
 ## Quick tour

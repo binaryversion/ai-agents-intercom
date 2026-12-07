@@ -10,7 +10,7 @@ export const NO_STATUS_FIELD = 'GitHub project has no Status field';
 export type ProjectItem = {
   itemId: string; projectId: string; issueNodeId: string; repo: string; number: number; title: string; body: string;
   url: string; state: 'open' | 'closed'; assignees: string[]; status: string | null; priority: string | null; size: string | null;
-  updatedAt: string; labels: string[];
+  updatedAt: string; createdAt: string | null; labels: string[];
   /** subIssuesSummary: how many sub-issues, how many completed (0/0 when none). */
   subTotal: number; subDone: number;
 };
@@ -69,7 +69,7 @@ const ITEMS_QUERY = `query ProjectItems($login: String!, $number: Int!, $cursor:
             content {
               __typename
               ... on Issue {
-                id number title body state updatedAt url
+                id number title body state createdAt updatedAt url
                 repository { nameWithOwner }
                 assignees(first: 20) { nodes { login } }
                 labels(first: 50) { nodes { name } }
@@ -209,6 +209,7 @@ export function createGithub(config: Config, fetchFn: typeof fetch, opts: { time
           // only the first 50 labels of an issue are read; an issue with more shows those 50
           labels: (c.labels?.nodes ?? []).filter((l: any) => typeof l?.name === 'string').map((l: any) => l.name as string).sort(),
           subTotal: Number(c.subIssuesSummary?.total) || 0, subDone: Number(c.subIssuesSummary?.completed) || 0,
+          createdAt: typeof c.createdAt === 'string' ? c.createdAt : null,
           updatedAt: Date.parse(itemAt) >= Date.parse(issueAt) ? itemAt : issueAt,
         });
       }

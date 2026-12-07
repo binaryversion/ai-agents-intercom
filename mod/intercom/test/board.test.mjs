@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor, spaceChoices, resolveSpace, shouldAutoOpen, spaceForCard, KANBAN_COLUMNS, kanbanColumns, kanbanKey, backlogCount, REPO_COLORS, repoColor, metaLine, statusLines, targetTag, priorityColor, headerCounts, needsYouCount, providerOf, modelChoices, effortChoices, fixChoice, cardLabels, labelStyle, luminance, contrast, isLightTheme, timeAgo, dateText, initials, statePill, columnTitle, eventRow, pendingComments, propertyRows, agoText, syncLine } from "../board.js";
+import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor, spaceChoices, resolveSpace, shouldAutoOpen, spaceForCard, KANBAN_COLUMNS, kanbanColumns, kanbanKey, backlogCount, REPO_COLORS, repoColor, metaLine, statusLines, targetTag, priorityColor, headerCounts, needsYouCount, providerOf, modelChoices, effortChoices, fixChoice, cardLabels, labelStyle, luminance, contrast, isLightTheme, timeAgo, dateText, initials, statePill, columnTitle, eventRow, pendingComments, propertyRows, agoText, syncLine, tableRows, tableSort, parseTableSort, agentText, TABLE_COLUMNS, sortChoices } from "../board.js";
 
 const card = (o = {}) => ({ task: `#${o.number ?? 1}`, repo: "o/r", number: 1, title: "A title", url: "https://github.com/o/r/issues/1", column: "todo", doneTarget: "pr", harness: "claude", model: null, machine: null, terminal: null, warning: null, job: null, ghUpdatedAt: null, ...o });
 
@@ -654,3 +654,58 @@ assert.deepEqual(syncLine(sy({ lastErrorAt: at(60), lastError: "boom" }), NOW), 
 assert.deepEqual(syncLine(sy({ lastOkAt: at(10), lastErrorAt: at(300), lastError: "old" }), NOW), { text: "synced just now", failed: false });
 assert.equal(syncLine(sy({ lastErrorAt: at(60), lastError: "x".repeat(200) }), NOW).text.length, "sync failed 1 min ago: ".length + 80);
 assert.equal(syncLine(sy({ lastErrorAt: at(60), lastError: "a\nb" }), NOW).text, "sync failed 1 min ago: a b");
+
+// table view (#119)
+{
+  const t = (o) => card({ column: "ready", status: "Ready", ...o });
+  const cards = [
+    t({ number: 3, title: "banana", priority: "P2", size: "L", labels: [{ name: "zeta", color: null }], assignees: ["bo"], ghUpdatedAt: "2024-01-03T00:00:00Z" }),
+    t({ number: 1, title: "Apple", priority: "P0", size: "XS", assignees: ["ana"], ghUpdatedAt: "2024-01-01T00:00:00Z" }),
+    t({ number: 2, title: "cherry", priority: null, size: "M", labels: [{ name: "bug", color: null }], ghUpdatedAt: null }),
+    card({ number: 9, column: "todo" }),
+    card({ number: 4, column: "needs_you", ghUpdatedAt: "2024-01-02T00:00:00Z" }),
+    card({ number: 5, column: "done", status: "Done", ghUpdatedAt: "2024-01-01T00:00:00Z" }),
+    card({ number: 6, column: "done", status: "Done", ghUpdatedAt: "2024-01-05T00:00:00Z" }),
+  ];
+  const nums = (sort) => tableRows(cards, sort).map((c) => c.number);
+  assert.deepEqual(nums(null), [4, 1, 2, 3, 6, 5], "board order: kanban column by column, Done newest first, backlog left out");
+  assert.deepEqual(nums({ key: "board", dir: "asc" }), [4, 1, 2, 3, 6, 5]);
+  assert.deepEqual(nums({ key: "number", dir: "desc" }), [6, 5, 4, 3, 2, 1]);
+  assert.deepEqual(tableRows(cards, { key: "title", dir: "asc" }).map((c) => c.title).slice(-3), ["Apple", "banana", "cherry"]);
+  assert.deepEqual(tableRows(cards, { key: "title", dir: "desc" }).map((c) => c.title).slice(0, 3), ["cherry", "banana", "Apple"]);
+  // ties (no agent on any card, same column) fall back to the number, both directions
+  const ties = [t({ number: 8 }), t({ number: 7 }), t({ number: 9 })];
+  for (const key of ["agent", "column", "labels", "assignee"]) {
+    for (const dir of ["asc", "desc"]) assert.deepEqual(tableRows(ties, { key, dir }).map((c) => c.number), [7, 8, 9], `${key} ${dir} ties by number`);
+  }
+  assert.deepEqual(nums({ key: "priority", dir: "asc" }).slice(0, 2), [1, 3], "P0 before P2");
+  assert.deepEqual(nums({ key: "priority", dir: "desc" }).slice(0, 2), [3, 1]);
+  assert.ok(nums({ key: "priority", dir: "desc" }).slice(2).includes(2), "no priority sorts after those that have one, in both directions");
+  assert.deepEqual(nums({ key: "size", dir: "asc" }).slice(0, 3), [1, 2, 3], "XS < M < L");
+  assert.deepEqual(nums({ key: "updated", dir: "desc" }).slice(0, 3), [6, 3, 4]);
+  assert.equal(nums({ key: "updated", dir: "desc" }).at(-1), 2, "no time last");
+  assert.deepEqual(nums({ key: "assignee", dir: "asc" }).slice(0, 2), [1, 3]);
+  assert.deepEqual(nums({ key: "labels", dir: "asc" }).slice(0, 2), [2, 3]);
+  assert.deepEqual(nums({ key: "column", dir: "desc" }).slice(0, 2), [5, 6], "Done first when descending");
+  assert.equal(nums({ key: "column", dir: "asc" })[0], 4);
+  assert.equal(tableRows(cards, { key: "created", dir: "asc" }).length, 6, "a sort key of the board menu works too");
+  assert.equal(cards.length, 7, "the input is not changed");
+  assert.deepEqual(tableRows([], null), []);
+
+  assert.deepEqual(tableSort(null, "title"), { key: "title", dir: "asc" });
+  assert.deepEqual(tableSort({ key: "title", dir: "asc" }, "title"), { key: "title", dir: "desc" });
+  assert.deepEqual(tableSort({ key: "title", dir: "desc" }, "title"), { key: "title", dir: "asc" });
+  assert.deepEqual(tableSort({ key: "title", dir: "desc" }, "number"), { key: "number", dir: "asc" });
+  assert.deepEqual(tableSort({ key: "title", dir: "asc" }, "updated"), { key: "updated", dir: "desc" });
+
+  assert.deepEqual(parseTableSort('{"key":"size","dir":"desc"}'), { key: "size", dir: "desc" });
+  assert.equal(parseTableSort('{"key":"nope"}'), null);
+  assert.equal(parseTableSort("garbage"), null);
+  assert.equal(parseTableSort(null), null);
+  assert.ok(TABLE_COLUMNS.every((c) => c[2] > 0));
+
+  assert.equal(agentText(card()), "", "no agent started");
+  assert.equal(agentText(card({ agentId: "a", harness: "claude-code", model: "opus" })), "claude-code · opus");
+  assert.equal(agentText(card({ machine: { id: "m", name: "box" }, terminal: "t1", harness: "", model: null })), "box / t1");
+  assert.ok(sortChoices([card({ ghCreatedAt: "2024-01-01T00:00:00Z" })]).some((s) => s[0] === "created"), "Created is offered once cards carry ghCreatedAt");
+}

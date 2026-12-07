@@ -100,6 +100,19 @@ test('sync: unchanged items do not touch cards', async () => {
   assert.equal(new Date(c.updated_at).getFullYear(), 2020);
 });
 
+test('sync: a missing createdAt never nulls a stored creation time', async () => {
+  const issue = t.github.addIssue({ repo: REPO, number: 1, title: 'One', body: '', assignees: ['ana'], status: 'Ready' });
+  issue.createdAt = '2025-03-04T05:06:07.000Z';
+  await sync();
+  const created = async () => (await t.db.query('SELECT gh_created_at FROM tasks WHERE id = $1', [ID(1)])).rows[0].gh_created_at;
+  assert.equal(new Date(await created()).toISOString(), '2025-03-04T05:06:07.000Z');
+  // GitHub no longer reports a creation time (the fake serves null for a null createdAt)
+  issue.createdAt = null as any;
+  t.github.setIssue(REPO, 1, { title: 'Two' });
+  await sync();
+  assert.equal(new Date(await created()).toISOString(), '2025-03-04T05:06:07.000Z');
+});
+
 test('sync: unassigned card is archived; running card stays and assignee is told', async () => {
   t.github.addIssue({ repo: REPO, number: 1, title: 'Idle', body: '', assignees: ['ana'] });
   await runningCard(2, ['ana', 'bo']);

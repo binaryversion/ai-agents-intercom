@@ -69,6 +69,7 @@ cmp -s "$here/../../mod/intercom/main.js" "$HOME/.config/herdr-app/mods/intercom
 [ -f "$HOME/.config/herdr-app/mods/intercom/issue-view.js" ] || fail "issue-view.js not installed"
 [ -f "$HOME/.config/herdr-app/mods/intercom/filters-view.js" ] || fail "filters-view.js not installed"
 [ -f "$HOME/.config/herdr-app/mods/intercom/keys-view.js" ] || fail "keys-view.js not installed"
+[ -f "$HOME/.config/herdr-app/mods/intercom/table-view.js" ] || fail "table-view.js not installed"
 [ -f "$HOME/.config/herdr-app/mods/intercom/mod.json" ] || fail "mod.json not installed"
 rm -rf "$HOME/.config/herdr-app/mods"
 INTERCOM_SKIP_MOD=1 bash "$install" >/dev/null

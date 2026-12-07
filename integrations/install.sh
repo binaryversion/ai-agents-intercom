@@ -113,7 +113,7 @@ fi
 # --- Herdr mod: copied when Herdr is present ---
 if [ -z "${INTERCOM_SKIP_MOD:-}" ] && [ -d "$HOME/.config/herdr-app" ]; then
   mkdir -p "$HOME/.config/herdr-app/mods/intercom"
-  cp "$HERE/../mod/intercom/mod.json" "$HERE/../mod/intercom/main.js" "$HERE/../mod/intercom/seen.js" "$HERE/../mod/intercom/board.js" "$HERE/../mod/intercom/board-view.js" "$HERE/../mod/intercom/card-view.js" "$HERE/../mod/intercom/show.js" "$HERE/../mod/intercom/markdown.js" "$HERE/../mod/intercom/markdown-view.js" "$HERE/../mod/intercom/issue-view.js" "$HERE/../mod/intercom/filters-view.js" "$HERE/../mod/intercom/keys-view.js" "$HOME/.config/herdr-app/mods/intercom/"
+  cp "$HERE/../mod/intercom/mod.json" "$HERE/../mod/intercom/main.js" "$HERE/../mod/intercom/seen.js" "$HERE/../mod/intercom/board.js" "$HERE/../mod/intercom/board-view.js" "$HERE/../mod/intercom/card-view.js" "$HERE/../mod/intercom/show.js" "$HERE/../mod/intercom/markdown.js" "$HERE/../mod/intercom/markdown-view.js" "$HERE/../mod/intercom/issue-view.js" "$HERE/../mod/intercom/filters-view.js" "$HERE/../mod/intercom/keys-view.js" "$HERE/../mod/intercom/table-view.js" "$HOME/.config/herdr-app/mods/intercom/"
 fi
 
 # --- Server, login, machine registration ---

@@ -36,7 +36,7 @@ function itemNode(i) {
     fieldValues: { nodes: [...fv('Status', i.status), ...fv('Priority', i.priority), ...fv('Size', i.size)] },
     content: {
       __typename: 'Issue', id: i.nodeId, number: i.number, title: i.title, body: i.body,
-      state: i.state === 'open' ? 'OPEN' : 'CLOSED', updatedAt: i.updatedAt,
+      state: i.state === 'open' ? 'OPEN' : 'CLOSED', createdAt: i.createdAt ?? '2024-01-01T00:00:00Z', updatedAt: i.updatedAt,
       url: `https://github.com/${i.repo}/issues/${i.number}`,
       repository: { nameWithOwner: i.repo },
       assignees: { nodes: i.assignees.map((login) => ({ login })) },
@@ -186,7 +186,7 @@ http.createServer((req, res) => {
         repo: body.repo, number: body.number, nodeId: `I_kwDOAbCdEf${String(n).padStart(6, '0')}`,
         itemId: `PVTI_lADOAbCdEf4AAWxyzgAb${String(n).padStart(4, '0')}`,
         title: body.title, body: body.body ?? '', assignees: body.assignees ?? [], state: 'open',
-        status: body.status ?? null, priority: null, size: null, updatedAt: now(), comments: [], labels: [], subIssues: body.subIssues,
+        status: body.status ?? null, priority: null, size: null, createdAt: body.createdAt ?? now(), updatedAt: now(), comments: [], labels: [], subIssues: body.subIssues,
       };
       issues.push(issue);
       return json(201, { number: issue.number });
