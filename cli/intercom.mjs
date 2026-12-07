@@ -527,9 +527,20 @@ cmd('issue', async ({ pos, flags }) => {
 });
 
 cmd('comment', async ({ pos, flags }) => {
-  if (pos.length < 2) throw new CliError('usage: intercom comment <task> <text>');
+  const usage = 'usage: intercom comment <task> <text> | intercom comment <task> --file <path> | intercom comment <task> - (reads stdin) [--client-id id]';
+  if (pos.length < 1) throw new CliError(usage);
+  let text;
+  if (flags.file) {
+    if (pos.length !== 1) throw new CliError(usage);
+    try { text = fs.readFileSync(flags.file, 'utf8'); } catch (e) { throw new CliError(`cannot read ${flags.file}: ${e.message}`); }
+  } else if (pos.length === 2 && pos[1] === '-') text = fs.readFileSync(0, 'utf8');
+  else if (pos.length >= 2) text = pos.slice(1).join(' ');
+  else throw new CliError(usage);
+  if (!text.trim()) throw new CliError('the comment is empty');
   const who = personIdentity(flags);
-  const r = await api('POST', `/tasks/${taskPath(pos[0])}/comment`, { body: pos.slice(1).join(' ') }, who.token);
+  // one clientId per command (or the caller's own): api()'s retries and a repeated command are one comment
+  const clientId = typeof flags['client-id'] === 'string' && flags['client-id'] ? flags['client-id'] : randomUUID();
+  const r = await api('POST', `/tasks/${taskPath(pos[0])}/comment`, { body: text, clientId }, who.token);
   flags.json ? printJson(r) : out(`comment queued on ${pos[0]}`);
 });
 
