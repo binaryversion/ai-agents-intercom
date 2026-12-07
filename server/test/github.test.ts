@@ -9,7 +9,7 @@ import { createGithub, type GhError } from '../src/github.ts';
 let gh: FakeGithub;
 before(async () => { gh = new FakeGithub(); await gh.start(); });
 after(async () => { await gh.close(); });
-beforeEach(() => { gh.app = null; gh.installations = []; gh.rejectApi = false; gh.mints = 0; gh.issues = []; gh.extraItems = []; gh.pageSize = 100; gh.calls = []; });
+beforeEach(() => { gh.app = null; gh.installations = []; gh.rejectApi = false; gh.mints = 0; gh.issues = []; gh.extraItems = []; gh.labelInfo.clear(); gh.repoLabels.clear(); gh.unreadableRepos.clear(); gh.pageSize = 100; gh.calls = []; });
 
 function client(fetchFn: typeof fetch = fetch, token = gh.botToken, timeoutMs?: number) {
   const config = loadConfig({
@@ -31,7 +31,7 @@ test('github: projectItems maps issue items', async () => {
   const i = items[0];
   assert.deepEqual({ ...i, itemId: '', projectId: '', issueNodeId: '', updatedAt: '' }, {
     itemId: '', projectId: '', issueNodeId: '', repo: 'acme/app', number: 7, title: 'Seven', body: 'b',
-    url: 'https://github.com/acme/app/issues/7', state: 'closed', assignees: ['ana', 'bo'], status: 'Ready', priority: 'P1', size: 'M', updatedAt: '',
+    url: 'https://github.com/acme/app/issues/7', state: 'closed', assignees: ['ana', 'bo'], status: 'Ready', priority: 'P1', size: 'M', labels: [], updatedAt: '',
   });
   assert.equal(i.projectId, gh.projectId);
   assert.equal(i.itemId, gh.issue('acme/app', 7)!.itemId);
@@ -57,6 +57,15 @@ test('github: projectItems skips drafts, pull requests and null content; updated
   assert.equal(items[1].updatedAt, b.itemUpdatedAt);
   b.itemUpdatedAt = '2000-01-01T00:00:00.000Z';
   assert.equal((await client().projectItems())[1].updatedAt, b.updatedAt);
+});
+
+test('github: projectItems carries the labels, sorted; repoLabels returns colours and fails for an unreadable repo', async () => {
+  gh.addIssue({ repo: 'acme/app', number: 1, title: 'A', body: '', assignees: [] }).labels.push('b', 'a');
+  gh.setLabelColor('acme/app', 'a', 'AABBCC', 'desc');
+  assert.deepEqual((await client().projectItems())[0].labels, ['a', 'b']);
+  assert.deepEqual(await client().repoLabels('acme/app'), [{ name: 'a', color: 'aabbcc', description: 'desc' }, { name: 'b', color: 'ededed', description: null }]);
+  gh.unreadableRepos.add('acme/app');
+  assert.equal((await fails(client().repoLabels('acme/app'))).kind, 'fatal');
 });
 
 test('github: statusField returns option ids and is cached', async () => {

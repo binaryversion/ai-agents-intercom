@@ -7,7 +7,7 @@ import { buildApp } from '../src/app.ts';
 
 export const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL ?? 'postgres://postgres:test@localhost:55432/postgres';
 
-const TABLES = ['cleanup_jobs', 'start_jobs', 'outbox', 'gh_comments', 'cards', 'machine_repos', 'sync_state', 'deliveries', 'messages', 'tokens', 'agents', 'tasks', 'machines', 'persons'];
+const TABLES = ['cleanup_jobs', 'start_jobs', 'outbox', 'gh_comments', 'cards', 'machine_repos', 'sync_state', 'repo_labels', 'deliveries', 'messages', 'tokens', 'agents', 'tasks', 'machines', 'persons'];
 
 export async function resetDb(db: Db): Promise<void> {
   await db.query(`TRUNCATE ${TABLES.join(', ')} RESTART IDENTITY CASCADE`);
@@ -42,6 +42,11 @@ export async function resetDb(db: Db): Promise<void> {
  * SetStatus  variables { project, item, field, option }   (option is the option id)
  *   { data: { updateProjectV2ItemFieldValue: { projectV2Item: { id } } } }
  *
+ * RepoLabels  variables { owner, name }
+ *   { data: { repository: { labels: { pageInfo: { hasNextPage, endCursor }, nodes: [{ name, color, description }] } } } }  (variables also cursor)
+ *   Colours come from setLabelColor (default ededed); repos in `unreadableRepos` answer repository null plus a NOT_FOUND error.
+ *   Items carry labels: { nodes: [{ name }] }.
+ *
  * Non-issue items: addExtraItem('DraftIssue'|'PullRequest'|null) adds items whose content is that type (content: { __typename } / null).
  * Item updatedAt may differ from content.updatedAt (FakeIssue.itemUpdatedAt).
  * GraphQL errors: failNextGraphql(errors) answers the next /graphql with 200 + errors; unresolved project returns NOT_FOUND errors with projectV2: null.
@@ -72,6 +77,12 @@ export class FakeGithub {
   calls: { method: string; path: string }[] = [];
   issues: FakeIssue[] = [];
   repoLabels = new Map<string, Set<string>>();
+  /** Label colour and description per repo and label name; a label without an entry has colour ededed. */
+  labelInfo = new Map<string, Map<string, { color: string; description: string | null }>>();
+  /** Repos the App cannot read: the RepoLabels query answers repository null. */
+  unreadableRepos = new Set<string>();
+  /** Labels per RepoLabels page (GitHub allows 100). */
+  labelPageSize = 100;
   server: http.Server;
   url = '';
   /** Project items whose content is not an Issue (DraftIssue, PullRequest, or null). */
@@ -222,6 +233,21 @@ export class FakeGithub {
         },
       } } } });
     }
+    if (/\bRepoLabels\b/.test(q)) {
+      const repo = `${v.owner}/${v.name}`;
+      if (this.unreadableRepos.has(repo)) return json(200, { data: { repository: null }, errors: [{ type: 'NOT_FOUND', path: ['repository'], message: `Could not resolve to a Repository with the name '${repo}'.` }] });
+      const names = new Set([...(this.repoLabels.get(repo) ?? []), ...(this.labelInfo.get(repo)?.keys() ?? []), ...this.issues.filter((i) => i.repo === repo).flatMap((i) => i.labels)]);
+      const all = [...names].map((name) => {
+        const info = this.labelInfo.get(repo)?.get(name);
+        return { name, color: info?.color ?? 'ededed', description: info?.description ?? null };
+      });
+      const start = v.cursor ? Number(Buffer.from(String(v.cursor), 'base64').toString('utf8')) : 0;
+      const page = all.slice(start, start + this.labelPageSize);
+      const end = start + page.length;
+      return json(200, { data: { repository: { labels: {
+        pageInfo: { hasNextPage: end < all.length, endCursor: Buffer.from(String(end)).toString('base64') }, nodes: page,
+      } } } });
+    }
     if (/\bSetStatus\b/.test(q)) {
       const issue = this.issues.find((i) => i.itemId === v.item);
       const option = STATUS_OPTIONS.find((n) => this.optionId(n) === v.option);
@@ -255,6 +281,7 @@ export class FakeGithub {
         url: `https://github.com/${i.repo}/issues/${i.number}`,
         repository: { nameWithOwner: i.repo },
         assignees: { nodes: i.assignees.map((login) => ({ login })) },
+        labels: { nodes: i.labels.map((name) => ({ name })) },
       },
     };
   }
@@ -276,7 +303,8 @@ export class FakeGithub {
         if (set.has(body.name)) return json(422, { message: 'Validation Failed', errors: [{ code: 'already_exists' }] });
         set.add(body.name);
         this.repoLabels.set(m[1], set);
-        return json(201, { name: body.name, color: body.color });
+        this.setLabelColor(m[1], body.name, body.color ?? 'ededed');
+      return json(201, { name: body.name, color: body.color });
       }
       return notFound();
     }
@@ -339,12 +367,20 @@ export class FakeGithub {
     return issue;
   }
 
+  /** Gives a label of a repo its colour (as GitHub returns it: six hex digits, any case) and description. */
+  setLabelColor(repo: string, name: string, color: string, description: string | null = null): void {
+    const m = this.labelInfo.get(repo) ?? new Map();
+    m.set(name, { color, description });
+    this.labelInfo.set(repo, m);
+    this.repoLabels.set(repo, (this.repoLabels.get(repo) ?? new Set<string>()).add(name));
+  }
+
   removeFromProject(repo: string, number: number): void {
     const i = this.issue(repo, number);
     if (i) i.itemId = null;
   }
 
-  setIssue(repo: string, number: number, patch: Partial<Pick<FakeIssue, 'title' | 'body' | 'assignees' | 'state' | 'status' | 'priority' | 'size'>>): FakeIssue {
+  setIssue(repo: string, number: number, patch: Partial<Pick<FakeIssue, 'title' | 'body' | 'assignees' | 'state' | 'status' | 'priority' | 'size' | 'labels'>>): FakeIssue {
     const i = this.issue(repo, number);
     if (!i) throw new Error(`no issue ${repo}#${number}`);
     Object.assign(i, patch);

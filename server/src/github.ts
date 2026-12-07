@@ -10,13 +10,17 @@ export const NO_STATUS_FIELD = 'GitHub project has no Status field';
 export type ProjectItem = {
   itemId: string; projectId: string; issueNodeId: string; repo: string; number: number; title: string; body: string;
   url: string; state: 'open' | 'closed'; assignees: string[]; status: string | null; priority: string | null; size: string | null;
-  updatedAt: string;
+  updatedAt: string; labels: string[];
 };
+
+export type RepoLabel = { name: string; color: string; description: string | null };
 
 export type Github = {
   graphql<T>(operationName: string, query: string, variables: object): Promise<T>;
   rest<T>(method: string, path: string, body?: object): Promise<T>;
   projectItems(): Promise<ProjectItem[]>;
+  /** The labels of a repo (first 100) with their colours; throws like graphql() when the repo is not readable. */
+  repoLabels(repo: string): Promise<RepoLabel[]>;
   statusField(): Promise<{ projectId: string; fieldId: string; options: Record<string, string> }>;
 };
 
@@ -66,12 +70,22 @@ const ITEMS_QUERY = `query ProjectItems($login: String!, $number: Int!, $cursor:
                 id number title body state updatedAt url
                 repository { nameWithOwner }
                 assignees(first: 20) { nodes { login } }
+                labels(first: 50) { nodes { name } }
               }
             }
           }
         }
       }
     }
+  }
+}`;
+
+/** The most labels of one repo that are read (5 pages of 100). */
+const MAX_REPO_LABELS = 500;
+
+const LABELS_QUERY = `query RepoLabels($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    labels(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { name color description } }
   }
 }`;
 
@@ -189,12 +203,37 @@ export function createGithub(config: Config, fetchFn: typeof fetch, opts: { time
           title: c.title, body: c.body ?? '', url: c.url, state: c.state === 'CLOSED' ? 'closed' : 'open',
           assignees: (c.assignees?.nodes ?? []).map((a: any) => a.login),
           status: field('Status'), priority: field('Priority'), size: field('Size'),
+          // only the first 50 labels of an issue are read; an issue with more shows those 50
+          labels: (c.labels?.nodes ?? []).filter((l: any) => typeof l?.name === 'string').map((l: any) => l.name as string).sort(),
           updatedAt: Date.parse(itemAt) >= Date.parse(issueAt) ? itemAt : issueAt,
         });
       }
       if (!p.items.pageInfo.hasNextPage) return out;
       cursor = p.items.pageInfo.endCursor;
     }
+  }
+
+  async function repoLabels(repo: string): Promise<RepoLabel[]> {
+    const [owner, name] = repo.split('/');
+    const out: RepoLabel[] = [];
+    let cursor: string | null = null;
+    while (out.length < MAX_REPO_LABELS) {
+      const data: { repository: null | { labels: { pageInfo?: { hasNextPage: boolean; endCursor: string | null }; nodes: any[] } } } =
+        await graphql('RepoLabels', LABELS_QUERY, { owner, name, cursor });
+      if (!data?.repository) throw ghError('fatal', 200, `GitHub repository ${repo} not found`);
+      const l = data.repository.labels;
+      for (const n of l?.nodes ?? []) {
+        if (typeof n?.name !== 'string') continue;
+        out.push({
+          name: n.name,
+          color: typeof n.color === 'string' && /^[0-9a-f]{6}$/i.test(n.color) ? n.color.toLowerCase() : 'ededed',
+          description: typeof n.description === 'string' ? n.description : null,
+        });
+      }
+      if (!l?.pageInfo?.hasNextPage) break;
+      cursor = l.pageInfo.endCursor;
+    }
+    return out.slice(0, MAX_REPO_LABELS);
   }
 
   async function statusField() {
@@ -205,5 +244,5 @@ export function createGithub(config: Config, fetchFn: typeof fetch, opts: { time
     return statusCache;
   }
 
-  return { graphql, rest, projectItems, statusField };
+  return { graphql, rest, projectItems, repoLabels, statusField };
 }
