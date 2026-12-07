@@ -9,7 +9,7 @@ archiving cards are a person's acts: the server records them as that person, so 
 
 ## Know your Space
 
-- Your terminal is `$HC_TERMINAL_ID`. `hc get $HC_TERMINAL_ID` shows its `where` (`<Space> / <tab>`). Your Space is
+- Your terminal is `$HC_TERMINAL_ID`. `hc get $HC_TERMINAL_ID` shows its `where` label (`<Space> / <tab>`). Your Space is
   the part before the slash.
 - `hc ls` lists terminals with their `where`, `agent`, `status` (working, idle, done, blocked, error) and `cwd`.
   Only the ones whose `where` starts with your Space are yours.

@@ -47,7 +47,9 @@ if (cmd === 'ls') {
   const gs = t.getStatus ?? t.status; // getStatus: what `get` reports when it differs from `ls` (the terminal changed in between)
   const status = gs ? { app: t.agent, state: gs } : null;
   const fin = t.finished ? { exit_code: t.finished.exit_code } : {};
-  process.stdout.write(JSON.stringify({ address: t.address, name: t.name ?? null, cwd: t.cwd ?? null, where: t.where ?? null, state: t.finished ? 'finished' : 'live', status, labels: t.labels ?? {}, ...fin }) + '\n');
+  // like real hc: `where` and the Space id are labels in `get` (a top-level field only in `ls`)
+  const labels = { ...(t.labels ?? {}), ...(t.where ? { where: t.where } : {}), ...(t.space ? { 'herdr.space': t.space } : {}) };
+  process.stdout.write(JSON.stringify({ address: t.address, name: t.name ?? null, cwd: t.cwd ?? null, state: t.finished ? 'finished' : 'live', status, labels, ...fin }) + '\n');
 } else if (cmd === 'read') {
   const t = find(pos[0]);
   if (!t) fail(1, 'not_found', `no terminal ${pos[0]}`);

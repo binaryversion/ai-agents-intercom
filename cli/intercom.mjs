@@ -688,9 +688,15 @@ async function maestroPrompt(person) {
   }
 }
 
-/** The Herdr Space of this terminal: the part of hc's `where` ("<Space> / <tab>") before the slash; null if unknown. */
+/**
+ * The Herdr Space of this terminal, from `hc get`'s labels: its stable id (`herdr.space`, kept across renames), else
+ * the Space name, the part of `where` ("<Space> / <tab>") before the slash; null if unknown.
+ */
 function hcSpace(terminal) {
-  const where = hc(['get', terminal, '--json']).json?.where;
+  const labels = hc(['get', terminal, '--json']).json?.labels ?? {};
+  const id = labels['herdr.space'];
+  if (typeof id === 'string' && id.trim()) return id.trim();
+  const where = labels.where;
   if (typeof where !== 'string' || !where.trim()) return null;
   return where.split(' / ')[0].trim() || null;
 }
@@ -705,6 +711,8 @@ async function maestroIdentity(person) {
   const terminal = process.env.HC_TERMINAL_ID;
   if (!person) { log('intercom: several people are logged in here: the Maestro runs without an agent identity (use intercom maestro --as <login> ...)'); return null; }
   if (!terminal) { log('intercom: not inside an hc terminal: the Maestro runs without an agent identity'); return null; }
+  // the SessionStart hook registers the agent with this machine's token, and hides a failure: say it here
+  if (!readJson(machineFile())) { log('intercom: this computer is not registered as a machine (intercom machine add <name>): the Maestro runs without an agent identity'); return null; }
   const space = hcSpace(terminal) ?? '(no space)';
   const key = `${person.login}\n${space}`;
   const known = readJson(maestroTasksFile()) ?? {};

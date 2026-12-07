@@ -134,8 +134,10 @@ test('maestro fetches the prompt, caches it (mode 600) and builds the harness ar
 
 test('maestro is an agent of its own: one ad-hoc task per person and Space, registered by the session hook', async () => {
   const hc = fakeHc(h.dir, [
-    { address: 't5', agent: 'claude-code', status: 'idle', where: 'Ops / 2' },
-    { address: 't6', agent: 'codex', status: 'idle', where: 'Web / 1' },
+    { address: 't5', agent: 'claude-code', status: 'idle', where: 'Ops / 2', space: 'sp-ops' },
+    { address: 't6', agent: 'codex', status: 'idle', where: 'Web / 1', space: 'sp-web' },
+    { address: 't7', agent: 'claude-code', status: 'idle', where: 'Ops renamed / 3', space: 'sp-ops' },
+    { address: 't8', agent: 'claude-code', status: 'idle', where: 'Web / 2' },
   ]);
   assert.equal((await cli(['machine', 'add', 'laptop'])).code, 0);
   const inT = (t, args, env = {}) => cli(args, { ...hc.env, HC_TERMINAL_ID: t, ...env });
@@ -148,6 +150,11 @@ test('maestro is an agent of its own: one ad-hoc task per person and Space, regi
   assert.deepEqual(JSON.parse((await inT('t5', ['maestro', 'claude'], DRY)).stdout).env, env);
   const other = JSON.parse((await inT('t6', ['maestro', 'codex'], DRY)).stdout).env;
   assert.notEqual(other.INTERCOM_TASK, env.INTERCOM_TASK);
+  // the Space id, not its name, picks the task: a renamed Space keeps it
+  assert.deepEqual(JSON.parse((await inT('t7', ['maestro', 'claude'], DRY)).stdout).env, env);
+  // no Space id: the name from `where` (a Space name is not an id, so this is a task of its own)
+  const byName = JSON.parse((await inT('t8', ['maestro', 'claude'], DRY)).stdout).env;
+  assert.notEqual(byName.INTERCOM_TASK, env.INTERCOM_TASK);
   // what the SessionStart hook runs with that environment, then the Maestro's own messages
   const reg = await inT('t5', ['register', '--task', env.INTERCOM_TASK, '--harness', 'claude-code', '--quiet'], { INTERCOM_USER: 'ana' });
   assert.equal(reg.code, 0, reg.stderr);
