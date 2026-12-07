@@ -57,6 +57,8 @@ cd deploy && docker compose up -d --build
 
 Migrations run on app start; Postgres data and backups persist in named volumes. Never use `down -v` in production (it deletes the volumes).
 
+The Approve form offers the provider, model and effort lists the server keeps, and the server refuses a value not in them; to add a model, edit `server/src/catalog.ts` and redeploy the server.
+
 Then on each developer machine, in its checkout: `git pull` and re-run the installer (next section) so the CLI,
 hooks, waker and panel match the server.
 

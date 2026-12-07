@@ -166,7 +166,7 @@ function baseLine(card, question) {
 export function cardActions(card, question) {
   const a = [];
   if (card.column === "todo") a.push("approve");
-  else if (card.column === "ready") a.push("start", "approve");
+  else if (card.column === "ready") a.push("approve", "start"); // Approve first: a card can reach Ready from GitHub without one
   else if (card.column === "needs_you") { if (question) a.push("reply"); if (!question || card.warning) a.push("start"); if (card.terminal) a.push("show"); }
   else if (card.column === "running") a.push("show");
   else if (card.column === "done") a.push("archive");
@@ -264,4 +264,32 @@ export function shouldAutoOpen(card, saved, opened, now) {
 // The space saved at Start, only when it was chosen on this card's machine (ids and names are per machine).
 export function spaceForCard(saved, card) {
   return saved && saved.machineId === card.machine?.id ? saved : null;
+}
+
+// Approve form: the provider / model / effort lists come from the server's catalog (GET /board `catalog`).
+// A selection is { harness, model, effort }; model and effort are null for "Default".
+export function providerOf(catalog, harness) {
+  return (catalog ?? []).find((p) => p.harness === harness) ?? null;
+}
+
+// The provider's models. A current model the catalog does not have is added last, so opening the form never loses it.
+export function modelChoices(catalog, harness, current) {
+  const models = providerOf(catalog, harness)?.models ?? [];
+  const cur = current === "" ? null : current ?? null;
+  if (cur === null || models.some((m) => m.id === cur)) return models;
+  return [...models, { id: cur, label: `${cur} (not in list)`, efforts: [] }];
+}
+
+export function effortChoices(catalog, harness, modelId) {
+  const id = modelId === "" ? null : modelId ?? null;
+  return providerOf(catalog, harness)?.models.find((m) => m.id === id)?.efforts ?? [];
+}
+
+// Makes a selection consistent after the user changed `changed` ("harness" or "model"). A new provider resets the
+// model and the effort to Default; a new model keeps the effort only if it offers it.
+export function fixChoice(catalog, sel, changed) {
+  const out = { harness: sel.harness, model: sel.model ?? null, effort: sel.effort ?? null };
+  if (changed === "harness") { out.model = null; out.effort = null; }
+  else if (changed === "model" && out.effort !== null && !effortChoices(catalog, out.harness, out.model).includes(out.effort)) out.effort = null;
+  return out;
 }

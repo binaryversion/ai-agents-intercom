@@ -3,7 +3,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { loadSeen, oneLine } from "./seen.js";
-import { groupCards, kanbanColumns, backlogCount, headerCounts, needsYouCount, questionFor, cardActions, boardToastItems, machineChoices, nextBoardSeen, agentTarget, herdrKnows, tabName, spaceChoices, shouldAutoOpen, spaceForCard } from "./board.js";
+import { groupCards, kanbanColumns, backlogCount, headerCounts, needsYouCount, questionFor, cardActions, boardToastItems, machineChoices, nextBoardSeen, agentTarget, herdrKnows, tabName, spaceChoices, shouldAutoOpen, spaceForCard, providerOf, modelChoices, effortChoices, fixChoice } from "./board.js";
 import { showAgent } from "./show.js";
 import { renderCard, renderGroup, themed } from "./card-view.js";
 import { theme, notify, checking, machines, spaces } from "herdr";
@@ -11,7 +11,7 @@ import { theme, notify, checking, machines, spaces } from "herdr";
 const SEEN_BOARD_KEY = "seenBoard"; // per login: seenBoard:<login>
 const MAX_TOASTS = 3;
 const TARGETS = ["none", "local", "draft-pr", "pr-ready", "merged"];
-const HARNESSES = ["claude-code", "codex"];
+const HARNESSES = ["claude-code", "codex"]; // only without a server catalog (older server)
 const SECTION_COLORS = { needs_you: "blocked", running: "working", ready: "ansi3", done: "done", todo: "dim" };
 const COLUMN_WIDTH = 300; // kanban columns keep this width; the row scrolls sideways when the tab is narrower
 
@@ -28,6 +28,7 @@ export class BoardView {
   constructor(panel) {
     this.panel = panel;
     this.cards = [];
+    this.catalog = null;    // provider / model / effort lists from the server; null on an older server
     this.machines = [];
     this.filterInput = null; // made by makeInputs() from the panel's init
     this.busy = false;
@@ -69,6 +70,7 @@ export class BoardView {
     this.boardError = null;
     this.cards = data.cards ?? [];
     this.machines = data.machines ?? [];
+    this.catalog = Array.isArray(data.catalog) ? data.catalog : null;
     this.pruneForm();
     this.toast();
     this.autoOpen(cx);
@@ -213,7 +215,9 @@ export class BoardView {
       i.model.set_value(card.model ?? "");
       i.effort.set_value(card.effort ?? "");
       this.form = { type: "approve", key, card, target: card.doneTarget ?? "none", harness: card.harness ?? "claude-code",
-        model0: card.model ?? "", effort0: card.effort ?? "" };
+        harness0: card.harness ?? "claude-code", model0: card.model ?? "", effort0: card.effort ?? "",
+        // catalog drop-downs: the chosen values (null = Default) and the one open list ("harness"|"model"|"effort")
+        sel: { harness: card.harness ?? "claude-code", model: card.model || null, effort: card.effort || null }, open: null };
     }
     cx.notify();
   }
@@ -239,11 +243,15 @@ export class BoardView {
     const f = this.form;
     if (!f) return;
     const i = this.approveInputs();
-    const model = i.model.value().trim();
-    const effort = i.effort.value().trim();
+    const useCatalog = Boolean(this.catalog);
+    const model = useCatalog ? f.sel.model ?? "" : i.model.value().trim();
+    const effort = useCatalog ? f.sel.effort ?? "" : i.effort.value().trim();
+    const harness = useCatalog ? f.sel.harness : f.harness;
     this.form = null;
     // a changed value is sent even when empty: that clears it on the card
-    this.act("approve", ["approve", ...this.panel.asArgs(), "--target", f.target, "--harness", f.harness,
+    // only changed values are sent: the server checks them against the catalog, and a card holding a value the
+    // catalog no longer has can still be re-approved for its target
+    this.act("approve", ["approve", ...this.panel.asArgs(), "--target", f.target, ...(harness !== f.harness0 ? ["--harness", harness] : []),
       ...(model !== f.model0 ? ["--model", model] : []), ...(effort !== f.effort0 ? ["--effort", effort] : []),
       "--", f.card.task], f.card.task, cx);
     cx.notify();
@@ -304,19 +312,64 @@ export class BoardView {
         .when(c.isNew, (el) => el.child(div().text_size(11).text_color(t.dim).child("new")))));
   }
 
+  // A drop-down: a trigger row "Label: value ▾" that toggles an inline list under it (in the form's flow, not a
+  // popup). One list is open at a time (f.open); picking an option closes it.
+  dropdown(card, f, key, label, value, options, onPick) {
+    const t = theme();
+    const open = f.open === key;
+    const trigger = h_flex().id(`dd-${key}-${card.task}`).gap(6).px(8).h(28).items_center().rounded(6).border_1().border_color(t.input).bg(t.background)
+      .cursor_pointer().on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); f.open = open ? null : key; cx.notify(); })
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(value))
+      .child(div().text_size(11).text_color(t.dim).child(open ? "▴" : "▾"));
+    return v_flex().gap(2)
+      .child(trigger)
+      .when(open, (el) => el.child(v_flex().gap(2).pl(8)
+        .children(options.map((o) => h_flex().id(`dd-${key}-${card.task}-${o.id ?? "default"}`).gap(6).px(4).py(2).rounded(4)
+          .cursor_pointer().on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); f.open = null; onPick(o.id); cx.notify(); })
+          .child(div().text_size(12).text_color(o.selected ? t.accent : t.foreground).child(o.label))))));
+  }
+
   approveForm(card) {
     const t = theme();
     const f = this.form;
     const b = (id, text, action, opts) => this.panel.button(`${id}-${card.task}`, text, action, opts);
     const field = (state) => Input.new(state).h(28).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground);
+    const label = (text) => div().text_size(11).font_semibold().text_color(t.muted).child(text);
     const i = this.approveInputs();
+    const cat = this.catalog;
+    const targets = v_flex().gap(4)
+      .child(label("Done when"))
+      .child(h_flex().gap(6).flex_wrap().children(TARGETS.map((x) => b(`tg-${x}`, x, (cx) => { f.target = x; cx.notify(); }, { primary: f.target === x }))));
+    const buttons = h_flex().gap(6)
+      .child(b("approve-go", "Approve", (cx) => this.doApprove(cx), { primary: true }))
+      .child(b("approve-cancel", "Cancel", (cx) => { this.form = null; cx.notify(); }));
+    if (!cat) {
+      return v_flex().gap(6).pt(4)
+        .child(targets)
+        .child(h_flex().gap(6).flex_wrap().children(HARNESSES.map((x) => b(`hn-${x}`, x, (cx) => { f.harness = x; cx.notify(); }, { primary: f.harness === x }))))
+        .child(h_flex().gap(6).child(div().flex_1().child(field(i.model))).child(div().flex_1().child(field(i.effort))))
+        .child(buttons);
+    }
+    const sel = f.sel;
+    const apply = (changed, patch) => { f.sel = fixChoice(cat, { ...f.sel, ...patch }, changed); };
+    const provider = providerOf(cat, sel.harness);
+    // the card's own model is offered as "(not in list)" only under its own provider
+    const models = modelChoices(cat, sel.harness, sel.harness === f.card.harness ? f.card.model || null : null);
+    const efforts = effortChoices(cat, sel.harness, sel.model);
+    const modelLabel = models.find((m) => m.id === sel.model)?.label ?? sel.model ?? "Default";
     return v_flex().gap(6).pt(4)
-      .child(h_flex().gap(6).flex_wrap().children(TARGETS.map((x) => b(`tg-${x}`, x, (cx) => { f.target = x; cx.notify(); }, { primary: f.target === x }))))
-      .child(h_flex().gap(6).flex_wrap().children(HARNESSES.map((x) => b(`hn-${x}`, x, (cx) => { f.harness = x; cx.notify(); }, { primary: f.harness === x }))))
-      .child(h_flex().gap(6).child(div().flex_1().child(field(i.model))).child(div().flex_1().child(field(i.effort))))
-      .child(h_flex().gap(6)
-        .child(b("approve-go", "Approve", (cx) => this.doApprove(cx), { primary: true }))
-        .child(b("approve-cancel", "Cancel", (cx) => { this.form = null; cx.notify(); })));
+      .child(targets)
+      .child(v_flex().gap(4).child(label("Provider"))
+        .child(this.dropdown(card, f, "harness", "Provider", provider?.label ?? sel.harness,
+          cat.map((p) => ({ id: p.harness, label: p.label, selected: p.harness === sel.harness })), (id) => apply("harness", { harness: id }))))
+      .child(v_flex().gap(4).child(label("Model"))
+        .child(this.dropdown(card, f, "model", "Model", modelLabel,
+          models.map((m) => ({ id: m.id, label: m.label, selected: m.id === sel.model })), (id) => apply("model", { model: id }))))
+      .when(efforts.length > 0, (el) => el.child(v_flex().gap(4).child(label("Effort"))
+        .child(this.dropdown(card, f, "effort", "Effort", sel.effort ?? "Default",
+          [{ id: null, label: "Default", selected: sel.effort === null }, ...efforts.map((e) => ({ id: e, label: e, selected: sel.effort === e }))],
+          (id) => apply(undefined, { effort: id })))))
+      .child(buttons);
   }
 
   setTodoOpen(open, cx) {

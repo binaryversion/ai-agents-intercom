@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor, spaceChoices, resolveSpace, shouldAutoOpen, spaceForCard, KANBAN_COLUMNS, kanbanColumns, kanbanKey, backlogCount, REPO_COLORS, repoColor, metaLine, statusLines, targetTag, priorityColor, headerCounts, needsYouCount } from "../board.js";
+import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor, spaceChoices, resolveSpace, shouldAutoOpen, spaceForCard, KANBAN_COLUMNS, kanbanColumns, kanbanKey, backlogCount, REPO_COLORS, repoColor, metaLine, statusLines, targetTag, priorityColor, headerCounts, needsYouCount, providerOf, modelChoices, effortChoices, fixChoice } from "../board.js";
 
 const card = (o = {}) => ({ task: `#${o.number ?? 1}`, repo: "o/r", number: 1, title: "A title", url: "https://github.com/o/r/issues/1", column: "todo", doneTarget: "pr", harness: "claude", model: null, machine: null, terminal: null, warning: null, job: null, ghUpdatedAt: null, ...o });
 
@@ -91,7 +91,7 @@ assert.equal(cardLine(card({ column: "todo" })), "claude · pr");
 // cardActions
 const q = { body: "?" };
 assert.deepEqual(cardActions(card({ column: "todo" }), null), ["approve", "open"]);
-assert.deepEqual(cardActions(card({ column: "ready" }), null), ["start", "approve", "open"]);
+assert.deepEqual(cardActions(card({ column: "ready" }), null), ["approve", "start", "open"]);
 assert.deepEqual(cardActions(card({ column: "needs_you" }), q), ["reply", "open"]);
 assert.deepEqual(cardActions(card({ column: "needs_you" }), null), ["start", "open"]);
 assert.deepEqual(cardActions(card({ column: "running" }), null), ["show", "open"]);
@@ -362,3 +362,26 @@ assert.equal(needsYouCount([], []), 0);
 assert.equal(needsYouCount(nyCards, []), 2);
 assert.equal(needsYouCount(nyCards, [{ kind: "question", task: "#1", short: "a" }, { kind: "request", task: "#2", short: "b" }]), 2);
 assert.equal(needsYouCount(nyCards, [{ kind: "question", task: "#9", short: "c" }, { kind: "request", task: null, short: "d" }, { kind: "status", task: "#8", short: "e" }]), 4);
+
+// approve catalog helpers
+const cat = [
+  { harness: "claude-code", label: "Claude Code", models: [{ id: null, label: "Default", efforts: ["low", "high"] }, { id: "c1", label: "C1", efforts: ["low", "high"] }] },
+  { harness: "codex", label: "Codex", models: [{ id: null, label: "Default", efforts: ["low"] }, { id: "x1", label: "X1", efforts: ["low", "ultra"] }, { id: "x2", label: "X2", efforts: [] }] },
+];
+assert.equal(providerOf(cat, "codex").label, "Codex");
+assert.equal(providerOf(cat, "vim"), null);
+assert.equal(providerOf(undefined, "codex"), null);
+assert.deepEqual(modelChoices(cat, "codex", null).map((m) => m.id), [null, "x1", "x2"]);
+assert.deepEqual(modelChoices(cat, "codex", "").map((m) => m.id), [null, "x1", "x2"]);
+assert.deepEqual(modelChoices(cat, "codex", "x1").map((m) => m.id), [null, "x1", "x2"]);
+assert.deepEqual(modelChoices(cat, "codex", "old"), [...cat[1].models, { id: "old", label: "old (not in list)", efforts: [] }]);
+assert.deepEqual(modelChoices(cat, "vim", "old").map((m) => m.id), ["old"]);
+assert.deepEqual(effortChoices(cat, "codex", "x1"), ["low", "ultra"]);
+assert.deepEqual(effortChoices(cat, "codex", null), ["low"]);
+assert.deepEqual(effortChoices(cat, "codex", "x2"), []);
+assert.deepEqual(effortChoices(cat, "codex", "old"), []);
+assert.deepEqual(effortChoices(cat, "vim", null), []);
+assert.deepEqual(fixChoice(cat, { harness: "codex", model: "c1", effort: "low" }, "harness"), { harness: "codex", model: null, effort: null });
+assert.deepEqual(fixChoice(cat, { harness: "codex", model: "x1", effort: "ultra" }, "model"), { harness: "codex", model: "x1", effort: "ultra" });
+assert.deepEqual(fixChoice(cat, { harness: "codex", model: null, effort: "ultra" }, "model"), { harness: "codex", model: null, effort: null });
+assert.deepEqual(fixChoice(cat, { harness: "codex", model: "x2", effort: "low" }, "model"), { harness: "codex", model: "x2", effort: null });

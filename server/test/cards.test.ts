@@ -90,12 +90,42 @@ test('board: lastStatus is the newest agent status on that task; people and othe
   assert.equal(cards.find((c: any) => c.task === ID(2)).lastStatus.body, 'other task');
 });
 
+test('board reply carries the catalog', async () => {
+  const r = (await (await api('/board', {}, ana)).json()) as any;
+  assert.deepEqual(r.catalog.map((p: any) => p.harness), ['claude-code', 'codex']);
+  assert.equal(r.catalog[1].models.at(-1).id, 'gpt-5.5');
+});
+
+test('approve checks harness, model and effort against the catalog', async () => {
+  await seed();
+  const bad = async (body: any, re: RegExp) => {
+    const r = await approve(1, body);
+    assert.equal(r.status, 400);
+    assert.match(((await r.json()) as any).error.message, re);
+  };
+  await bad({ model: 'nope' }, /model nope is not known for claude-code/);
+  await bad({ harness: 'codex', model: 'gpt-5.5', effort: 'max' }, /effort max is not known/);
+  // harness change with the old model kept
+  assert.equal((await approve(1, { model: 'claude-opus-5-5' })).status, 200);
+  await bad({ harness: 'codex' }, /model claude-opus-5-5 is not known for codex/);
+  assert.equal((await approve(1, { harness: 'codex', model: 'gpt-6-luna', effort: 'max' })).status, 200);
+  assert.equal((await approve(1, { harness: 'codex', model: null, effort: null })).status, 200);
+});
+
+test('a target-only re-approve keeps a model the catalog no longer has', async () => {
+  await seed();
+  await t.db.query("UPDATE cards SET model = 'retired-1', effort = 'weird' WHERE task = $1", [ID(1)]);
+  const r = await approve(1, { doneTarget: 'merged' });
+  assert.equal(r.status, 200);
+  assert.equal(((await r.json()) as any).model, 'retired-1');
+});
+
 test('approve sets target/harness and moves to ready with a Status write', async () => {
   await seed();
-  const r = await approve(1, { doneTarget: 'draft-pr', harness: 'codex', model: 'm1', effort: 'high' });
+  const r = await approve(1, { doneTarget: 'draft-pr', harness: 'codex', model: 'gpt-6.2-sol', effort: 'ultra' });
   assert.equal(r.status, 200);
   const c = (await r.json()) as any;
-  assert.equal(c.column, 'ready'); assert.equal(c.doneTarget, 'draft-pr'); assert.equal(c.harness, 'codex'); assert.equal(c.model, 'm1');
+  assert.equal(c.column, 'ready'); assert.equal(c.doneTarget, 'draft-pr'); assert.equal(c.harness, 'codex'); assert.equal(c.model, 'gpt-6.2-sol');
   assert.deepEqual(await outbox(), [{ op: 'set_status', args: { status: 'Ready' } }]);
   assert.equal((await approve(1, { doneTarget: 'bogus' })).status, 400);
   assert.equal((await approve(1, { harness: 'vim' })).status, 400);

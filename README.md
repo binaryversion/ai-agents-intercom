@@ -35,7 +35,7 @@ Status, a `needs-you` label and a few milestone comments.
   The panel's groups (Messages and Board) fold when you click their header; the panel remembers which are folded.
   **Open board** in the panel opens a kanban tab with six columns: NEEDS YOU and RUNNING (agents), then Ready,
   In progress, In review and Done, which follow the card's GitHub Project Status. Backlog cards are not on the kanban;
-  approve them from the panel's Board view. Toasts and opening agent tabs come from the side panel, so keep the panel running (it can be collapsed) when working from the kanban tab.
+  approve them from the panel's Board view. Toasts and opening agent tabs come from the side panel, so keep the panel running (it can be collapsed) when working from the kanban tab. The Approve form offers the provider, model and effort lists the server keeps, and the server refuses a value not in them; to add a model, edit `server/src/catalog.ts` and redeploy the server.
 
 ## Quick tour
 
@@ -90,9 +90,10 @@ organization) and/or `INTERCOM_ALLOWED_USERS`.
   connected project can steer those agents. Connect projects whose writers you trust.
 - A card's worktree is created on branch `issue-<N>` from the current HEAD of the repo checkout registered with
   `intercom repo add` (not from the default branch): keep that checkout on the branch you want agents to start from.
-- The card's effort is passed to the harness as is (`--effort` for Claude Code, a `model_reasoning_effort` override for
-  Codex) and is not validated, because the harnesses' lists change. A value the harness does not know makes it exit at
-  start; the card then shows that as a failed start.
+- The card's model and effort are checked by the server against its catalog (`server/src/catalog.ts`) when they are
+  approved, then passed to the harness (`--effort` for Claude Code, a `model_reasoning_effort` override for Codex). If a
+  harness drops a model the catalog still lists, the harness exits at start and the card shows a failed start; update
+  the catalog and redeploy the server.
 - Archiving a card whose start is in progress does not stop the agent that start creates. Cleanup never kills a running
   harness: the agent is only surfaced, as a "left: ... still runs ..." warning on the archived card.
 - The first time Claude Code runs in a new worktree it may stop at its "trust this folder" prompt. Open the agent's
