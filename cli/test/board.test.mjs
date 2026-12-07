@@ -49,8 +49,8 @@ test('board prints cards grouped by column', async () => {
 
 test('approve with an empty --model clears the model', async () => {
   await seed(1, 'First', 'Backlog');
-  const a = await cli(['approve', '#1', '--model', 'm1', '--json']);
-  assert.equal(a.json().model, 'm1');
+  const a = await cli(['approve', '#1', '--model', 'claude-opus-5-5', '--json']);
+  assert.equal(a.json().model, 'claude-opus-5-5');
   const b = await cli(['approve', '#1', '--model', '', '--json']);
   assert.equal(b.code, 0, b.stderr);
   assert.equal(b.json().model, null);
@@ -58,9 +58,9 @@ test('approve with an empty --model clears the model', async () => {
 
 test('approve and start call the server', async () => {
   await seed(1, 'First', 'Backlog');
-  const a = await cli(['approve', '#1', '--target', 'draft-pr', '--harness', 'codex', '--model', 'm1', '--json']);
+  const a = await cli(['approve', '#1', '--target', 'draft-pr', '--harness', 'codex', '--model', 'gpt-5.5', '--json']);
   assert.equal(a.code, 0, a.stderr);
-  assert.deepEqual([a.json().column, a.json().doneTarget, a.json().harness, a.json().model], ['ready', 'draft-pr', 'codex', 'm1']);
+  assert.deepEqual([a.json().column, a.json().doneTarget, a.json().harness, a.json().model], ['ready', 'draft-pr', 'codex', 'gpt-5.5']);
   const bad = await cli(['start', '#1', '--machine', 'nope']);
   assert.equal(bad.code, 1);
   assert.match(bad.stderr, /no machine nope/);
