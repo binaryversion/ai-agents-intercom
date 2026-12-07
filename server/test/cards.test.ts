@@ -593,3 +593,12 @@ test('jobs: an ok ack naming an agent of another task is refused', async () => {
   assert.equal((await post(`/jobs/${job.id}/ack`, { ok: true, terminal: 't8', agentId: other.id }, machineTok)).status, 400);
   assert.equal((await rows('SELECT state FROM start_jobs'))[0].state, 'taken');
 });
+
+test('board: a card has its labels with the repo colour, null where the colour is unknown', async () => {
+  t.github.addIssue({ repo: REPO, number: 1, title: 'T1', body: '', assignees: ['ana'], status: 'Backlog' }).labels.push('needs-you', 'bug', 'ghost');
+  t.github.setLabelColor(REPO, 'bug', 'D73A4A');
+  await syncOnce(t.db, gh, t.config);
+  await t.db.query("DELETE FROM repo_labels WHERE name = 'ghost'");
+  const b = (await (await api('/board', {}, ana)).json()) as any;
+  assert.deepEqual(b.cards[0].labels, [{ name: 'bug', color: 'd73a4a' }, { name: 'ghost', color: null }, { name: 'needs-you', color: 'ededed' }]);
+});

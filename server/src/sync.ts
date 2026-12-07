@@ -12,6 +12,25 @@ const SYSTEM: Auth = { kind: 'person', login: 'intercom' };
 const LOCK_KEY = 727275;
 const LIVE: Column[] = ['running', 'needs_you'];
 
+/** A repo's label colours are read when first seen, then at most this often. */
+export const LABELS_REFRESH_MS = 10 * 60_000;
+/** A label missing from repo_labels, or a failed read, is tried again after this long at the earliest. */
+export const LABELS_RETRY_MS = 60_000;
+
+/**
+ * Repos whose label colours to read now. `lastTry` is when each repo was last tried (ms); `known` the label names stored
+ * per repo. Due: never tried, or tried 10 minutes ago, or an item carries a label not stored yet (and the last try is over a minute old).
+ */
+export function reposDue(items: { repo: string; labels: string[] }[], lastTry: Record<string, number>, known: Map<string, Set<string>>, now: number): string[] {
+  const due = new Set<string>();
+  for (const it of items) {
+    const at = lastTry[it.repo];
+    if (at === undefined || now - at >= LABELS_REFRESH_MS) due.add(it.repo);
+    else if (now - at >= LABELS_RETRY_MS && it.labels.some((l) => !known.get(it.repo)?.has(l))) due.add(it.repo);
+  }
+  return [...due].sort();
+}
+
 type Notice = { to: string; task: string; key: string; body: string; tries?: number };
 
 /** A notice whose delivery fails this many times (a poll tries twice) (not a 404) is dropped, so one bad notice cannot be retried for ever. */
@@ -75,12 +94,13 @@ async function applyItem(db: Db, item: ProjectItem): Promise<boolean> {
   const at = new Date(item.updatedAt);
   return db.tx(async (c) => {
     await c.query('INSERT INTO tasks(id) VALUES ($1) ON CONFLICT DO NOTHING', [task]);
-    const t = (await c.query('SELECT gh_updated_at, issue_state, status, assignees, in_project FROM tasks WHERE id = $1 FOR UPDATE', [task])).rows[0];
+    const t = (await c.query('SELECT gh_updated_at, issue_state, status, assignees, in_project, labels FROM tasks WHERE id = $1 FOR UPDATE', [task])).rows[0];
     const card = (await c.query(
       'SELECT c.col, c.agent_id, (a.state = \'active\') AS agent_active FROM cards c LEFT JOIN agents a ON a.id = c.agent_id WHERE c.task = $1 FOR UPDATE OF c',
       [task],
     )).rows[0];
-    const unchanged = t.gh_updated_at && new Date(t.gh_updated_at).getTime() === at.getTime() && t.in_project;
+    const unchanged = t.gh_updated_at && new Date(t.gh_updated_at).getTime() === at.getTime() && t.in_project
+      && (t.labels as string[]).join('\n') === item.labels.join('\n');
     if (unchanged && (card || item.state === 'closed' || item.assignees.length === 0)) {
       await c.query('UPDATE tasks SET in_project = true WHERE id = $1', [task]);
       return false;
@@ -110,8 +130,8 @@ async function applyItem(db: Db, item: ProjectItem): Promise<boolean> {
     await queue(c, movedNotices);
     await c.query(
       `UPDATE tasks SET repo=$2, issue_number=$3, issue_node_id=$4, item_id=$5, title=$6, body=$7, assignees=$8, status=$9,
-         priority=$10, size=$11, issue_state=$12, gh_updated_at=$13, in_project=true WHERE id=$1`,
-      [task, item.repo, item.number, item.issueNodeId, item.itemId, item.title, item.body, item.assignees, item.status, item.priority, item.size, item.state, at.toISOString()],
+         priority=$10, size=$11, issue_state=$12, gh_updated_at=$13, in_project=true, labels=$14 WHERE id=$1`,
+      [task, item.repo, item.number, item.issueNodeId, item.itemId, item.title, item.body, item.assignees, item.status, item.priority, item.size, item.state, at.toISOString(), item.labels],
     );
     const notices: Notice[] = [];
     const key = `${task}@${at.toISOString()}`;
@@ -149,6 +169,42 @@ async function applyItem(db: Db, item: ProjectItem): Promise<boolean> {
     await queue(c, notices);
     return true;
   });
+}
+
+/** Reads the label colours of the repos that are due. A repo that cannot be read is logged and skipped; a rate limit stops the reads and is thrown. */
+async function refreshLabels(db: Db, gh: Github, items: ProjectItem[]): Promise<void> {
+  const state = (await db.query("SELECT value FROM sync_state WHERE key = 'repo_labels_tried'")).rows[0]?.value ?? {};
+  const known = new Map<string, Set<string>>();
+  for (const r of (await db.query('SELECT repo, name FROM repo_labels')).rows) known.set(r.repo, (known.get(r.repo) ?? new Set()).add(r.name));
+  const now = Date.now();
+  const due = reposDue(items, state, known, now);
+  let rateLimited: unknown = null;
+  for (const repo of due) {
+    // the attempt is noted first, so a repo the App cannot read is tried again after a minute at the earliest, not every poll
+    state[repo] = now;
+    try {
+      const labels = await gh.repoLabels(repo);
+      await db.tx(async (c) => {
+        await c.query('DELETE FROM repo_labels WHERE repo = $1', [repo]);
+        for (const l of labels) {
+          await c.query('INSERT INTO repo_labels(repo, name, color, description) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING', [repo, l.name, l.color.toLowerCase() || 'ededed', l.description]);
+        }
+      });
+    } catch (e) {
+      console.error(`sync: labels of ${repo} failed`, (e as Error).message);
+      if ((e as Partial<GhError>).kind === 'retry' && ((e as GhError).retryAfterMs !== null || (e as GhError).status === 429 || (e as GhError).status === 403)) {
+        rateLimited = e;
+        break;
+      }
+    }
+  }
+  if (due.length > 0) {
+    await db.query(
+      "INSERT INTO sync_state(key, value) VALUES ('repo_labels_tried', $1::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+      [JSON.stringify(state)],
+    );
+  }
+  if (rateLimited) throw rateLimited;
 }
 
 export async function syncOnce(db: Db, gh: Github, _config?: Config): Promise<{ items: number; changed: number; removed: number }> {
@@ -194,6 +250,7 @@ export async function syncOnce(db: Db, gh: Github, _config?: Config): Promise<{ 
     return { removed: rows.length };
   });
   await drain(db);
+  await refreshLabels(db, gh, items);
   return { items: items.length, changed, removed: gone.removed };
 }
 

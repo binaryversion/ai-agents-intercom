@@ -3,11 +3,25 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Input } from "gpui-base";
 import { oneLine } from "./seen.js";
-import { questionFor, cardLine, cardActions, agentTarget, herdrKnows, repoColor, metaLine, statusLines, targetTag, priorityColor } from "./board.js";
+import { questionFor, cardLine, cardActions, agentTarget, herdrKnows, repoColor, metaLine, statusLines, targetTag, priorityColor, cardLabels, labelStyle, isLightTheme } from "./board.js";
 import { theme, machines } from "herdr";
 
 // The theme color for a key from board.js; a key the theme lacks falls back to dim.
 export const themed = (t, key) => t[key] ?? t.dim;
+
+// The card's labels as pills: a dot in the GitHub color on a faint fill of it; at most 3, then "+N".
+function labelRow(t, { shown, more }) {
+  const light = isLightTheme(t);
+  const pill = (l) => {
+    const s = labelStyle(l.color, light, t.background);
+    return h_flex().h(18).px(6).gap(4).items_center().flex_shrink_0().rounded(9).bg(s.bg)
+      .child(div().w(7).h(7).flex_shrink_0().rounded(4).bg(s.dot).when(s.ring, (el) => el.border_1().border_color(t.dim)))
+      .child(div().max_w(140).truncate().text_size(11).font_medium().text_color(t.foreground).child(l.name));
+  };
+  return h_flex().gap(4).flex_wrap().pt(2)
+    .children(shown.map(pill))
+    .when(more > 0, (el) => el.child(h_flex().h(18).items_center().child(div().text_size(11).text_color(t.dim).child(`+${more}`))));
+}
 
 export function renderCard(view, card) {
   const p = view.panel;
@@ -34,6 +48,7 @@ export function renderCard(view, card) {
   const status = statusLines(card);
   const tag = targetTag(card);
   const meta = metaLine(card);
+  const labels = cardLabels(card, 3);
   const body = v_flex().flex_1().min_w(0).gap(3).py(6).px(8)
     .child(h_flex().gap(6).items_center()
       .child(div().text_color(stripe).text_size(11.5).font_semibold().flex_shrink_0().child(card.number != null ? `#${card.number}` : card.task))
@@ -41,6 +56,7 @@ export function renderCard(view, card) {
       .when(Boolean(prio), (el) => el.child(div().text_size(11).text_color(themed(t, prio)).flex_shrink_0().child(card.priority)))
       .when(Boolean(card.size), (el) => el.child(div().text_size(11).text_color(t.dim).flex_shrink_0().child(card.size))))
     .when(Boolean(meta), (el) => el.child(div().text_size(11).text_color(t.dim).child(meta)))
+    .when(labels.shown.length > 0, (el) => el.child(labelRow(t, labels)))
     .child(div().text_size(12).text_color(lineColor).child(oneLine(cardLine(card, q, known))))
     .children(status.map((l, i) => div().text_size(11.5).text_color(i === 0 ? t.foreground : i === 2 && l.startsWith("→") ? t.accent : t.muted).child(l)))
     .when(Boolean(tag), (el) => el.child(div().self_start().px(6).py(1).rounded(8).border_1().border_color(themed(t, tag.color))

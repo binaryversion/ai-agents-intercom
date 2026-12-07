@@ -4,7 +4,61 @@ export const SECTIONS = [["needs_you", "NEEDS YOU"], ["running", "RUNNING"], ["r
 export function matchesFilter(card, text) {
   const q = String(text ?? "").trim().replace(/^#/, "").toLowerCase();
   if (!q) return true;
-  return String(card.number).includes(q) || String(card.title ?? "").toLowerCase().includes(q);
+  return String(card.number).includes(q) || String(card.title ?? "").toLowerCase().includes(q)
+    || cardLabels(card, Infinity).shown.some((l) => l.name.toLowerCase().includes(q));
+}
+
+// The label intercom itself sets on a card that needs you; it is data, not something to show as a pill.
+export const NEEDS_YOU_LABEL = "needs-you";
+
+/** The labels to draw: `shown` (at most `max`, in the card's order, the needs-you label left out) and `more` (how many did not fit). */
+export function cardLabels(card, max = 3) {
+  const all = (Array.isArray(card.labels) ? card.labels : [])
+    .filter((l) => l && typeof l.name === "string" && l.name.toLowerCase() !== NEEDS_YOU_LABEL);
+  const shown = all.slice(0, max);
+  return { shown, more: all.length - shown.length };
+}
+
+const hexRgb = (hex) => {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex ?? "").trim());
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+};
+
+/** WCAG relative luminance (0 black .. 1 white) of a #rrggbb color; null when it is not one. */
+export function luminance(hex) {
+  const rgb = hexRgb(hex);
+  if (!rgb) return null;
+  const [r, g, b] = rgb.map((v) => { const c = v / 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/** WCAG contrast ratio (1..21) of two #rrggbb colors; null when either is not one. */
+export function contrast(a, b) {
+  const la = luminance(a), lb = luminance(b);
+  if (la === null || lb === null) return null;
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+
+/** Whether a theme is light, from its background (the luminance where black and white contrast equally is about 0.18). */
+export function isLightTheme(t) {
+  const l = luminance(t?.background);
+  return l !== null && l > 0.18;
+}
+
+export const LABEL_RING_CONTRAST = 1.8;
+const LABEL_FALLBACK = "ededed"; // what GitHub gives a label without a color, and what the server stores
+
+/**
+ * How to draw a label: `bg` the pill fill (the color at 22% alpha on a dark theme, 16% on a light one), `dot` the solid color,
+ * `ring` true when the color is too close to the background (`bg`, else white / near black) to show as a dot.
+ */
+export function labelStyle(hex, isLight, background = null) {
+  const rgb = hexRgb(hex) ? String(hex).trim().replace(/^#/, "").toLowerCase() : LABEL_FALLBACK;
+  const alpha = Math.round((isLight ? 0.16 : 0.22) * 255).toString(16).padStart(2, "0");
+  const base = hexRgb(background) ? background : isLight ? "#ffffff" : "#0d1117";
+  return { bg: `#${rgb}${alpha}`, dot: `#${rgb}`, ring: contrast(`#${rgb}`, base) < LABEL_RING_CONTRAST };
 }
 
 export function groupCards(cards, { filter = "", todoOpen = false, doneLimit = 20 } = {}) {

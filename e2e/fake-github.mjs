@@ -40,6 +40,7 @@ function itemNode(i) {
       url: `https://github.com/${i.repo}/issues/${i.number}`,
       repository: { nameWithOwner: i.repo },
       assignees: { nodes: i.assignees.map((login) => ({ login })) },
+      labels: { nodes: (i.labels ?? []).map((name) => ({ name })) },
     },
   };
 }
@@ -92,6 +93,11 @@ function graphql(body, json) {
         nodes: page.map(itemNode),
       },
     } } } });
+  }
+  if (/\bRepoLabels\b/.test(q)) {
+    const repo = `${v.owner}/${v.name}`;
+    const names = new Set([...(repoLabels.get(repo) ?? []), ...issues.filter((i) => i.repo === repo).flatMap((i) => i.labels ?? [])]);
+    return json(200, { data: { repository: { labels: { nodes: [...names].map((name) => ({ name, color: 'ededed', description: null })) } } } });
   }
   if (/\bSetStatus\b/.test(q)) {
     const issue = issues.find((i) => i.itemId === v.item);

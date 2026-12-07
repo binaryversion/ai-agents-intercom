@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor, spaceChoices, resolveSpace, shouldAutoOpen, spaceForCard, KANBAN_COLUMNS, kanbanColumns, kanbanKey, backlogCount, REPO_COLORS, repoColor, metaLine, statusLines, targetTag, priorityColor, headerCounts, needsYouCount, providerOf, modelChoices, effortChoices, fixChoice } from "../board.js";
+import { SECTIONS, matchesFilter, groupCards, questionFor, cardLine, cardActions, machineChoices, boardToastItems, nextBoardSeen, agentTarget, herdrKnows, tabName, paneFor, spaceFor, tabFor, spaceChoices, resolveSpace, shouldAutoOpen, spaceForCard, KANBAN_COLUMNS, kanbanColumns, kanbanKey, backlogCount, REPO_COLORS, repoColor, metaLine, statusLines, targetTag, priorityColor, headerCounts, needsYouCount, providerOf, modelChoices, effortChoices, fixChoice, cardLabels, labelStyle, luminance, contrast, isLightTheme } from "../board.js";
 
 const card = (o = {}) => ({ task: `#${o.number ?? 1}`, repo: "o/r", number: 1, title: "A title", url: "https://github.com/o/r/issues/1", column: "todo", doneTarget: "pr", harness: "claude", model: null, machine: null, terminal: null, warning: null, job: null, ghUpdatedAt: null, ...o });
 
@@ -385,3 +385,37 @@ assert.deepEqual(fixChoice(cat, { harness: "codex", model: "c1", effort: "low" }
 assert.deepEqual(fixChoice(cat, { harness: "codex", model: "x1", effort: "ultra" }, "model"), { harness: "codex", model: "x1", effort: "ultra" });
 assert.deepEqual(fixChoice(cat, { harness: "codex", model: null, effort: "ultra" }, "model"), { harness: "codex", model: null, effort: null });
 assert.deepEqual(fixChoice(cat, { harness: "codex", model: "x2", effort: "low" }, "model"), { harness: "codex", model: "x2", effort: null });
+
+// labels
+const lab = (...names) => names.map((n, i) => ({ name: n, color: i % 2 ? null : "d73a4a" }));
+assert.deepEqual(cardLabels({}, 3), { shown: [], more: 0 });
+assert.deepEqual(cardLabels({ labels: lab("a", "b") }, 3), { shown: lab("a", "b"), more: 0 });
+assert.deepEqual(cardLabels({ labels: lab("a", "b", "c", "d", "e") }, 3), { shown: lab("a", "b", "c"), more: 2 });
+assert.deepEqual(cardLabels({ labels: lab("needs-you", "a") }, 3), { shown: lab("needs-you", "a").slice(1), more: 0 });
+assert.equal(cardLabels({ labels: lab("needs-you") }, 3).shown.length, 0);
+assert.equal(cardLabels({ labels: lab("a", "needs-you", "b", "c", "d") }, 3).more, 1);
+// the filter matches label names, not the hidden needs-you one
+const labeled = card({ number: 7, title: "Plain", labels: [{ name: "Bug", color: "d73a4a" }, { name: "needs-you", color: null }] });
+assert.ok(matchesFilter(labeled, "bug"));
+assert.ok(matchesFilter(labeled, " BU "));
+assert.ok(!matchesFilter(labeled, "needs"));
+assert.ok(!matchesFilter(card({ number: 8, title: "x" }), "bug"));
+// luminance and contrast follow WCAG
+assert.equal(luminance("#000000"), 0);
+assert.ok(Math.abs(luminance("#ffffff") - 1) < 1e-9);
+assert.equal(luminance("nope"), null);
+assert.ok(Math.abs(contrast("#000000", "#ffffff") - 21) < 1e-9);
+assert.equal(contrast("#fff", "#000000"), null);
+assert.ok(isLightTheme({ background: "#ffffff" }));
+assert.ok(!isLightTheme({ background: "#101418" }));
+assert.ok(!isLightTheme({}));
+// label style: 22% alpha on dark, 16% on light, solid dot, ring when it vanishes into the background
+assert.deepEqual(labelStyle("D73A4A", false), { bg: "#d73a4a38", dot: "#d73a4a", ring: false });
+assert.deepEqual(labelStyle("#d73a4a", true), { bg: "#d73a4a29", dot: "#d73a4a", ring: false });
+assert.equal(labelStyle("ffffff", true).ring, true);
+assert.equal(labelStyle("ffffff", false).ring, false);
+assert.equal(labelStyle("000000", false).ring, true);
+assert.equal(labelStyle("000000", true).ring, false);
+assert.equal(labelStyle("ffffff", false, "#ffffff").ring, true, "the theme's own background decides when given");
+assert.deepEqual(labelStyle(null, false), { bg: "#ededed38", dot: "#ededed", ring: false });
+assert.equal(labelStyle("zz", true).ring, true);
