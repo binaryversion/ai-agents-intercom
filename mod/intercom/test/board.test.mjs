@@ -561,3 +561,74 @@ assert.equal(labelStyle("zz", true).ring, true);
   assert.equal(moveSelection([], null, "j"), null);
   assert.equal(moveSelection(cols, "b", "x"), "b"); // not a move key
 }
+
+// card fields (#114) and the Done split (#118)
+{
+  const { sinceText, subIssueProgress, assigneeAvatars, loginColor, isClosed, sortCards } = await import("../board.js");
+  const now = Date.parse("2026-06-10T12:00:00Z");
+  const ago = (sec) => new Date(now - sec * 1000).toISOString();
+  const D = 86400;
+  for (const [sec, want] of [[59, "now"], [60, "1m"], [59 * 60, "59m"], [3600, "1h"], [23 * 3600, "23h"], [D, "1d"], [6 * D, "6d"], [7 * D, "1w"],
+    [52 * 7 * D, "52w"], [365 * D, "1y"], [-3600, "now"]]) assert.equal(sinceText(ago(sec), now), want, `sinceText ${sec}`);
+  assert.equal(sinceText("junk", now), "");
+  assert.equal(sinceText(undefined, now), "");
+  assert.equal(sinceText(ago(21 * D), now), "3w");
+
+  assert.deepEqual(subIssueProgress({ subIssues: { total: 5, done: 2 } }), { text: "2/5", fraction: 0.4 });
+  assert.equal(subIssueProgress({ subIssues: null }), null);
+  assert.equal(subIssueProgress({}), null);
+  assert.equal(subIssueProgress({ subIssues: { total: 0, done: 0 } }), null);
+  assert.deepEqual(subIssueProgress({ subIssues: { total: 2, done: 9 } }), { text: "2/2", fraction: 1 });
+  assert.deepEqual(subIssueProgress({ subIssues: { total: 2, done: -3 } }), { text: "0/2", fraction: 0 });
+
+  const av = assigneeAvatars({ assignees: ["alice-b", "bob", "cy", "dee", "eve"] }, 3);
+  assert.deepEqual(av.shown.map((x) => x.text), ["AB", "BO", "CY"]);
+  assert.equal(av.more, 2);
+  assert.equal(assigneeAvatars({ assignees: ["a", "b", "c"] }).more, 0);
+  assert.deepEqual(assigneeAvatars({ assignees: [] }), { shown: [], more: 0 });
+  assert.deepEqual(assigneeAvatars({}), { shown: [], more: 0 });
+
+  assert.ok(REPO_COLORS.includes(loginColor("alice")));
+  assert.equal(loginColor("alice"), loginColor("alice"));
+  assert.equal(loginColor("alice"), loginColor("ALICE"));
+  assert.ok(new Set(Array.from({ length: 40 }, (_, i) => loginColor(`user${i}`))).size > 1);
+
+  assert.ok(isClosed({ issueState: "closed" }));
+  assert.ok(!isClosed({ issueState: "open" }) && !isClosed({ issueState: null }) && !isClosed({}));
+
+  // Done: today's cards stay, older ones go to the archive; local midnight on both sides
+  const nowL = new Date(2026, 5, 10, 15, 0, 0).getTime();
+  const at = (d, h, m = 0, s = 0) => new Date(2026, 5, d, h, m, s).toISOString();
+  const done = (number, colSince, o = {}) => card({ number, column: "done", status: "Done", colSince, ghUpdatedAt: colSince, ...o });
+  const doneCol = (cols) => cols.find((c) => c.key === "done");
+  const cols = kanbanColumns([done(1, at(10, 0)), done(2, at(9, 23, 59, 59)), done(3, at(10, 9)), done(4, at(1, 8)), done(5, undefined), done(7, null),
+    card({ number: 6, column: "done", status: "In review", colSince: at(1, 8), ghUpdatedAt: at(1, 8) })], { now: nowL });
+  let d = doneCol(cols);
+  assert.deepEqual(d.cards.map((c) => c.number).sort(), [1, 3, 5, 7]); // exactly midnight is today; a missing colSince counts as today
+  assert.equal(d.count, 4);
+  assert.deepEqual(d.archived.cards.map((c) => c.number), [2, 4]);
+  assert.deepEqual([d.archived.count, d.archived.more], [2, 0]);
+  assert.equal(cols.find((c) => c.key === "in_review").count, 1); // In review is unaffected
+  assert.equal(cols.find((c) => c.key === "in_review").archived, undefined);
+  assert.equal(cols.find((c) => c.key === "ready").archived, undefined);
+
+  const many = Array.from({ length: 70 }, (_, i) => done(100 + i, at(1, 8)));
+  let a = doneCol(kanbanColumns(many, { now: nowL })).archived;
+  assert.deepEqual([a.count, a.cards.length, a.more], [70, 30, 40]);
+  a = doneCol(kanbanColumns(many, { now: nowL, limits: { archive: 60 } })).archived;
+  assert.deepEqual([a.count, a.cards.length, a.more], [70, 60, 10]);
+  a = doneCol(kanbanColumns(many, { now: nowL, limits: { archive: 90 } })).archived;
+  assert.deepEqual([a.cards.length, a.more], [70, 0]);
+
+  // the filter applies before the split (both sides), and so does the sort
+  const mixed = [done(1, at(10, 1), { title: "needle today" }), done(2, at(1, 1), { title: "needle old" }), done(3, at(1, 2), { title: "other old" }), done(4, at(10, 2), { title: "other today" })];
+  d = doneCol(kanbanColumns(mixed, { now: nowL, filter: "needle" }));
+  assert.deepEqual([d.count, d.archived.count], [1, 1]);
+  assert.deepEqual([d.cards[0].number, d.archived.cards[0].number], [1, 2]);
+  d = doneCol(kanbanColumns(mixed, { now: nowL, sort: { key: "number", dir: "desc" } }));
+  assert.deepEqual(d.cards.map((c) => c.number), [4, 1]);
+  assert.deepEqual(d.archived.cards.map((c) => c.number), [3, 2]);
+  d = doneCol(kanbanColumns(mixed, { now: nowL, sort: { key: "number", dir: "asc" } }));
+  assert.deepEqual(d.archived.cards.map((c) => c.number), [2, 3]);
+  assert.ok(sortCards);
+}
