@@ -306,7 +306,7 @@ export class FakeGithub {
       fieldValues: { nodes: [...fv('Status', i.status), ...fv('Priority', i.priority), ...fv('Size', i.size)] },
       content: {
         __typename: 'Issue', id: i.nodeId, number: i.number, title: i.title, body: i.body,
-        state: i.state === 'open' ? 'OPEN' : 'CLOSED', updatedAt: i.updatedAt,
+        state: i.state === 'open' ? 'OPEN' : 'CLOSED', createdAt: i.createdAt ?? '2024-01-01T00:00:00Z', updatedAt: i.updatedAt,
         url: `https://github.com/${i.repo}/issues/${i.number}`,
         repository: { nameWithOwner: i.repo },
         assignees: { nodes: i.assignees.map((login) => ({ login })) },

@@ -96,12 +96,13 @@ async function applyItem(db: Db, item: ProjectItem): Promise<boolean> {
   const at = new Date(item.updatedAt);
   return db.tx(async (c) => {
     await c.query('INSERT INTO tasks(id) VALUES ($1) ON CONFLICT DO NOTHING', [task]);
-    const t = (await c.query('SELECT gh_updated_at, issue_state, status, assignees, in_project, labels, sub_total, sub_done FROM tasks WHERE id = $1 FOR UPDATE', [task])).rows[0];
+    const t = (await c.query('SELECT gh_updated_at, gh_created_at, issue_state, status, assignees, in_project, labels, sub_total, sub_done FROM tasks WHERE id = $1 FOR UPDATE', [task])).rows[0];
     const card = (await c.query(
       'SELECT c.col, c.agent_id, (a.state = \'active\') AS agent_active FROM cards c LEFT JOIN agents a ON a.id = c.agent_id WHERE c.task = $1 FOR UPDATE OF c',
       [task],
     )).rows[0];
     const unchanged = t.gh_updated_at && new Date(t.gh_updated_at).getTime() === at.getTime() && t.in_project
+      && (item.createdAt === null || t.gh_created_at !== null) // rows from before the column are filled once
       && (t.labels as string[]).join('\n') === item.labels.join('\n')
       && t.sub_total === item.subTotal && t.sub_done === item.subDone;
     if (unchanged && (card || item.state === 'closed' || item.assignees.length === 0)) {
@@ -133,8 +134,8 @@ async function applyItem(db: Db, item: ProjectItem): Promise<boolean> {
     await queue(c, movedNotices);
     await c.query(
       `UPDATE tasks SET repo=$2, issue_number=$3, issue_node_id=$4, item_id=$5, title=$6, body=$7, assignees=$8, status=$9,
-         priority=$10, size=$11, issue_state=$12, gh_updated_at=$13, in_project=true, labels=$14, sub_total=$15, sub_done=$16 WHERE id=$1`,
-      [task, item.repo, item.number, item.issueNodeId, item.itemId, item.title, item.body, item.assignees, item.status, item.priority, item.size, item.state, at.toISOString(), item.labels, item.subTotal, item.subDone],
+         priority=$10, size=$11, issue_state=$12, gh_updated_at=$13, in_project=true, labels=$14, sub_total=$15, sub_done=$16, gh_created_at=COALESCE($17, gh_created_at) WHERE id=$1`,
+      [task, item.repo, item.number, item.issueNodeId, item.itemId, item.title, item.body, item.assignees, item.status, item.priority, item.size, item.state, at.toISOString(), item.labels, item.subTotal, item.subDone, item.createdAt],
     );
     const notices: Notice[] = [];
     const key = `${task}@${at.toISOString()}`;
