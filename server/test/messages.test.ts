@@ -52,6 +52,18 @@ test('agent question without to goes to its owner with task set', async () => {
   assert.equal(d[0].recipient_login, 'ana');
 });
 
+test('agent message with a blank to is refused, not sent to its owner', async () => {
+  const ag = await regAgent(ana, '#142', 't7');
+  for (const to of ['', '  ']) {
+    const r = await send(ag.token, { to, kind: 'status', body: 'hello' });
+    assert.equal(r.status, 400);
+    assert.match(((await r.json()) as any).error.message, /to is required/);
+  }
+  const blankQuestion = await send(ag.token, { to: ' ', kind: 'question', body: 'which db?' });
+  assert.equal(blankQuestion.status, 400);
+  assert.equal((await t.db.query('SELECT count(*)::int AS n FROM messages')).rows[0].n, 0);
+});
+
 test('task message reaches both active agents and both watchers', async () => {
   const a1 = await regAgent(ana, '#142', 't1');
   const a2 = await regAgent(bob, '#142', 't2', 'claude-code');
@@ -202,6 +214,11 @@ test('validation: body, kind/subkind, clientId', async () => {
   assert.equal((await send(ana, { to: 'all', kind: 'shout', body: 'x' })).status, 400);
   assert.equal((await post('/messages', { to: 'all', kind: 'status', body: 'x' }, ana)).status, 400);
   assert.equal((await send(ana, { kind: 'status', body: 'x' })).status, 400); // person needs `to`
+  // a blank `to` is refused with a clear error, never treated as "no recipient given"
+  const blank = await send(ana, { to: '   ', kind: 'status', body: 'x' });
+  assert.equal(blank.status, 400);
+  assert.match(((await blank.json()) as any).error.message, /to is required/);
+  assert.match(((await (await send(ana, { kind: 'status', body: 'x' })).json()) as any).error.message, /to is required/);
   assert.equal((await send(ana, { to: 'nowhere', kind: 'status', body: 'x' })).status, 400);
   assert.equal((await send(ana, { to: 'task:hello', kind: 'status', body: 'x' })).status, 400);
 });

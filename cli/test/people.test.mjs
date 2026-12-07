@@ -51,6 +51,16 @@ test("send '#142' creates a task message; send @ana goes to person:ana", async (
   assert.match(plain.stdout, /^[0-9a-f]{8} #142 status ana \d+s — line one$/m);
 });
 
+test('send with a blank recipient fails before reaching the server', async () => {
+  await setupAndLogin('ana');
+  for (const to of ['', '  ']) {
+    const r = await cli(['send', to, 'hello']);
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /send needs a recipient/);
+  }
+  assert.equal((await cli(['history', '--json'])).json().messages.length, 0);
+});
+
 test('reply by short id and inbox/read round trip', async () => {
   await setupAndLogin('ana', 'bob');
   const q = (await cli(['send', '@bob', 'ready?', '--kind', 'question', '--as', 'ana', '--json'])).json();

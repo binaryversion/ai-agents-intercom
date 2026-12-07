@@ -34,13 +34,16 @@ const mark = (m) => (m.subkind === "done" ? "✓" : KIND_MARK[m.kind] ?? "·");
 const who = (m) => `${m.from?.label ?? "?"}${m.from?.machine ? ` (${m.from.machine})` : ""}`;
 
 const PRESSED = {};
-function button(id, text, action, { primary = false, tip = null } = {}) {
+function button(id, text, action, { primary = false, tip = null, disabled = false } = {}) {
   const t = theme();
-  return h_flex().id(id).h(22).px(8).items_center().rounded(6).flex_shrink_0()
+  const el = h_flex().id(id).h(22).px(8).items_center().rounded(6).flex_shrink_0()
     .border_1().border_color(primary ? t.solid : t.border).bg(primary ? t.solid : t.raised)
-    .text_size(11).font_medium().text_color(primary ? t.solid_foreground : t.foreground).cursor_pointer()
+    .text_size(11).font_medium().text_color(primary ? t.solid_foreground : t.foreground)
+    .when(Boolean(tip), (el) => el.tooltip(tip));
+  // disabled: dimmed and inert (no handlers at all, so neither a press nor the keyboard can act)
+  if (disabled) return el.opacity(0.45).cursor_not_allowed().child(text);
+  return el.cursor_pointer()
     .hover((s) => s.opacity(0.85))
-    .when(Boolean(tip), (el) => el.tooltip(tip))
     // act on the press (a redraw between press and release would lose the click); on_click covers the keyboard
     .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); PRESSED[id] = Date.now(); action(cx); })
     .on_click((_e, cx) => { cx.stop_propagation(); if (Date.now() - (PRESSED[id] ?? 0) > 3000) action(cx); })
@@ -210,6 +213,7 @@ export default class Intercom extends View {
   newInputs() {
     if (!this.to) {
       this.to = InputState.new({ value: "", placeholder: "all, @login, #task or person:login" });
+      this.to.on("change", (_e, cx) => cx.notify()); // Send is enabled only once To has a recipient
       // several lines: Enter adds a line, Send sends
       this.text = TextareaState.new({ value: "", placeholder: "What do you want to say?", rows: 4 });
     }
@@ -285,7 +289,8 @@ export default class Intercom extends View {
   sendNew(cx) {
     const to = this.to?.value().trim();
     const text = this.text?.value().trim();
-    if (!to || !text) return;
+    if (!to) { this.error = "send failed: fill in To (all, @login, #task or person:login)"; cx.notify(); return; }
+    if (!text) return;
     this.to.set_value("");
     this.text.set_value("");
     this.composing = false;
@@ -418,6 +423,7 @@ export default class Intercom extends View {
         .child(button("new", "New message…", (cx) => { this.composing = true; cx.notify(); }));
     }
     const label = (text) => div().text_size(11).font_semibold().text_color(t.muted).child(text);
+    const noTo = !this.newInputs().to.value().trim();
     const frame = (el) => el.px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground);
     return v_flex().gap(4).p(10).flex_shrink_0().border_t_1().border_color(t.border)
       .child(label("To"))
@@ -433,6 +439,8 @@ export default class Intercom extends View {
           button(`kind-${k}`, k, (cx) => { this.kind = k; cx.notify(); }, { primary: this.kind === k })))
         .child(div().flex_1())
         .child(button("new-cancel", "Cancel", (cx) => { this.composing = false; cx.notify(); }))
-        .child(button("new-send", "Send", (cx) => this.sendNew(cx), { primary: true })));
+        .child(button("new-send", "Send", (cx) => this.sendNew(cx), noTo
+          ? { primary: true, disabled: true, tip: "Fill in To first: all, @login, #task or person:login" }
+          : { primary: true })));
   }
 }

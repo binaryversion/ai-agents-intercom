@@ -100,6 +100,10 @@ export async function sendMessage(
   if (kind === 'reply' && !replyTo) throw bad('a reply requires replyTo');
   let explicitTask: string | null = null;
   if (typeof input.task === 'string' && input.task.trim()) explicitTask = normalizeTask(input.task, defaultRepo);
+  // A blank `to` is never a recipient. Leaving `to` out is only for replies (routed back to the asker) and for an
+  // agent's status/done/ask/request commands, which go to the agent's owner; a person always names one.
+  const TO_REQUIRED = 'to is required: task:<id>, person:<login> or all';
+  if (typeof input.to === 'string' && !input.to.trim()) throw bad(TO_REQUIRED);
   let toAddr: string | null = null;
   if (typeof input.to === 'string' && input.to.trim()) {
     const to = input.to.trim();
@@ -160,7 +164,7 @@ export async function sendMessage(
       } else if (agent) {
         to = `person:${agent.owner}`;
       } else {
-        throw bad('to is required');
+        throw bad(TO_REQUIRED);
       }
     }
 
