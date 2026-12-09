@@ -4,7 +4,7 @@ import type { Config } from './config.ts';
 import { displayTask } from './tasks.ts';
 import { MSG_SELECT, toMsg, type Msg } from './messages.ts';
 
-export type Overview = { needsYou: Msg[]; waiting: { msg: Msg; reason: string }[]; recent: Msg[] };
+export type Overview = { needsYou: Msg[]; waitingOnOthers: Msg[]; waiting: { msg: Msg; reason: string }[]; recent: Msg[] };
 
 export async function overview(db: Db, auth: Auth, config: Config): Promise<Overview> {
   const repo = config.defaultRepo;
@@ -12,6 +12,15 @@ export async function overview(db: Db, auth: Auth, config: Config): Promise<Over
     `${MSG_SELECT}
      WHERE m.kind IN ('question','request') AND m.closed_at IS NULL
        AND EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.recipient_login = $1)
+     ORDER BY m.created_at, m.id`, [auth.login]);
+
+  // the open questions and requests this person or one of their agents (sender_login is the agent's owner) asked
+  // someone else; one that reaches this person is NEEDS YOU, not waiting on others
+  const mine = await db.query(
+    `${MSG_SELECT}
+     WHERE m.kind IN ('question','request') AND m.closed_at IS NULL
+       AND m.sender_login = $1
+       AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.recipient_login = $1)
      ORDER BY m.created_at, m.id`, [auth.login]);
 
   const w = await db.query(
@@ -41,6 +50,7 @@ export async function overview(db: Db, auth: Auth, config: Config): Promise<Over
 
   return {
     needsYou: needs.rows.map((r) => toMsg(r, repo)),
+    waitingOnOthers: mine.rows.map((r) => toMsg(r, repo)),
     waiting,
     recent: recent.rows.map((r) => toMsg(r, repo)),
   };
