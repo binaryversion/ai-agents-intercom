@@ -225,3 +225,18 @@ test('dismiss: agents get 403, unknown message 404', async () => {
   assert.equal((await post('/messages/00000000-0000-4000-8000-000000000000/dismiss', {}, ana)).status, 404);
   assert.equal((await post('/messages/zzzz/dismiss', {}, ana)).status, 404);
 });
+
+test('waitingOnOthers lists the open questions and requests ana asked, until answered or dismissed', async () => {
+  const q = await send(ana, { to: 'person:bob', kind: 'question', body: 'ok?' });
+  const r = await send(ana, { to: 'person:bob', kind: 'request', subkind: 'review', body: 'pls' });
+  await send(ana, { to: 'person:bob', kind: 'status', body: 'fyi' });
+  await send(bob, { to: 'person:ana', kind: 'question', body: 'yours?' });
+  const reg = (await (await post('/agents', { task: '#1', machineId, terminal: 't1', harness: 'codex' }, ana)).json()) as any;
+  await send(reg.token, { kind: 'question', body: 'from my agent' }); // asked by ana's agent: needs ana, not waiting on others
+  assert.deepEqual((await overview()).waitingOnOthers.map((m: any) => m.id), [q.id, r.id]);
+  assert.deepEqual((await overview(bob)).waitingOnOthers.map((m: any) => m.body), ['yours?']);
+  await send(bob, { kind: 'reply', replyTo: q.id, body: 'yes' });
+  assert.deepEqual((await overview()).waitingOnOthers.map((m: any) => m.id), [r.id]);
+  assert.equal((await post(`/messages/${r.id}/dismiss`, {}, ana)).status, 200);
+  assert.deepEqual((await overview()).waitingOnOthers, []);
+});

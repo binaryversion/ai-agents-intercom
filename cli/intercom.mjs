@@ -301,6 +301,7 @@ cmd('ls', async ({ flags }) => {
   if (flags.json) return printJson(r);
   const section = (title, lines) => { out(`${title} (${lines.length})`); lines.forEach((l) => out('  ' + l)); };
   section('needs you', r.needsYou.map((m) => renderMsg(m) + (m.options?.length ? ` [options: ${m.options.join(' | ')}]` : '')));
+  section('waiting on others', (r.waitingOnOthers ?? []).map((m) => `${renderMsg(m)}${m.to ? ` [to ${m.to}]` : ''}`));
   section('waiting', r.waiting.map((w) => `${renderMsg(w.msg)} [${w.reason}]`));
   section('recent', r.recent.map(renderMsg));
 });

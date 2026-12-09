@@ -59,7 +59,7 @@ export default class Intercom extends View {
     if (!checking()) { try { view = props()?.view ?? view; } catch { /* keep the init props */ } }
     this.kanban = view === "kanban"; // the board tab: only the kanban, no Messages
     this.quiet = this.kanban;        // only the side panel copy toasts or opens tabs
-    this.data = { needsYou: [], waiting: [], recent: [] };
+    this.data = { needsYou: [], waitingOnOthers: [], waiting: [], recent: [] };
     this.forYou = [];          // inbox items ({deliveryId, msg}) not already under Needs you
     this.dismissed = new Set(); // delivery ids marked read here (hidden at once)
     this.dismissedMsgs = new Set(); // message ids dismissed from Waiting too long (hidden at once)
@@ -177,7 +177,7 @@ export default class Intercom extends View {
       try { saved = localStorage.getItem("login"); } catch { /* ignore */ }
       if (saved && saved !== this.login && this.me.people.includes(saved)) {
         this.login = saved;
-        this.data = { needsYou: [], waiting: [], recent: [] };
+        this.data = { needsYou: [], waitingOnOthers: [], waiting: [], recent: [] };
         this.board.cards = []; this.board.machines = []; this.board.drawer.prune([]); this.board.closeForms(); this.replyTo = null;
         this.loginChanged = true;
       }
@@ -187,7 +187,7 @@ export default class Intercom extends View {
     let data;
     try { data = JSON.parse(r.out); } catch { this.error = "intercom ls: unreadable output"; return; }
     this.error = null;
-    this.data = { needsYou: data.needsYou ?? [], waiting: data.waiting ?? [], recent: data.recent ?? [] };
+    this.data = { needsYou: data.needsYou ?? [], waitingOnOthers: data.waitingOnOthers ?? [], waiting: data.waiting ?? [], recent: data.recent ?? [] };
     if (this.kanban) return; // the inbox only feeds the side panel's For you and toasts
     // replies and other messages addressed to this person live only in their inbox
     const ib = await this.cli(["inbox", "--json", ...this.asArgs()]);
@@ -372,7 +372,10 @@ export default class Intercom extends View {
     const d = this.data;
     const n = d.needsYou.length;
     const forYou = this.visibleForYou();
-    const waiting = d.waiting.filter((w) => !this.dismissedMsgs.has(w.msg.id));
+    const onOthers = d.waitingOnOthers.filter((m) => !this.dismissedMsgs.has(m.id));
+    // a question of yours is listed once: under WAITING ON OTHERS, not again under WAITING TOO LONG
+    const mineIds = new Set(onOthers.map((m) => m.id));
+    const waiting = d.waiting.filter((w) => !this.dismissedMsgs.has(w.msg.id) && !mineIds.has(w.msg.id));
     const counts = headerCounts(this.board.cards);
     const needs = needsYouCount(this.board.cards, d.needsYou);
     const people = this.me?.people ?? [];
@@ -417,6 +420,11 @@ export default class Intercom extends View {
         .when(this.view === "settings", (el) => el.child(this.settings.render()))
         .when(this.view === "messages", (el) => el
           .child(this.section("n", "NEEDS YOU", n, "blocked", d.needsYou.map((m) => this.row(m, "n", { actions: true }))))
+          .child(this.section("o", "WAITING ON OTHERS", onOthers.length, "ansi3", onOthers.map((m) =>
+            this.row(m, "o", {
+              note: m.to ? `to ${m.to}` : null,
+              onDismiss: (cx) => this.dismissWaiting(m, cx), dismissGlyph: "✕", dismissTip: "Dismiss: answered elsewhere or no longer needed",
+            }))))
           .child(this.section("f", "FOR YOU", forYou.length, "accent", forYou.map((i) =>
             this.row(i.msg, "f", { actions: true, onDismiss: (cx) => this.dismiss(i, cx) }))))
           .child(this.section("w", "WAITING TOO LONG", waiting.length, "ansi3", waiting.map((w) =>

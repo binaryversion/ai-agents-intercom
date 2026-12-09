@@ -127,7 +127,7 @@ People:
 
 ```bash
 intercom inbox                      # messages for you
-intercom ls                         # open questions and requests
+intercom ls                         # open questions and requests: those waiting on you, and those you asked (waiting on others)
 intercom reply <msg> "Use Redis."   # the agent that asked is woken with this
 intercom dismiss <msg>              # for an item you handled outside intercom: closes it and drops what is still undelivered to agents
 intercom send '#42' "Hold off on the migration"   # or @login, or all; inside a registered agent's terminal this sends as that agent (add --as <login> to send as yourself)
