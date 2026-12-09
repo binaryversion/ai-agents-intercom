@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { canRespond, optionsOf, replyText, composeReply, replyArgs, historyArgs, threadOf, kindTitle, senderText, THREAD_SHOWN } from "../respond.js";
+import { inboxIds, arrivedSince, canRespond, optionsOf, replyText, composeReply, replyArgs, historyArgs, threadOf, kindTitle, senderText, THREAD_SHOWN } from "../respond.js";
 
 const msg = (o = {}) => ({ id: "q1", short: "q1", kind: "question", subkind: null, body: "which db?", task: "#5", replyTo: null, closedAt: null, createdAt: "2026-01-01T00:00:05Z", options: [], from: { label: "ana's agent on #5 (claude, box/t1)", machine: "box" }, ...o });
 
@@ -74,3 +74,17 @@ assert.equal(senderText(msg()), "ana's agent on #5 (claude, box/t1)"); // the la
 assert.equal(senderText(msg({ from: { label: "bob", machine: "lap" } })), "bob (lap)");
 assert.equal(senderText(msg({ from: { label: "bob", machine: null } })), "bob");
 console.log("respond ok");
+
+// messages that arrive while the drawer is open are listed in it, newest first; the one being answered is not
+{
+  const q1 = msg(), q2 = msg({ id: "q2", short: "q2", createdAt: "2026-01-01T00:00:20Z" });
+  const r1 = { deliveryId: "d1", msg: msg({ id: "r1", kind: "reply", createdAt: "2026-01-01T00:00:30Z" }) };
+  const base = inboxIds([q1], []);
+  assert.deepEqual([...base], ["q1"]);
+  assert.deepEqual(arrivedSince(base, [q1], [], "q1"), []);
+  const fresh = arrivedSince(base, [q1, q2], [r1], "q1");
+  assert.deepEqual(fresh.map((f) => [f.kind, f.m.id]), [["forYou", "r1"], ["needs", "q2"]]);
+  // moved to q2 from the drawer: q2 is the one being answered, q1 was there before
+  assert.deepEqual(arrivedSince(base, [q1, q2], [], "q2"), []);
+  assert.deepEqual(arrivedSince(new Set(), null, undefined, "x"), []);
+}

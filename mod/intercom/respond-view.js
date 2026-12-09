@@ -7,7 +7,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea } from "gpui-base";
 import { oneLine } from "./seen.js";
 import { timeAgo, agentTarget, herdrKnows } from "./board.js";
-import { optionsOf, replyText, composeReply, replyArgs, historyArgs, threadOf, kindTitle, senderText } from "./respond.js";
+import { inboxIds, arrivedSince, optionsOf, replyText, composeReply, replyArgs, historyArgs, threadOf, kindTitle, senderText } from "./respond.js";
 import { renderMarkdown } from "./markdown-view.js";
 import { theme, checking, machines } from "herdr";
 
@@ -26,6 +26,7 @@ export class RespondDrawer {
     this.sendTok = null;     // the reply in flight; cleared when the drawer closes or moves to another message
     this.showAll = false;
     this.picked = null;      // the option chosen (its text); Send posts it
+    this.baseline = null;    // message ids in the inbox when the drawer opened: anything else is new (arrivedSince)
     this.text = null;        // TextareaState, made by makeInputs()
     this.focus = null;
     this.typing = false;     // the text box has the keyboard: the first Esc leaves it, the next one closes
@@ -49,6 +50,8 @@ export class RespondDrawer {
   }
 
   open(m, cx) {
+    // opened from the list: remember what the inbox held; moving to another item from the drawer keeps that
+    if (!this.msg) this.baseline = inboxIds(this.p.data.needsYou, this.p.visibleForYou());
     if (this.msg?.id !== m.id) {
       this.stash();
       this.sendTok = null;
@@ -75,6 +78,7 @@ export class RespondDrawer {
     this.stash();
     this.msg = null;
     this.picked = null;
+    this.baseline = null;
     this.history = [];
     this.typing = false;
     this.sending = false;
@@ -154,6 +158,34 @@ export class RespondDrawer {
       .child(div().flex_1().min_w(0).whitespace_normal().text_size(12).font_medium().text_color(t.foreground).child(text));
   }
 
+  // New messages that reached the inbox while this drawer was open, above the scrolling content so they are always
+  // seen: a needs-you item opens here (the current draft is kept), a message for the person goes back to the inbox.
+  arrivals(root, m) {
+    const t = theme();
+    const fresh = arrivedSince(this.baseline ?? new Set(), this.p.data.needsYou, this.p.visibleForYou(), m.id);
+    if (!fresh.length) return root;
+    const SHOWN = 3;
+    let box = v_flex().gap(4).px(10).py(6).flex_shrink_0().border_b_1().border_color(t.border).bg(t.raised)
+      .child(h_flex().gap(6).items_center()
+        .child(div().flex_1().min_w(0).truncate().text_size(11).font_semibold().text_color(t.accent)
+          .child(`${fresh.length} new while you were answering`))
+        .child(this.p.button("respond-inbox", "Back to inbox", (cx) => this.close(cx), { tip: "Close the drawer and show the Messages list (your text is kept)" })));
+    fresh.slice(0, SHOWN).forEach((f, i) => {
+      const id = `respond-new-${i}`;
+      const act = (cx) => (f.kind === "needs" ? this.open(f.m, cx) : this.close(cx));
+      box = box.child(h_flex().id(id).gap(6).px(6).py(3).items_center().rounded(6).cursor_pointer()
+        .hover((s) => s.bg(t.surface))
+        .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); PRESSED[id] = Date.now(); act(cx); })
+        .on_click((_e, cx) => { cx.stop_propagation(); if (Date.now() - (PRESSED[id] ?? 0) > 3000) act(cx); })
+        .child(div().flex_shrink_0().text_color(f.kind === "needs" ? t.blocked : t.accent).child(f.kind === "needs" ? "!" : KIND_MARK[f.m.kind] ?? "·"))
+        .child(div().flex_shrink_0().max_w(140).truncate().text_size(11).font_medium().child(senderText(f.m)))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(oneLine(String(f.m.body ?? ""), 120)))
+        .child(div().flex_shrink_0().text_size(10.5).text_color(t.dim).child(f.kind === "needs" ? "Respond" : "Open inbox")));
+    });
+    if (fresh.length > SHOWN) box = box.child(div().px(6).text_size(10.5).text_color(t.dim).child(`and ${fresh.length - SHOWN} more in the inbox`));
+    return root.child(box);
+  }
+
   entry(x, isThis) {
     const t = theme();
     return v_flex().w_full().min_w(0).gap(4).px(10).py(6).rounded(8).border_1()
@@ -186,6 +218,7 @@ export class RespondDrawer {
       .when(canShow, (el) => el.child(this.p.button("respond-show", "Show", (cx) => this.p.show(m, target, cx), { tip: "Show the agent in Herdr" })))
       .child(this.p.button("respond-close", "✕", (cx) => this.close(cx), { tip: "Close (Esc)" })));
 
+    root = this.arrivals(root, m);
     let scroll = v_flex().id("respond-scroll").flex_1().min_h(0).gap(10).p(12).overflow_y_scrollbar();
     // who and where
     scroll = scroll.child(v_flex().gap(3)
