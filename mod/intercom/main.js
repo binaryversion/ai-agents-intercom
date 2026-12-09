@@ -225,6 +225,9 @@ export default class Intercom extends View {
     return { to: this.to, text: this.text };
   }
 
+  // For you items the person has not ticked off (what the FOR YOU section lists)
+  visibleForYou() { return this.forYou.filter((i) => !this.dismissed.has(i.deliveryId)); }
+
   asArgs() { return this.login ? ["--as", this.login] : []; }
 
   toastNew() {
@@ -368,7 +371,7 @@ export default class Intercom extends View {
     const t = theme();
     const d = this.data;
     const n = d.needsYou.length;
-    const forYou = this.forYou.filter((i) => !this.dismissed.has(i.deliveryId));
+    const forYou = this.visibleForYou();
     const waiting = d.waiting.filter((w) => !this.dismissedMsgs.has(w.msg.id));
     const counts = headerCounts(this.board.cards);
     const needs = needsYouCount(this.board.cards, d.needsYou);

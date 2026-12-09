@@ -79,3 +79,17 @@ export function senderText(m) {
   const label = m.from?.label ?? "someone";
   return m.from?.machine && !label.includes(m.from.machine) ? `${label} (${m.from.machine})` : label;
 }
+
+// The messages the inbox had when the drawer opened (needs-you items and For you items, by message id).
+export function inboxIds(needsYou, forYou) {
+  return new Set([...(needsYou ?? []).map((m) => m?.id), ...(forYou ?? []).map((i) => i?.msg?.id)].filter(Boolean));
+}
+
+// What reached the inbox after the drawer opened: needs-you items (other than the one being answered) and For you
+// items, newest first, so nothing arriving while the person answers goes unseen.
+export function arrivedSince(baseline, needsYou, forYou, currentId) {
+  const fresh = (id) => id && id !== currentId && !baseline.has(id);
+  const needs = (needsYou ?? []).filter((m) => fresh(m?.id)).map((m) => ({ kind: "needs", m }));
+  const mine = (forYou ?? []).filter((i) => fresh(i?.msg?.id)).map((i) => ({ kind: "forYou", m: i.msg }));
+  return [...needs, ...mine].sort((a, b) => String(b.m.createdAt ?? "").localeCompare(String(a.m.createdAt ?? "")));
+}
