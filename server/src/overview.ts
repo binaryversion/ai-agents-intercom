@@ -14,11 +14,13 @@ export async function overview(db: Db, auth: Auth, config: Config): Promise<Over
        AND EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.recipient_login = $1)
      ORDER BY m.created_at, m.id`, [auth.login]);
 
-  // the questions and requests this person asked (themselves, not through an agent) that nobody has answered yet
+  // the open questions and requests this person or one of their agents (sender_login is the agent's owner) asked
+  // someone else; one that reaches this person is NEEDS YOU, not waiting on others
   const mine = await db.query(
     `${MSG_SELECT}
      WHERE m.kind IN ('question','request') AND m.closed_at IS NULL
-       AND m.sender_login = $1 AND m.sender_agent_id IS NULL
+       AND m.sender_login = $1
+       AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.recipient_login = $1)
      ORDER BY m.created_at, m.id`, [auth.login]);
 
   const w = await db.query(
