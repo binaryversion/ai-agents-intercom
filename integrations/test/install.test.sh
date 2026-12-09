@@ -61,18 +61,15 @@ jq -e --arg c "$CL_HERDR" '[.hooks.SessionStart[].hooks[] | select(.command == $
 grep -Fxq 'Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin' "$here/../systemd/intercom-wake.service" || fail "service has no PATH"
 # Herdr mod copied into the (fake) Herdr home, and skippable
 cmp -s "$here/../../mod/intercom/main.js" "$HOME/.config/herdr-app/mods/intercom/main.js" || fail "mod main.js not installed"
-[ -f "$HOME/.config/herdr-app/mods/intercom/seen.js" ] || fail "seen.js not installed"
-[ -f "$HOME/.config/herdr-app/mods/intercom/board.js" ] || fail "board.js not installed"
-[ -f "$HOME/.config/herdr-app/mods/intercom/board-view.js" ] || fail "board-view.js not installed"
-[ -f "$HOME/.config/herdr-app/mods/intercom/card-view.js" ] || fail "card-view.js not installed"
-[ -f "$HOME/.config/herdr-app/mods/intercom/show.js" ] || fail "show.js not installed"
-[ -f "$HOME/.config/herdr-app/mods/intercom/markdown.js" ] || fail "markdown.js not installed"
-[ -f "$HOME/.config/herdr-app/mods/intercom/markdown-view.js" ] || fail "markdown-view.js not installed"
-[ -f "$HOME/.config/herdr-app/mods/intercom/issue-view.js" ] || fail "issue-view.js not installed"
-[ -f "$HOME/.config/herdr-app/mods/intercom/filters-view.js" ] || fail "filters-view.js not installed"
-[ -f "$HOME/.config/herdr-app/mods/intercom/keys-view.js" ] || fail "keys-view.js not installed"
-[ -f "$HOME/.config/herdr-app/mods/intercom/table-view.js" ] || fail "table-view.js not installed"
-[ -f "$HOME/.config/herdr-app/mods/intercom/settings-view.js" ] || fail "settings-view.js not installed"
+for f in "$here"/../../mod/intercom/*.js; do
+  cmp -s "$f" "$HOME/.config/herdr-app/mods/intercom/$(basename "$f")" || fail "mod $(basename "$f") not installed"
+done
+# every relative import of the installed mod resolves (Herdr refuses to load the panel otherwise)
+for f in "$HOME"/.config/herdr-app/mods/intercom/*.js; do
+  for m in $(grep -oE "from \"\./[^\"]+\"" "$f" | sed -E 's/from "\.\/(.*)"/\1/'); do
+    [ -f "$HOME/.config/herdr-app/mods/intercom/$m" ] || fail "$(basename "$f") imports ./$m, which was not installed"
+  done
+done
 [ -f "$HOME/.config/herdr-app/mods/intercom/mod.json" ] || fail "mod.json not installed"
 rm -rf "$HOME/.config/herdr-app/mods"
 INTERCOM_SKIP_MOD=1 bash "$install" >/dev/null
