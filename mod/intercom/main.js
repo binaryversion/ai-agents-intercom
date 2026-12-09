@@ -52,6 +52,17 @@ function button(id, text, action, { primary = false, tip = null, disabled = fals
     .child(text);
 }
 
+// A small borderless button in a row's header: copies the message.
+function copyGlyph(id, action) {
+  const t = theme();
+  return div().id(id).flex_shrink_0().px(3).rounded(4).text_size(11).text_color(t.dim).cursor_pointer()
+    .hover((s) => s.text_color(t.foreground).bg(t.raised))
+    .tooltip("Copy the whole message")
+    .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); PRESSED[id] = Date.now(); action(cx); })
+    .on_click((_e, cx) => { cx.stop_propagation(); if (Date.now() - (PRESSED[id] ?? 0) > 3000) action(cx); })
+    .child("⧉");
+}
+
 export default class Intercom extends View {
   init(initProps, cx) {
     // props() may be unavailable while `herdr-app check` loads the mod
@@ -228,6 +239,12 @@ export default class Intercom extends View {
   // For you items the person has not ticked off (what the FOR YOU section lists)
   visibleForYou() { return this.forYou.filter((i) => !this.dismissed.has(i.deliveryId)); }
 
+  // The whole message text on the clipboard; a short note says it worked.
+  copyText(text, cx) {
+    try { cx.write_to_clipboard(String(text ?? "")); } catch (e) { this.error = `copy failed: ${e?.message ?? e}`; cx.notify(); return; }
+    notify({ title: "Copied", body: oneLine(firstLine(text), 80), level: "info" });
+  }
+
   asArgs() { return this.login ? ["--as", this.login] : []; }
 
   toastNew() {
@@ -334,7 +351,8 @@ export default class Intercom extends View {
         .child(div().text_color(t.accent).child(mark(m)))
         .child(div().text_color(t.dim).text_size(11).child(`#${m.short}${m.kind === "request" && m.subkind ? ` ${m.subkind}` : ""}`))
         .child(div().flex_1().truncate().text_size(12).font_medium().child(note ?? who(m)))
-        .child(div().text_size(11).text_color(t.dim).flex_shrink_0().child(ago(m.createdAt))))
+        .child(div().text_size(11).text_color(t.dim).flex_shrink_0().child(ago(m.createdAt)))
+        .child(copyGlyph(`copy-${p}`, (cx) => this.copyText(m.body, cx))))
       .child(div().text_size(12).text_color(t.muted).child(oneLine(firstLine(m.body))))
       .when(actions, (el) => el.child(h_flex().gap(6).pt(2)
         .when(urgent && canRespond(m), (h) => h.child(button(`respond-${p}`, "Respond", (cx) => { this.replyTo = null; this.respond.open(m, cx); },

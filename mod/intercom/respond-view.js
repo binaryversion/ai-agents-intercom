@@ -4,7 +4,7 @@
 // question) and closes the drawer. It replaces the Messages list in the side panel, like the issue drawer does on the Board.
 // Nothing here runs a command while rendering.
 import { div } from "gpui-kit";
-import { v_flex, h_flex, TextareaState, Textarea } from "gpui-base";
+import { v_flex, h_flex, TextareaState, Textarea, TextView } from "gpui-base";
 import { oneLine } from "./seen.js";
 import { timeAgo, agentTarget, herdrKnows } from "./board.js";
 import { inboxIds, arrivedSince, optionsOf, replyText, composeReply, replyArgs, historyArgs, threadOf, kindTitle, senderText } from "./respond.js";
@@ -193,8 +193,17 @@ export class RespondDrawer {
       .child(h_flex().gap(6).items_center()
         .child(div().flex_shrink_0().text_color(t.accent).child(x.subkind === "done" ? "✓" : KIND_MARK[x.kind] ?? "·"))
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().child(senderText(x)))
-        .child(div().flex_shrink_0().text_size(11).text_color(t.dim).child(timeAgo(x.createdAt))))
-      .child(div().min_w(0).child(renderMarkdown(String(x.body ?? ""), {})));
+        .child(div().flex_shrink_0().text_size(11).text_color(t.dim).child(timeAgo(x.createdAt)))
+        .child(this.p.button(`respond-copy-${x.id}`, "Copy", (cx) => this.p.copyText(x.body, cx), { tip: "Copy the whole message" })))
+      .child(div().min_w(0).child(this.body(x)));
+  }
+
+  // The message text, selectable so a part of it can be copied with Ctrl+C / Cmd+C. Herdr's TextView draws the
+  // markdown and owns the selection; while checking (no host) the panel's own renderer stands in.
+  body(x) {
+    const md = String(x.body ?? "");
+    if (checking()) return renderMarkdown(md, {});
+    return TextView.markdown(`respond-body-${x.id}`, md).selectable(true).text_size(12);
   }
 
   render() {
