@@ -2,7 +2,7 @@ import { test, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { startTestApp, resetDb, tempHome, run, startDroppingProxy, closedPort } from './helpers.mjs';
+import { startTestApp, resetDb, tempHome, run, startDroppingProxy, startFaultProxy, closedPort } from './helpers.mjs';
 
 let app, h;
 before(async () => {
@@ -112,6 +112,29 @@ test('unreachable server exits 2', async () => {
   const r = await cli(['send', '@ana', 'x']);
   assert.equal(r.code, 2);
   assert.match(r.stderr, /cannot reach/);
+});
+
+test('--fast (the panel\'s reads) tries twice instead of four times, and still exits 2 when unreachable', async () => {
+  await setupAndLogin('ana');
+  let hits = 0;
+  const proxy = await startFaultProxy(app.url, () => { hits++; return 'drop'; });
+  try {
+    await cli(['setup', proxy.url]);
+    for (const args of [['ls', '--json'], ['inbox', '--json'], ['board', '--json']]) {
+      hits = 0;
+      const fast = await cli([...args, '--fast']);
+      assert.equal(fast.code, 2, fast.stderr);
+      assert.equal(hits, 2, `${args[0]} --fast`);
+    }
+    hits = 0;
+    assert.equal((await cli(['ls', '--json'])).code, 2);
+    assert.equal(hits, 4);
+    // --fast takes no value: a flag after it is still read
+    await cli(['setup', app.url]);
+    const ok = await cli(['ls', '--fast', '--json']);
+    assert.equal(ok.code, 0, ok.stderr);
+    assert.ok(Array.isArray(ok.json().needsYou));
+  } finally { await proxy.close(); }
 });
 
 test('machine add refuses to overwrite without --force; me reports state', async () => {

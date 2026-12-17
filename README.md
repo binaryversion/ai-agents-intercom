@@ -32,6 +32,10 @@ Status, a `needs-you` label and a few milestone comments.
 - **Harness wiring** (`integrations/`): a Claude Code skill and hooks, and a Codex `AGENTS.md` section and hooks,
   so agents register, ask, report status and say when they are done.
 - **Herdr panel** (`mod/intercom/`): messages and open questions for people, inside Herdr.
+  The panel reads the server through the CLI every 5 s (Messages) and 10 s (the board), each read at most 2 tries
+  of 5 s (`--fast`). A read that has not ended after 90 s is given up and a new one starts, and after a sleep the
+  panel reads again at once. When it has had no good read for 20 s it says so ("not updated for 40s, retrying…",
+  with the error, if any) and keeps trying; **↻** in the panel header (and on the kanban) reads again now.
   The panel's groups (Messages and Board) fold when you click their header; the panel remembers which are folded.
   **Open board** in the panel opens a kanban tab with six columns: NEEDS YOU and RUNNING (agents), then Ready,
   In progress, In review and Done, which follow the card's GitHub Project Status. Backlog cards are not on the kanban;
@@ -205,6 +209,7 @@ organization) and/or `INTERCOM_ALLOWED_USERS`.
 | Server tests | `cd server && npm test` |
 | CLI tests | `cd cli && node --test --test-concurrency=1 test/` |
 | Installer test | `bash integrations/test/install.test.sh` |
+| Mod tests | `for f in mod/intercom/test/*.test.mjs; do node "$f"; done` |
 | End to end (docker, real `hc`, fake GitHub) | `bash e2e/run.sh` ([e2e/README.md](e2e/README.md)) |
 
 Server: Node 24 running TypeScript directly (type stripping), dependencies `pg` and `ws` only. Designs and plans:

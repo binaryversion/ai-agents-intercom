@@ -18,7 +18,7 @@ const printJson = (v) => out(JSON.stringify(v, null, 2));
 
 // ---------- argument parsing ----------
 
-const BOOLEAN_FLAGS = new Set(['json', 'force', 'quiet', 'keep']);
+const BOOLEAN_FLAGS = new Set(['json', 'force', 'quiet', 'keep', 'fast']);
 // flags that may be given more than once: their value is the list of every value, in order
 const REPEATABLE_FLAGS = new Set(['option']);
 export function parseArgs(argv) {
@@ -177,6 +177,9 @@ export async function api(method, apiPath, body, token, opts = {}) {
   throw last;
 }
 
+/** --fast (the Herdr panel's polls): 2 tries of at most 5 s, so a read ends well inside the panel's 20 s limit. */
+const readOpts = (flags) => (flags.fast ? { attempts: 2, timeoutMs: 5000 } : {});
+
 // ---------- rendering ----------
 
 export function age(iso, now = Date.now()) {
@@ -275,7 +278,7 @@ cmd('dismiss', async ({ pos, flags }) => {
 
 cmd('inbox', async ({ flags }) => {
   const who = callerIdentity(flags);
-  const r = await api('GET', '/inbox', undefined, who.token);
+  const r = await api('GET', '/inbox', undefined, who.token, readOpts(flags));
   if (flags.json) return printJson(r);
   if (r.items.length === 0) return out('inbox is empty');
   for (const i of r.items) out(renderMsg(i.msg));
@@ -297,7 +300,7 @@ cmd('read', async ({ pos, flags }) => {
 
 cmd('ls', async ({ flags }) => {
   const who = personIdentity(flags);
-  const r = await api('GET', '/overview', undefined, who.token);
+  const r = await api('GET', '/overview', undefined, who.token, readOpts(flags));
   if (flags.json) return printJson(r);
   const section = (title, lines) => { out(`${title} (${lines.length})`); lines.forEach((l) => out('  ' + l)); };
   section('needs you', r.needsYou.map((m) => renderMsg(m) + (m.options?.length ? ` [options: ${m.options.join(' | ')}]` : '')));
@@ -504,7 +507,7 @@ const taskPath = (task) => encodeURIComponent(task);
 
 cmd('board', async ({ flags }) => {
   const who = personIdentity(flags);
-  const b = await api('GET', '/board', undefined, who.token);
+  const b = await api('GET', '/board', undefined, who.token, readOpts(flags));
   if (flags.json) return printJson(b);
   const rank = (c) => { const i = COLUMNS.indexOf(c.column); return i < 0 ? COLUMNS.length : i; };
   const multi = new Set(b.cards.map((c) => c.repo)).size > 1;
