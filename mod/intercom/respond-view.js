@@ -8,7 +8,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, TextView } from "gpui-base";
 import { oneLine } from "./seen.js";
 import { timeAgo, agentTarget, herdrKnows } from "./board.js";
-import { inboxIds, arrivedSince, optionsOf, replyText, composeReply, replyArgs, historyArgs, threadOf, kindTitle, senderText, sendHint } from "./respond.js";
+import { inboxIds, arrivedSince, optionsOf, replyText, composeReply, replyArgs, historyArgs, threadOf, kindTitle, senderText, sendHint, canRespond } from "./respond.js";
 import { renderMarkdown } from "./markdown-view.js";
 import { theme, checking, machines } from "herdr";
 
@@ -54,7 +54,7 @@ export class RespondDrawer {
   // opts.deliveryId: opened from a For you row (that row is marked read when the reply is sent)
   open(m, cx, { deliveryId = null } = {}) {
     // opened from the list: remember what the inbox held; moving to another item from the drawer keeps that
-    if (!this.msg) this.baseline = inboxIds(this.p.data.needsYou, this.p.visibleForYou());
+    if (!this.msg) this.baseline = inboxIds(this.p.visibleNeedsYou(), this.p.visibleForYou());
     if (this.msg?.id !== m.id) {
       this.stash();
       this.sendTok = null;
@@ -151,6 +151,15 @@ export class RespondDrawer {
     cx.notify();
   }
 
+  // Mark replied: answered elsewhere (in the agent's terminal, say). The panel closes the question with
+  // `intercom dismiss` (the server tells a waiting agent) and the drawer closes; typed text is kept as a draft.
+  markReplied(cx) {
+    const m = this.msg;
+    if (!m || this.sending) return;
+    this.p.markHandled(m, cx);
+    this.close(cx);
+  }
+
   // ---------- drawing ----------
 
   // A wide button whose text wraps (an option can be a sentence). A press picks it (again: unpicks it); Send
@@ -175,7 +184,7 @@ export class RespondDrawer {
   // seen: a needs-you item opens here (the current draft is kept), a message for the person goes back to the inbox.
   arrivals(root, m) {
     const t = theme();
-    const fresh = arrivedSince(this.baseline ?? new Set(), this.p.data.needsYou, this.p.visibleForYou(), m.id);
+    const fresh = arrivedSince(this.baseline ?? new Set(), this.p.visibleNeedsYou(), this.p.visibleForYou(), m.id);
     if (!fresh.length) return root;
     const SHOWN = 3;
     let box = v_flex().gap(4).px(10).py(6).flex_shrink_0().border_b_1().border_color(t.border).bg(t.raised)
@@ -231,12 +240,15 @@ export class RespondDrawer {
         if (this.typing) { this.typing = false; try { this.focus?.focus(); } catch { /* reloaded */ } cx.notify(); }
         else this.close(cx);
       });
-    const still = this.p.data.needsYou.some((x) => x.id === m.id);
+    const still = this.p.visibleNeedsYou().some((x) => x.id === m.id);
     const target = agentTarget({ id: m.from?.machineId, name: m.from?.machine }, m.from?.terminal, this.p.me);
     const canShow = target !== null && herdrKnows(target, machines());
     const card = m.task ? this.p.board.cards.find((c) => c.task === m.task) : null;
     root = root.child(h_flex().gap(6).px(10).h(34).items_center().flex_shrink_0().border_b_1().border_color(t.border)
       .child(div().flex_1().min_w(0).truncate().font_semibold().child(`${kindTitle(m)} #${m.short}`))
+      .when(still && canRespond(m), (el) => el.child(this.p.button("respond-replied", "Mark replied", (cx) => this.markReplied(cx),
+        this.sending ? { disabled: true, tip: "Sending…" }
+          : { tip: "Answered elsewhere (for example in the agent's terminal): closes it without sending a reply; a waiting agent is told" })))
       .when(canShow, (el) => el.child(this.p.button("respond-show", "Show", (cx) => this.p.show(m, target, cx), { tip: "Show the agent in Herdr" })))
       .child(this.p.button("respond-close", "✕", (cx) => this.close(cx), { tip: "Close (Esc)" })));
 

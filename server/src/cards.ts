@@ -403,6 +403,36 @@ async function lockForHook(c: Queryable, task: string | null): Promise<any | nul
   return card && card.col !== 'archived' ? card : null;
 }
 
+/**
+ * An agent's question or request on this card was closed (answered, or marked answered outside intercom): `text` is
+ * appended to its GitHub q: comment, and once the card has no open agent question left and an agent still works on
+ * it, the card goes back to running and loses the needs-you label.
+ */
+async function questionClosed(c: Queryable, card: any, questionId: string, text: string): Promise<void> {
+  const task = card.task as string;
+  const has = await c.query('SELECT 1 FROM gh_comments WHERE key = $1', [`q:${questionId}`]);
+  if (!has.rowCount) return;
+  await appendComment(c, task, `q:${questionId}`, text);
+  if (card.col !== 'needs_you') return;
+  // an answer for an agent that stopped leaves the card for the person (no agent to resume the work)
+  const live = await c.query("SELECT 1 FROM agents WHERE task = $1 AND state = 'active' LIMIT 1", [task]);
+  if (!live.rowCount) return;
+  const open = await c.query(
+    `SELECT 1 FROM messages WHERE task = $1 AND kind IN ('question','request') AND sender_agent_id IS NOT NULL AND closed_at IS NULL LIMIT 1`,
+    [task],
+  );
+  if (open.rowCount) return;
+  await setColumn(c, task, 'running', card.done_target);
+  await enqueueLabel(c, task, LABEL, false);
+}
+
+/** A question closed without a reply message (dismissed): the card follows as it does for an answer. */
+export async function onQuestionClosed(c: Queryable, q: { task: string | null; questionId: string; text: string }): Promise<void> {
+  const card = await lockForHook(c, q.task);
+  if (!card) return;
+  await questionClosed(c, card, q.questionId, q.text);
+}
+
 export type HookMsg = {
   id: string; kind: string; subkind: string | null; task: string | null; senderLabel: string; body: string;
   replyTo: string | null; closedQuestionId: string | null; fromAgent: boolean;
@@ -414,20 +444,7 @@ export async function onMessage(c: Queryable, msg: HookMsg): Promise<void> {
   const task = card.task as string;
   if (msg.kind === 'reply') {
     if (!msg.closedQuestionId) return;
-    const has = await c.query('SELECT 1 FROM gh_comments WHERE key = $1', [`q:${msg.closedQuestionId}`]);
-    if (!has.rowCount) return;
-    await appendComment(c, task, `q:${msg.closedQuestionId}`, `\n\n**${msg.senderLabel} answered:**\n\n${msg.body}`);
-    if (card.col !== 'needs_you') return;
-    // an answer for an agent that stopped leaves the card for the person (no agent to resume the work)
-    const live = await c.query("SELECT 1 FROM agents WHERE task = $1 AND state = 'active' LIMIT 1", [task]);
-    if (!live.rowCount) return;
-    const open = await c.query(
-      `SELECT 1 FROM messages WHERE task = $1 AND kind IN ('question','request') AND sender_agent_id IS NOT NULL AND closed_at IS NULL LIMIT 1`,
-      [task],
-    );
-    if (open.rowCount) return;
-    await setColumn(c, task, 'running', card.done_target);
-    await enqueueLabel(c, task, LABEL, false);
+    await questionClosed(c, card, msg.closedQuestionId, `\n\n**${msg.senderLabel} answered:**\n\n${msg.body}`);
     return;
   }
   if (!msg.fromAgent) return;

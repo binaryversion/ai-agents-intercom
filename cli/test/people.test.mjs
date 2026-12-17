@@ -80,7 +80,7 @@ test('dismiss closes an open question by short id', async () => {
   const q = (await cli(['send', '@ana', 'ready?', '--kind', 'question', '--as', 'bob', '--json'])).json();
   const r = await cli(['dismiss', q.short, '--as', 'ana', '--json']);
   assert.equal(r.code, 0, r.stderr);
-  assert.deepEqual(r.json(), { ok: true, closed: true, dropped: 0 });
+  assert.deepEqual(r.json(), { ok: true, closed: true, dropped: 0, notified: false });
   assert.equal((await cli(['dismiss', q.id, '--as', 'ana'])).code, 0);
   assert.equal((await cli(['dismiss', 'ffffffff', '--as', 'ana'])).code, 1);
   assert.equal((await cli(['dismiss', '--as', 'ana'])).code, 1);

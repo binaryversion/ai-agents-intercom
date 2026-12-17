@@ -133,7 +133,7 @@ People:
 intercom inbox                      # messages for you
 intercom ls                         # open questions and requests: those waiting on you, and those you or your agents asked others
 intercom reply <msg> "Use Redis."   # the agent that asked is woken with this
-intercom dismiss <msg>              # for an item you handled outside intercom: closes it and drops what is still undelivered to agents
+intercom dismiss [--silent] <msg>   # "mark replied": for an item you handled outside intercom; closes it, drops what is still undelivered to agents, and tells the agent that asked (unless --silent)
 intercom send '#42' "Hold off on the migration"   # or @login, or all; inside a registered agent's terminal this sends as that agent (add --as <login> to send as yourself)
 intercom board                      # your cards from the GitHub Project
 intercom approve '#42' [--target T] [--harness H] [--model M] [--effort E]   # done target, harness, model, effort
@@ -151,7 +151,18 @@ intercom ask "Redis or in-memory cache?"   # then end the turn; the answer is ty
 intercom ask "Cache?" --option "Redis" --option "In-memory"   # proposed answers: the person picks one or writes another
 intercom status "Tests green, writing docs"
 intercom done "Added cache; PR #57"
+intercom dismiss <short>                   # the person answered in this session: close the question
 ```
+
+**Mark replied.** When a question was answered somewhere else (often in the agent's own terminal), mark it replied
+instead of answering it again: **Mark replied** on its Needs you row, in its Respond drawer, or on its needs-you card
+(and the issue drawer), or `intercom dismiss <msg>`. That closes the question. When the person who marks it is not the
+agent, and the agent that asked is still running, it gets one reply: "Marked as answered outside intercom: no reply
+will come through intercom…" (`--silent`, or `{ "notify": false }` in the API, skips it; the panel always tells). The
+card follows as it does for an answer: its GitHub question comment gets "marked this as answered outside intercom",
+and once no agent question is open and an agent still works on it, it goes back to running and loses `needs-you`.
+✕ on WAITING ON OTHERS and WAITING TOO LONG does the same, so it also tells an agent that asked. An agent can
+mark only its own questions, from its terminal; that tells nobody.
 
 **Options.** `intercom ask`, `intercom request` and `intercom send --kind question|request` take `--option <text>`,
 repeated (at most 10, each non-empty and at most 200 characters; the server refuses more). They are stored with the

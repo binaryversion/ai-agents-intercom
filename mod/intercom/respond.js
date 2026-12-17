@@ -51,6 +51,18 @@ export function replyArgs(asArgs, m, text) {
   return ["reply", ...asArgs, "--", m.short, text];
 }
 
+// The `intercom` arguments that mark `m` handled outside intercom ("Mark replied", ✕ on a waiting row): closes a
+// question or request; a waiting agent is told by the server.
+export function dismissArgs(asArgs, m) {
+  return ["dismiss", ...asArgs, "--json", "--", m.id];
+}
+
+// The needs-you items still shown: the server's list minus the ones handled here and not yet gone from it.
+// `hidden`: sets or maps keyed by message id.
+export function visibleNeedsYou(needsYou, ...hidden) {
+  return (needsYou ?? []).filter((m) => !hidden.some((h) => h?.has(m.id)));
+}
+
 // The `intercom` arguments that read the thread: the history of the message's task, or none without a task.
 export function historyArgs(asArgs, m) {
   return m?.task ? ["history", "--json", ...asArgs, "--", m.task] : null;

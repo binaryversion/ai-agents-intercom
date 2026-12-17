@@ -190,13 +190,13 @@ test('dismiss: a stale unanswered question leaves waiting and needsYou; repeat i
   assert.equal((await overview()).waiting.length, 1);
   const r = await post(`/messages/${q.short}/dismiss`, {}, ana);
   assert.equal(r.status, 200);
-  assert.deepEqual(await r.json(), { ok: true, closed: true, dropped: 0 });
+  assert.deepEqual(await r.json(), { ok: true, closed: true, dropped: 0, notified: false });
   const o = await overview();
   assert.deepEqual(o.waiting, []);
   assert.deepEqual(o.needsYou, []);
   const again = await post(`/messages/${q.id}/dismiss`, {}, ana);
   assert.equal(again.status, 200);
-  assert.deepEqual(await again.json(), { ok: true, closed: false, dropped: 0 });
+  assert.deepEqual(await again.json(), { ok: true, closed: false, dropped: 0, notified: false });
 });
 
 test('dismiss: drops a pending agent delivery so claim no longer returns it; people deliveries stay', async () => {
@@ -206,7 +206,7 @@ test('dismiss: drops a pending agent delivery so claim no longer returns it; peo
   await backdate(s.id, 20);
   assert.equal((await overview()).waiting.length, 1);
   const r = await post(`/messages/${s.short}/dismiss`, {}, ana);
-  assert.deepEqual(await r.json(), { ok: true, closed: false, dropped: 1 });
+  assert.deepEqual(await r.json(), { ok: true, closed: false, dropped: 1, notified: false });
   assert.deepEqual((await overview()).waiting, []);
   const ids = (await t.db.query('SELECT id FROM deliveries WHERE message_id = $1', [s.id])).rows.map((x: any) => x.id);
   const c = await post('/deliveries/claim', { ids }, m.token);
@@ -218,12 +218,48 @@ test('dismiss: drops a pending agent delivery so claim no longer returns it; peo
   assert.equal(st.state, 'pending');
 });
 
-test('dismiss: agents get 403, unknown message 404', async () => {
+test('dismiss: an agent gets 403 on another\'s question and may close its own (telling nobody); unknown message 404', async () => {
   const reg = (await (await post('/agents', { task: '#1', machineId, terminal: 't1', harness: 'codex' }, ana)).json()) as any;
   const q = await send(bob, { to: 'person:ana', kind: 'question', body: 'ok?' });
   assert.equal((await post(`/messages/${q.id}/dismiss`, {}, reg.token)).status, 403);
+  const mine = await send(reg.token, { kind: 'question', body: 'mine?' });
+  const own = await post(`/messages/${mine.short}/dismiss`, {}, reg.token);
+  assert.equal(own.status, 200);
+  assert.deepEqual(await own.json(), { ok: true, closed: true, dropped: 0, notified: false });
+  assert.deepEqual((await overview()).needsYou.map((m: any) => m.id), [q.id]);
   assert.equal((await post('/messages/00000000-0000-4000-8000-000000000000/dismiss', {}, ana)).status, 404);
   assert.equal((await post('/messages/zzzz/dismiss', {}, ana)).status, 404);
+});
+
+test('dismiss by a person tells the asking agent once with a reply; notify:false and a person asker tell nobody', async () => {
+  const reg = (await (await post('/agents', { task: '#4', machineId, terminal: 't4', harness: 'codex' }, ana)).json()) as any;
+  const q = await send(reg.token, { kind: 'question', body: 'which db?' });
+  const r = await post(`/messages/${q.short}/dismiss`, {}, ana);
+  assert.deepEqual(await r.json(), { ok: true, closed: true, dropped: 0, notified: true });
+  const notes = (await t.db.query("SELECT * FROM messages WHERE kind = 'reply'")).rows;
+  assert.equal(notes.length, 1);
+  assert.equal(notes[0].reply_to, q.id);
+  assert.equal(notes[0].sender_login, 'ana');
+  assert.equal(notes[0].sender_agent_id, null);
+  assert.match(notes[0].body, /no reply will come through intercom/);
+  const dels = (await t.db.query('SELECT * FROM deliveries WHERE message_id = $1', [notes[0].id])).rows;
+  assert.equal(dels.length, 1);
+  assert.equal(dels[0].recipient_agent_id, reg.id);
+  assert.equal(dels[0].state, 'pending');
+  assert.equal(dels[0].recipient_login, null);
+  // the agent's inbox has it
+  const ib = (await (await api('/inbox', {}, reg.token)).json()) as any;
+  assert.deepEqual(ib.items.map((i: any) => i.msg.id), [notes[0].id]);
+  // a second dismiss creates nothing
+  assert.deepEqual(await (await post(`/messages/${q.short}/dismiss`, {}, ana)).json(), { ok: true, closed: false, dropped: 0, notified: false });
+  assert.equal((await t.db.query("SELECT 1 FROM messages WHERE kind = 'reply'")).rowCount, 1);
+  // notify: false
+  const q2 = await send(reg.token, { kind: 'question', body: 'again?' });
+  assert.deepEqual(await (await post(`/messages/${q2.short}/dismiss`, { notify: false }, ana)).json(), { ok: true, closed: true, dropped: 0, notified: false });
+  assert.equal((await t.db.query("SELECT 1 FROM messages WHERE kind = 'reply'")).rowCount, 1);
+  // a person's question: nobody is told
+  const q3 = await send(bob, { to: 'person:ana', kind: 'question', body: 'yours?' });
+  assert.equal(((await (await post(`/messages/${q3.short}/dismiss`, {}, ana)).json()) as any).notified, false);
 });
 
 test('waitingOnOthers lists the open questions and requests ana or ana\'s agents asked others, until answered or dismissed', async () => {

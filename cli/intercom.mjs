@@ -18,7 +18,7 @@ const printJson = (v) => out(JSON.stringify(v, null, 2));
 
 // ---------- argument parsing ----------
 
-const BOOLEAN_FLAGS = new Set(['json', 'force', 'quiet', 'keep', 'fast']);
+const BOOLEAN_FLAGS = new Set(['json', 'force', 'quiet', 'keep', 'fast', 'silent']);
 // flags that may be given more than once: their value is the list of every value, in order
 const REPEATABLE_FLAGS = new Set(['option']);
 export function parseArgs(argv) {
@@ -269,11 +269,13 @@ cmd('reply', async ({ pos, flags }) => {
   await postMessage(flags, who, { kind: 'reply', replyTo: orig.id, body: pos.slice(1).join(' ') });
 });
 
+// Handled outside intercom ("mark replied"): closes the question; a person's dismiss tells the asking agent, unless
+// --silent. In an agent's terminal (no --as) it is the agent closing its own question, answered in its session.
 cmd('dismiss', async ({ pos, flags }) => {
-  if (pos.length !== 1) throw new CliError('usage: intercom dismiss <msg>');
-  const who = personIdentity(flags);
-  const r = await api('POST', `/messages/${encodeURIComponent(pos[0])}/dismiss`, {}, who.token);
-  flags.json ? printJson(r) : out(`dismissed ${pos[0]}${r.closed ? ' (closed)' : ''}${r.dropped ? ` (${r.dropped} undelivered dropped)` : ''}`);
+  if (pos.length !== 1) throw new CliError('usage: intercom dismiss [--silent] <msg>');
+  const who = callerIdentity(flags);
+  const r = await api('POST', `/messages/${encodeURIComponent(pos[0])}/dismiss`, flags.silent ? { notify: false } : {}, who.token);
+  flags.json ? printJson(r) : out(`dismissed ${pos[0]}${r.closed ? ' (closed)' : ''}${r.dropped ? ` (${r.dropped} undelivered dropped)` : ''}${r.notified ? ' (agent told)' : ''}`);
 });
 
 cmd('inbox', async ({ flags }) => {

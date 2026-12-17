@@ -8,7 +8,7 @@ import { decideToasts, forYouItems, loadSeen, saveSeen, oneLine } from "./seen.j
 import { BoardView } from "./board-view.js";
 import { SettingsView } from "./settings-view.js";
 import { RespondDrawer } from "./respond-view.js";
-import { canRespond, canAnswer } from "./respond.js";
+import { canRespond, canAnswer, dismissArgs, visibleNeedsYou } from "./respond.js";
 import { agentTarget, herdrKnows, tabName, headerCounts, needsYouCount } from "./board.js";
 import { showAgent } from "./show.js";
 import { renderGroup } from "./card-view.js";
@@ -75,7 +75,7 @@ export default class Intercom extends View {
     this.data = { needsYou: [], waitingOnOthers: [], waiting: [], recent: [] };
     this.forYou = [];          // inbox items ({deliveryId, msg}) not already under Needs you
     this.dismissed = new Set(); // delivery ids marked read here (hidden at once)
-    this.dismissedMsgs = new Set(); // message ids dismissed from Waiting too long (hidden at once)
+    this.dismissedMsgs = new Set(); // message ids marked handled here (Mark replied, ✕): hidden at once
     this.error = null;
     this.bin = null;
     this.me = null;
@@ -261,9 +261,10 @@ export default class Intercom extends View {
     return Boolean(items);
   }
 
-  // an id the server no longer lists as waiting is gone for good: forget it
+  // an id the server no longer lists anywhere is gone for good: forget it
   forgetDismissedMsgs() {
-    const listed = new Set(this.data.waiting.map((w) => w.msg.id));
+    const d = this.data;
+    const listed = new Set([...d.needsYou.map((m) => m.id), ...d.waitingOnOthers.map((m) => m.id), ...d.waiting.map((w) => w.msg.id)]);
     for (const id of this.dismissedMsgs) if (!listed.has(id)) this.dismissedMsgs.delete(id);
   }
 
@@ -282,6 +283,9 @@ export default class Intercom extends View {
     return { to: this.to, text: this.text };
   }
 
+  // Needs-you items not marked handled here (what NEEDS YOU lists, the counts, the cards' questions)
+  visibleNeedsYou() { return visibleNeedsYou(this.data.needsYou, this.dismissedMsgs); }
+
   // For you items the person has not ticked off (what the FOR YOU section lists)
   visibleForYou() { return this.forYou.filter((i) => !this.dismissed.has(i.deliveryId)); }
 
@@ -296,7 +300,7 @@ export default class Intercom extends View {
   toastNew() {
     if (this.quiet) return;
     const items = [
-      ...this.data.needsYou.map((m) => ({ id: `n:${m.short}`, m, title: `${who(m)} needs you`, level: "warning" })),
+      ...this.visibleNeedsYou().map((m) => ({ id: `n:${m.short}`, m, title: `${who(m)} needs you`, level: "warning" })),
       ...this.data.waiting.filter((w) => !this.dismissedMsgs.has(w.msg.id)).map((w) => ({ id: `w:${w.msg.short}`, m: w.msg, title: `Waiting too long: ${w.msg.short}`, level: "error" })),
     ];
     const inbox = this.forYou.map((i) => ({
@@ -327,16 +331,18 @@ export default class Intercom extends View {
     cx.notify();
   }
 
-  // ✕ on a Waiting too long row: `intercom dismiss <id>` (handled outside intercom).
-  dismissWaiting(m, cx) {
+  // Mark replied (a needs-you row, the Respond drawer, a card) and ✕ on a waiting row: `intercom dismiss <id>`,
+  // handled outside intercom. The server closes it, tells a waiting agent and moves its card back to running.
+  markHandled(m, cx) {
     const id = m.id;
     this.dismissedMsgs.add(id);
     cx.spawn(async (cx) => {
-      const r = await this.cli(["dismiss", ...this.asArgs(), "--json", "--", id]);
+      const r = await this.cli(dismissArgs(this.asArgs(), m));
       // on success the id stays in `dismissedMsgs`, so a poll that was already running cannot bring the row back
-      if (!r.ok) { this.error = `dismiss failed: ${r.err}`; this.dismissedMsgs.delete(id); }
-      cx.notify();
+      if (!r.ok) { this.error = `mark replied failed: ${r.err}`; this.dismissedMsgs.delete(id); }
+      try { cx.notify(); } catch { /* the view was reloaded meanwhile */ }
       this.poll(cx);
+      this.board.poll(cx);
     });
     cx.notify();
   }
@@ -434,14 +440,15 @@ export default class Intercom extends View {
   render(cx) {
     const t = theme();
     const d = this.data;
-    const n = d.needsYou.length;
+    const needsYou = this.visibleNeedsYou();
+    const n = needsYou.length;
     const forYou = this.visibleForYou();
     const onOthers = d.waitingOnOthers.filter((m) => !this.dismissedMsgs.has(m.id));
     // a question of yours is listed once: under WAITING ON OTHERS, not again under WAITING TOO LONG
     const mineIds = new Set(onOthers.map((m) => m.id));
     const waiting = d.waiting.filter((w) => !this.dismissedMsgs.has(w.msg.id) && !mineIds.has(w.msg.id));
     const counts = headerCounts(this.board.cards);
-    const needs = needsYouCount(this.board.cards, d.needsYou);
+    const needs = needsYouCount(this.board.cards, needsYou);
     const people = this.me?.people ?? [];
     try { setMonoFont(cx.theme().typography.mono); } catch { /* no theme tokens: markdown-view picks a font itself */ }
     const drawer = this.view === "board" && Boolean(this.board.drawer.task); // the issue drawer replaces the list
@@ -484,18 +491,21 @@ export default class Intercom extends View {
         .when(this.view === "board", (el) => el.child(this.board.render(cx)))
         .when(this.view === "settings", (el) => el.child(this.settings.render()))
         .when(this.view === "messages", (el) => el
-          .child(this.section("n", "NEEDS YOU", n, "blocked", d.needsYou.map((m) => this.row(m, "n", { actions: true }))))
+          .child(this.section("n", "NEEDS YOU", n, "blocked", needsYou.map((m) => this.row(m, "n", {
+            actions: true, onDismiss: canRespond(m) ? (cx) => this.markHandled(m, cx) : null, dismissGlyph: "Mark replied",
+            dismissTip: "Answered elsewhere (for example in the agent's terminal): closes it without sending a reply; a waiting agent is told",
+          }))))
           .child(this.section("o", "WAITING ON OTHERS", onOthers.length, "ansi3", onOthers.map((m) =>
             this.row(m, "o", {
               note: m.to ? `to ${m.to}` : null,
-              onDismiss: (cx) => this.dismissWaiting(m, cx), dismissGlyph: "✕", dismissTip: "Dismiss: answered elsewhere or no longer needed",
+              onDismiss: (cx) => this.markHandled(m, cx), dismissGlyph: "✕", dismissTip: "Dismiss: answered elsewhere or no longer needed",
             }))))
           .child(this.section("f", "FOR YOU", forYou.length, "accent", forYou.map((i) =>
             this.row(i.msg, "f", { actions: true, onDismiss: (cx) => this.dismiss(i, cx), deliveryId: i.deliveryId }))))
           .child(this.section("w", "WAITING TOO LONG", waiting.length, "ansi3", waiting.map((w) =>
             this.row(w.msg, "w", {
               note: `${w.msg.to ? `to ${w.msg.to} ` : ""}${w.reason}`,
-              onDismiss: (cx) => this.dismissWaiting(w.msg, cx), dismissGlyph: "✕", dismissTip: "Dismiss: handled elsewhere",
+              onDismiss: (cx) => this.markHandled(w.msg, cx), dismissGlyph: "✕", dismissTip: "Dismiss: handled elsewhere",
             }))))
           .child(this.section("r", "RECENT", null, "dim", d.recent.map((m) => this.row(m, "r")))))))
       .when(this.view === "messages" && !responding, (el) => el.child(this.composer(cx)));

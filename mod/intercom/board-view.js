@@ -79,7 +79,7 @@ export class BoardView {
   // The reply box of a card that asks a question (the Reply button's action, also the r key).
   openReply(card, cx) {
     const p = this.panel;
-    const q = questionFor(card, p.data.needsYou);
+    const q = questionFor(card, p.visibleNeedsYou());
     if (!q) return;
     const key = `b-${card.task}`;
     this.form = null;
@@ -177,12 +177,12 @@ export class BoardView {
     const rt = p.replyTo;
     if (rt?.key?.startsWith("b-")) {
       const card = this.cards.find((c) => `b-${c.task}` === rt.key);
-      if (!card || questionFor(card, p.data.needsYou)?.short !== rt.short) p.replyTo = null;
+      if (!card || questionFor(card, p.visibleNeedsYou())?.short !== rt.short) p.replyTo = null;
     }
     const f = this.form;
     if (!f) return;
     const card = this.cards.find((c) => c.task === f.card.task);
-    if (!card || !cardActions(card, questionFor(card, this.panel.data.needsYou)).includes(f.type)) this.form = null;
+    if (!card || !cardActions(card, questionFor(card, this.panel.visibleNeedsYou())).includes(f.type)) this.form = null;
     else f.card = card;
   }
 
@@ -567,7 +567,7 @@ export class BoardView {
     const p = this.panel;
     loadPrefs(this);
     const counts = headerCounts(this.cards);
-    const needs = needsYouCount(this.cards, p.data.needsYou);
+    const needs = needsYouCount(this.cards, p.visibleNeedsYou());
     const filter = this.filterInput?.value() ?? "";
     const shown = applyFilters(this.cards, this.filters);
     const cols = kanbanColumns(shown, { filter, limits: this.limits, sort: this.sort });

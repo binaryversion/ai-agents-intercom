@@ -2,6 +2,7 @@
 // (open form, inflight actions) and the actions; the card only reads it and calls its methods.
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Input } from "gpui-base";
+import { dismissArgs } from "./respond.js";
 import { oneLine } from "./seen.js";
 import { questionFor, cardLine, cardActions, agentTarget, herdrKnows, repoColor, metaLine, statusLines, targetTag, priorityColor, cardLabels, labelStyle, isLightTheme, assigneeAvatars, sinceText, subIssueProgress, isClosed } from "./board.js";
 import { theme, machines } from "herdr";
@@ -48,7 +49,7 @@ function footerRow(t, card, meta) {
 // when the card and the drawer are on screen together; `except` leaves actions out.
 export function cardButtons(view, card, { idPrefix = "", except = [] } = {}) {
   const p = view.panel;
-  const q = questionFor(card, p.data.needsYou);
+  const q = questionFor(card, p.visibleNeedsYou());
   const key = `b-${card.task}`;
   const replyOpen = p.replyTo?.key === key;
   const btn = (id, text, action, opts) => p.button(`${idPrefix}${id}-${key}`, text, action, opts);
@@ -56,6 +57,8 @@ export function cardButtons(view, card, { idPrefix = "", except = [] } = {}) {
   const known = target ? herdrKnows(target, machines()) : true;
   return cardActions(card, q).filter((a) => !except.includes(a)).map((a) => {
     if (a === "reply") return btn("reply", "Reply…", (cx) => view.openReply(card, cx));
+    if (a === "replied") return btn("replied", "Mark replied", (cx) => view.act("mark replied", dismissArgs(p.asArgs(), q), card.task, cx, () => p.dismissedMsgs.add(q.id)),
+      { tip: "Answered elsewhere (for example in the agent's terminal): closes the question without a reply; the agent is told" });
     if (a === "show" && target && known) return btn("show", "Show", (cx) => view.show(card, target, cx), { tip: "Show the agent in Herdr" });
     if (a === "archive") return btn("archive", "Archive", (cx) => view.act("archive", ["archive", ...p.asArgs(), "--", card.task], card.task, cx));
     if (a === "open" && /^https?:\/\//.test(card.url ?? "")) return btn("open", "↗", (cx) => cx.open_url(card.url), { tip: "Open on GitHub" });
@@ -68,7 +71,7 @@ export function cardButtons(view, card, { idPrefix = "", except = [] } = {}) {
 export function renderCard(view, card) {
   const p = view.panel;
   const t = theme();
-  const q = questionFor(card, p.data.needsYou);
+  const q = questionFor(card, p.visibleNeedsYou());
   const key = `b-${card.task}`;
   const replyOpen = p.replyTo?.key === key;
   const needsYou = card.column === "needs_you";

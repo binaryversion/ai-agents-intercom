@@ -146,7 +146,7 @@ export function onKey(view, e, cx) {
     if (/^https?:\/\//.test(card.url ?? "")) cx.open_url(card.url);
     return done();
   }
-  const actions = cardActions(card, questionFor(card, p.data.needsYou));
+  const actions = cardActions(card, questionFor(card, p.visibleNeedsYou()));
   if (ch === "a" && actions.includes("approve")) { view.openApprove(card, cx); return done(); }
   if (ch === "s" && actions.includes("start")) { view.openStart(card, cx); return done(); }
   if (ch === "r" && actions.includes("reply")) { view.openReply(card, cx); return done(); }
