@@ -330,6 +330,13 @@ export async function sendMessage(
       created.push({ login: d.login ?? null, agentId: d.agentId ?? null, deliveryId });
     }
 
+    // a person who replies has dealt with the message: their own pending delivery of it is read (it leaves For you)
+    if (orig && kind === 'reply' && auth.kind === 'person') {
+      await c.query(
+        "UPDATE deliveries SET state = 'read' WHERE message_id = $1 AND recipient_login = $2 AND state = 'pending'",
+        [orig.id, auth.login]);
+    }
+
     let closedQuestionId: string | null = null;
     if (orig && (orig.kind === 'question' || orig.kind === 'request') && kind === 'reply') {
       const closed = await c.query('UPDATE messages SET closed_at = now(), closed_by = $2 WHERE id = $1 AND closed_at IS NULL', [orig.id, auth.login]);

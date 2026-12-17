@@ -132,7 +132,7 @@ People:
 ```bash
 intercom inbox                      # messages for you
 intercom ls                         # open questions and requests: those waiting on you, and those you or your agents asked others
-intercom reply <msg> "Use Redis."   # the agent that asked is woken with this
+intercom reply <msg> "Use Redis."   # the agent that asked is woken with this; your own copy of <msg> is marked read
 intercom dismiss [--silent] <msg>   # "mark replied": for an item you handled outside intercom; closes it, drops what is still undelivered to agents, and tells the agent that asked (unless --silent)
 intercom send '#42' "Hold off on the migration"   # or @login, or all; inside a registered agent's terminal this sends as that agent (add --as <login> to send as yourself)
 intercom board                      # your cards from the GitHub Project
@@ -172,7 +172,11 @@ under For you. It opens a drawer with the whole message, its task, who sent it a
 so far, the proposed options as buttons, and a free-text box. Clicking an option picks it (it does not send); Send
 posts the picked option, the text, or the option with the text as a note under it. That is the same as
 `intercom reply <msg> <text>` (and it closes the question); Esc or ✕ closes the drawer. Answering a For you item sends
-a reply to its sender and, once sent, marks the item read. Board cards keep their own **Reply…** box (and the `r` key)
+a reply to its sender and, once sent, marks the item read. A replied item leaves the list as soon as the reply is sent
+(it comes back if the server still lists it a minute later). If a send fails, the text stays where it was typed and an
+error line with **Retry** stays above the list until it is retried or dismissed; a retry, or Send pressed again on the
+same text, never posts the message twice: the panel passes `--client-id <id>` (one per composed message) to
+`intercom reply` and `intercom send`, and the server keeps one message per sender and client id. Board cards keep their own **Reply…** box (and the `r` key)
 for the card's open question.
 `intercom ls` shows the options after a needs-you item.
 

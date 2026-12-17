@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { inboxIds, arrivedSince, canRespond, canAnswer, sendHint, dismissArgs, visibleNeedsYou, optionsOf, replyText, composeReply, replyArgs, historyArgs, threadOf, kindTitle, senderText, THREAD_SHOWN } from "../respond.js";
+import { inboxIds, arrivedSince, canRespond, canAnswer, sendHint, dismissArgs, visibleNeedsYou, clientIdFor, newClientId, pruneAnswered, ANSWERED_TTL_MS, optionsOf, replyText, composeReply, replyArgs, historyArgs, threadOf, kindTitle, senderText, THREAD_SHOWN } from "../respond.js";
 
 const msg = (o = {}) => ({ id: "q1", short: "q1", kind: "question", subkind: null, body: "which db?", task: "#5", replyTo: null, closedAt: null, createdAt: "2026-01-01T00:00:05Z", options: [], from: { label: "ana's agent on #5 (claude, box/t1)", machine: "box" }, ...o });
 
@@ -54,6 +54,36 @@ assert.equal(composeReply(null, ""), null);
 assert.equal(replyText(null), null);
 assert.deepEqual(replyArgs(["--as", "ana"], msg(), "Postgres"), ["reply", "--as", "ana", "--", "q1", "Postgres"]);
 assert.deepEqual(replyArgs([], msg(), "--force it"), ["reply", "--", "q1", "--force it"]);
+// by full id (a short id can turn ambiguous), with the client id that makes a retry send once
+const full = msg({ id: "0f3a9c1e-1111-4222-8333-444455556666", short: "0f3a9c1e" });
+assert.deepEqual(replyArgs(["--as", "ana"], full, "ok", "panel-x"), ["reply", "--as", "ana", "--client-id", "panel-x", "--", full.id, "ok"]);
+
+// one client id per composed answer: the same while the text is the same, a new one once it changed
+{
+  const store = new Map();
+  let n = 0;
+  const make = () => `id${++n}`;
+  assert.equal(clientIdFor(store, "r:q1", "yes", make), "id1");
+  assert.equal(clientIdFor(store, "r:q1", "yes", make), "id1");
+  assert.equal(clientIdFor(store, "r:q2", "yes", make), "id2");
+  assert.equal(clientIdFor(store, "r:q1", "no", make), "id3");
+  assert.match(newClientId(1000, () => 0.5), /^panel-rs-[0-9a-z]+$/);
+  assert.notEqual(newClientId(), newClientId());
+}
+
+// answered here: forgotten once the server stops listing it, or after 60 s (it did not close: it comes back)
+{
+  const a = new Map([["q1", 0], ["q2", 0], ["q3", 50000]]);
+  pruneAnswered(a, [msg({ id: "q2" }), msg({ id: "q3" })], 10000);
+  assert.deepEqual([...a.keys()], ["q2", "q3"]);
+  pruneAnswered(a, [msg({ id: "q2" }), msg({ id: "q3" })], ANSWERED_TTL_MS + 1);
+  assert.deepEqual([...a.keys()], ["q3"]);
+  pruneAnswered(a, null, 0);
+  assert.deepEqual([...a.keys()], []);
+  // and hidden meanwhile, together with the ids marked handled
+  const list = [msg({ id: "a" }), msg({ id: "b" })];
+  assert.deepEqual(visibleNeedsYou(list, new Set(), new Map([["a", 1]])).map((m) => m.id), ["b"]);
+}
 assert.deepEqual(historyArgs(["--as", "ana"], msg()), ["history", "--json", "--as", "ana", "--", "#5"]);
 assert.equal(historyArgs([], msg({ task: null })), null);
 

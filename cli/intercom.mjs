@@ -251,8 +251,7 @@ cmd('machine', async ({ pos, flags }) => {
 });
 
 /** POST /messages with one clientId per command invocation (reused by api()'s retries and the fallback below). */
-async function sendMessage(who, body) {
-  const clientId = randomUUID();
+async function sendMessage(who, body, clientId = randomUUID()) {
   const to = body.to;
   const payload = { clientId, ...body };
   // a person's @terminal means a terminal on this machine: tell the server which one this is
@@ -271,7 +270,11 @@ async function sendMessage(who, body) {
 }
 
 async function postMessage(flags, who, body) {
-  const msg = await sendMessage(who, body);
+  // One clientId per command invocation, reused by api()'s retries. --client-id <id> (the Herdr panel) makes a
+  // repeated command idempotent too: the server returns the message already sent with that id.
+  const given = typeof flags['client-id'] === 'string' ? flags['client-id'].trim() : '';
+  if (flags['client-id'] !== undefined && !given) throw new CliError('--client-id needs a value');
+  const msg = await sendMessage(who, body, given || randomUUID());
   flags.json ? printJson(msg) : out(renderMsg(msg));
 }
 
@@ -284,7 +287,7 @@ function withOptions(body, flags) {
 }
 
 cmd('send', async ({ pos, flags }) => {
-  if (pos.length < 2) throw new CliError('usage: intercom send <to> <text> [--kind k] [--sub s] [--task t] [--option text]...\n(to: all, @login, #task, person:login, or an agent: @owner/machine/terminal, @machine/terminal, @terminal, @issue-N, agent:<id>)');
+  if (pos.length < 2) throw new CliError('usage: intercom send <to> <text> [--kind k] [--sub s] [--task t] [--option text]... [--client-id id]\n(to: all, @login, #task, person:login, or an agent: @owner/machine/terminal, @machine/terminal, @terminal, @issue-N, agent:<id>)');
   if (!pos[0].trim()) throw new CliError('send needs a recipient: all, @login, #task, person:login or an agent (@machine/t3, @owner/machine/t3, agent:<id>)');
   const who = callerIdentity(flags); // from an agent terminal (a Maestro, say): the agent sends it
   const body = { to: toAddress(pos[0].trim()), kind: flags.kind || 'status', body: pos.slice(1).join(' ') };
@@ -294,7 +297,7 @@ cmd('send', async ({ pos, flags }) => {
 });
 
 cmd('reply', async ({ pos, flags }) => {
-  if (pos.length < 2) throw new CliError('usage: intercom reply <msg> <text>');
+  if (pos.length < 2) throw new CliError('usage: intercom reply [--client-id id] <msg> <text>');
   const who = callerIdentity(flags);
   const orig = await api('GET', `/messages/${encodeURIComponent(pos[0])}`, undefined, who.token);
   await postMessage(flags, who, { kind: 'reply', replyTo: orig.id, body: pos.slice(1).join(' ') });

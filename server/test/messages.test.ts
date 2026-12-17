@@ -367,3 +367,30 @@ test('a reply to a question with options closes it like any reply', async () => 
   assert.ok(got.closedAt);
   assert.equal(got.closedBy, 'ana');
 });
+
+test('a person replying marks their own pending delivery of the message read; others stay pending', async () => {
+  // a status to ana and bob (all): ana replies, her delivery is read, bob's stays pending
+  const s = (await (await send(carl, { to: 'all', kind: 'status', body: 'fyi' })).json()) as any;
+  assert.equal((await send(ana, { kind: 'reply', replyTo: s.id, body: 'thanks' })).status, 201);
+  const byLogin = Object.fromEntries((await dels(s.id)).map((d: any) => [d.recipient_login, d.state]));
+  assert.deepEqual(byLogin, { ana: 'read', bob: 'pending' });
+  // a reply to ana: answering it marks it read too
+  const r = (await (await send(ana, { to: 'person:bob', kind: 'status', body: 'done?' })).json()) as any;
+  const rep = (await (await send(bob, { kind: 'reply', replyTo: r.id, body: 'yes, done' })).json()) as any;
+  assert.deepEqual((await dels(rep.id)).map((d: any) => [d.recipient_login, d.state]), [['ana', 'pending']]);
+  await send(ana, { kind: 'reply', replyTo: rep.id, body: 'ok' });
+  assert.deepEqual((await dels(rep.id)).map((d: any) => [d.recipient_login, d.state]), [['ana', 'read']]);
+  // a question to ana still closes when she replies
+  const q = (await (await send(bob, { to: 'person:ana', kind: 'question', body: 'ok?' })).json()) as any;
+  await send(ana, { kind: 'reply', replyTo: q.id, body: 'yes' });
+  assert.ok((await t.db.query('SELECT closed_at FROM messages WHERE id = $1', [q.id])).rows[0].closed_at);
+  assert.deepEqual((await dels(q.id)).map((d: any) => [d.recipient_login, d.state]), [['ana', 'read']]);
+});
+
+test('an agent replying marks no delivery read', async () => {
+  const ag = await regAgent(ana, '#7', 't7');
+  const s = (await (await send(bob, { to: 'task:#7', kind: 'status', body: 'hello' })).json()) as any;
+  const before = (await dels(s.id)).map((d: any) => d.state).sort();
+  assert.equal((await send(ag.token, { kind: 'reply', replyTo: s.id, body: 'hi' })).status, 201);
+  assert.deepEqual((await dels(s.id)).map((d: any) => d.state).sort(), before);
+});

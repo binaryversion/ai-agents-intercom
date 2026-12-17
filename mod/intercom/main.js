@@ -8,7 +8,7 @@ import { decideToasts, forYouItems, loadSeen, saveSeen, oneLine } from "./seen.j
 import { BoardView } from "./board-view.js";
 import { SettingsView } from "./settings-view.js";
 import { RespondDrawer } from "./respond-view.js";
-import { canRespond, canAnswer, dismissArgs, visibleNeedsYou } from "./respond.js";
+import { canRespond, canAnswer, dismissArgs, visibleNeedsYou, replyArgs, clientIdFor, pruneAnswered } from "./respond.js";
 import { agentTarget, herdrKnows, tabName, headerCounts, needsYouCount } from "./board.js";
 import { showAgent } from "./show.js";
 import { renderGroup } from "./card-view.js";
@@ -76,6 +76,11 @@ export default class Intercom extends View {
     this.forYou = [];          // inbox items ({deliveryId, msg}) not already under Needs you
     this.dismissed = new Set(); // delivery ids marked read here (hidden at once)
     this.dismissedMsgs = new Set(); // message ids marked handled here (Mark replied, ✕): hidden at once
+    this.answered = new Map();      // message id -> when a reply to it was sent here: hidden from NEEDS YOU at once
+    this.clientIds = new Map();     // "r:<message id>" | "new" -> { text, id }: one client id per composed message
+    this.sendError = null;          // { text, retry } of a failed send: stays until Retry, ✕ or a send that works
+    this.replySending = false;      // a board card's reply is going out
+    this.newSending = false;        // a New message is going out
     this.error = null;
     this.bin = null;
     this.me = null;
@@ -243,6 +248,7 @@ export default class Intercom extends View {
     try { data = JSON.parse(r.out); } catch { this.error = "intercom ls: unreadable output"; return false; }
     this.error = null;
     this.data = { needsYou: data.needsYou ?? [], waitingOnOthers: data.waitingOnOthers ?? [], waiting: data.waiting ?? [], recent: data.recent ?? [] };
+    pruneAnswered(this.answered, this.data.needsYou, Date.now());
     if (this.kanban) return true; // the inbox only feeds the side panel's For you and toasts
     // replies and other messages addressed to this person live only in their inbox
     const ib = await this.cli(["inbox", "--json", "--fast", ...this.asArgs()]);
@@ -284,7 +290,7 @@ export default class Intercom extends View {
   }
 
   // Needs-you items not marked handled here (what NEEDS YOU lists, the counts, the cards' questions)
-  visibleNeedsYou() { return visibleNeedsYou(this.data.needsYou, this.dismissedMsgs); }
+  visibleNeedsYou() { return visibleNeedsYou(this.data.needsYou, this.dismissedMsgs, this.answered); }
 
   // For you items the person has not ticked off (what the FOR YOU section lists)
   visibleForYou() { return this.forYou.filter((i) => !this.dismissed.has(i.deliveryId)); }
@@ -317,15 +323,30 @@ export default class Intercom extends View {
     if (extra) notify({ title: `${extra} more messages`, level: "info" });
   }
 
+  // A send, mark-read or mark-replied that failed: it stays (with Retry and ✕) until it is retried, dismissed or
+  // another send works; polls do not clear it. A toast says so too.
+  failSend(what, err, retry) {
+    this.sendError = { text: `${what} failed: ${err}`, retry };
+    try { notify({ title: `intercom: ${what} failed`, body: oneLine(err, 160), level: "error" }); } catch { /* no host */ }
+  }
+
+  retrySend(cx) {
+    const retry = this.sendError?.retry;
+    this.sendError = null;
+    if (retry) retry(cx);
+    cx.notify();
+  }
+
   // ✓ on a For you row: `intercom read <deliveryId>`.
   dismiss(item, cx) {
     const id = item.deliveryId;
+    const args = ["read", ...this.asArgs(), "--", id];
     this.dismissed.add(id);
     cx.spawn(async (cx) => {
-      const r = await this.cli(["read", ...this.asArgs(), "--", id]);
+      const r = await this.cli(args);
       // on success the id stays in `dismissed`, so a poll that was already running cannot bring the row back
-      if (!r.ok) { this.error = `mark read failed: ${r.err}`; this.dismissed.delete(id); }
-      cx.notify();
+      if (!r.ok) { this.dismissed.delete(id); this.failSend("mark read", r.err, (cx) => this.dismiss(item, cx)); }
+      try { cx.notify(); } catch { /* the view was reloaded meanwhile */ }
       this.poll(cx);
     });
     cx.notify();
@@ -339,7 +360,7 @@ export default class Intercom extends View {
     cx.spawn(async (cx) => {
       const r = await this.cli(dismissArgs(this.asArgs(), m));
       // on success the id stays in `dismissedMsgs`, so a poll that was already running cannot bring the row back
-      if (!r.ok) { this.error = `mark replied failed: ${r.err}`; this.dismissedMsgs.delete(id); }
+      if (!r.ok) { this.dismissedMsgs.delete(id); this.failSend("mark replied", r.err, (cx) => this.markHandled(m, cx)); }
       try { cx.notify(); } catch { /* the view was reloaded meanwhile */ }
       this.poll(cx);
       this.board.poll(cx);
@@ -347,37 +368,78 @@ export default class Intercom extends View {
     cx.notify();
   }
 
-  sendReply(cx) {
-    const text = this.reply?.value().trim();
-    const short = this.replyTo?.short;
-    if (!text || !short) return;
-    this.reply.set_value("");
-    this.replyTo = null;
+  // Sends `text` as a reply to message `m` ({ id, short }). On success the message is hidden from NEEDS YOU at once
+  // (answered), a For you item (deliveryId) is hidden too (the server marked it read), and both lists are read again.
+  // opts.onOk runs after a success; opts.onFail(err) after a failure, returning true when the caller shows the error
+  // itself (otherwise it becomes the panel's send error, with Retry sending the same answer, same client id).
+  postReply(m, text, clientId, cx, opts = {}) {
+    const { deliveryId = null, onOk = null, onFail = null } = opts;
+    const args = replyArgs(this.asArgs(), m, text, clientId);
     cx.spawn(async (cx) => {
-      const r = await this.cli(["reply", ...this.asArgs(), "--", short, text]);
-      this.error = r.ok ? null : `reply failed: ${r.err}`;
-      cx.notify();
+      const r = await this.cli(args);
+      if (r.ok) {
+        this.answered.set(m.id, Date.now());
+        if (deliveryId) this.dismissed.add(deliveryId);
+        this.clientIds.delete(`r:${m.id}`);
+        this.sendError = null;
+        onOk?.();
+      } else if (!onFail?.(r.err)) {
+        this.failSend("reply", r.err, (cx) => this.postReply(m, text, clientId, cx, opts));
+      }
+      try { cx.notify(); } catch { /* the view was reloaded meanwhile */ }
       this.poll(cx);
       this.board.poll(cx);
+    });
+  }
+
+  // Send in a board card's reply box. The box keeps the text until the reply went out.
+  sendReply(cx) {
+    const text = this.reply?.value().trim();
+    const rt = this.replyTo;
+    if (!text || !rt?.short || this.replySending) return;
+    const m = { id: rt.id ?? rt.short, short: rt.short };
+    const clientId = clientIdFor(this.clientIds, `r:${m.id}`, text);
+    this.replySending = true;
+    this.postReply(m, text, clientId, cx, {
+      onOk: () => {
+        this.replySending = false;
+        if (this.reply?.value().trim() === text) this.reply.set_value("");
+        if (this.replyTo?.key === rt.key) this.replyTo = null;
+      },
+      onFail: () => { this.replySending = false; return false; },
     });
     cx.notify();
   }
 
+  // Send in the New message form. The form keeps its text until the message went out.
   sendNew(cx) {
     const to = this.to?.value().trim();
     const text = this.text?.value().trim();
     if (!to) { this.error = "send failed: fill in To (all, @login, #task or person:login)"; cx.notify(); return; }
-    if (!text) return;
-    this.to.set_value("");
-    this.text.set_value("");
-    this.composing = false;
-    cx.spawn(async (cx) => {
-      const r = await this.cli(["send", "--kind", this.kind, ...this.asArgs(), "--", to, text]);
-      this.error = r.ok ? null : `send failed: ${r.err}`;
-      cx.notify();
-      this.poll(cx);
+    if (!text || this.newSending) return;
+    const kind = this.kind;
+    const clientId = clientIdFor(this.clientIds, "new", `${to}\n${kind}\n${text}`);
+    this.newSending = true;
+    this.postNew(["send", "--kind", kind, ...this.asArgs(), "--client-id", clientId, "--", to, text], cx, () => {
+      this.clientIds.delete("new");
+      if (this.to?.value().trim() === to && this.text?.value().trim() === text) {
+        this.to.set_value("");
+        this.text.set_value("");
+        this.composing = false;
+      }
     });
     cx.notify();
+  }
+
+  postNew(args, cx, onOk) {
+    cx.spawn(async (cx) => {
+      const r = await this.cli(args);
+      this.newSending = false;
+      if (r.ok) { this.sendError = null; onOk?.(); }
+      else this.failSend("send", r.err, (cx) => { this.newSending = true; this.postNew(args, cx, onOk); });
+      try { cx.notify(); } catch { /* the view was reloaded meanwhile */ }
+      this.poll(cx);
+    });
   }
 
   show(m, target, cx) {
@@ -427,6 +489,10 @@ export default class Intercom extends View {
     const t = theme();
     const stale = this.staleText();
     return v_flex().flex_shrink_0()
+      .when(Boolean(this.sendError), (el) => el.child(h_flex().gap(6).px(10).py(5).items_center().bg(t.raised)
+        .child(div().flex_1().min_w(0).whitespace_normal().text_size(11.5).text_color(t.blocked).child(`intercom: ${oneLine(this.sendError.text, 300)}`))
+        .when(Boolean(this.sendError.retry), (h) => h.child(button("send-retry", "Retry", (cx) => this.retrySend(cx), { primary: true, tip: "Send it again (it is sent once, even if the first try got through)" })))
+        .child(button("send-error-close", "✕", (cx) => { this.sendError = null; cx.notify(); }, { tip: "Dismiss" }))))
       .when(Boolean(stale), (el) => el.child(h_flex().gap(6).px(10).py(5).items_center().bg(t.raised)
         .child(div().flex_1().text_size(11.5).text_color(t.ansi3).child(`intercom: ${stale}`))
         .child(button("stale-refresh", "↻", (cx) => this.forcePoll(cx), { tip: "Read the server again now" }))))
@@ -535,8 +601,8 @@ export default class Intercom extends View {
           button(`kind-${k}`, k, (cx) => { this.kind = k; cx.notify(); }, { primary: this.kind === k })))
         .child(div().flex_1())
         .child(button("new-cancel", "Cancel", (cx) => { this.composing = false; cx.notify(); }))
-        .child(button("new-send", "Send", (cx) => this.sendNew(cx), noTo
+        .child(button("new-send", this.newSending ? "Sending…" : "Send", (cx) => this.sendNew(cx), noTo
           ? { primary: true, disabled: true, tip: "Fill in To first: all, @login, #task or person:login" }
-          : { primary: true })));
+          : this.newSending ? { primary: true, disabled: true } : { primary: true })));
   }
 }

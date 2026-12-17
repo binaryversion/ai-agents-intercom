@@ -8,7 +8,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, TextView } from "gpui-base";
 import { oneLine } from "./seen.js";
 import { timeAgo, agentTarget, herdrKnows } from "./board.js";
-import { inboxIds, arrivedSince, optionsOf, replyText, composeReply, replyArgs, historyArgs, threadOf, kindTitle, senderText, sendHint, canRespond } from "./respond.js";
+import { inboxIds, arrivedSince, optionsOf, replyText, composeReply, clientIdFor, historyArgs, threadOf, kindTitle, senderText, sendHint, canRespond } from "./respond.js";
 import { renderMarkdown } from "./markdown-view.js";
 import { theme, checking, machines } from "herdr";
 
@@ -110,43 +110,41 @@ export class RespondDrawer {
     });
   }
 
-  // Sends `text` as the reply; on success the drawer closes and the lists are read again.
+  // Sends `text` as the reply; on success the drawer closes and the lists are read again (the panel hides the item at
+  // once). A failure keeps the text and shows the error here; Send again sends it once (same client id while the
+  // text is the same). If the drawer moved on meanwhile, the failure goes to the panel's error bar, with Retry.
   send(cx) {
     const m = this.msg;
     const typed = this.text ? replyText(this.text.value()) : null;
     const text = composeReply(this.picked, typed);
     if (!m || !text || this.sending) return;
     const deliveryId = this.deliveryId;
+    const clientId = clientIdFor(this.p.clientIds, `r:${m.id}`, text);
     this.sending = true;
     this.error = null;
     const tok = this.sendTok = {};
-    cx.spawn(async (cx) => {
-      const r = await this.p.cli(replyArgs(this.p.asArgs(), m, text));
-      if (tok !== this.sendTok) {
-        // the drawer moved on meanwhile: only an error is worth showing
-        if (!r.ok) this.p.error = `reply failed: ${r.err}`;
-      } else {
+    this.p.postReply(m, text, clientId, cx, {
+      deliveryId,
+      onOk: () => {
+        // the answer was sent: its draft is gone wherever the drawer is now
+        if (this.msg?.id !== m.id || tok !== this.sendTok) { if (replyText(this.drafts.get(m.id)) === typed) this.drafts.delete(m.id); return; }
         this.sending = false;
-        if (r.ok) {
-          if (this.text && typed && replyText(this.text.value()) === typed) this.text.set_value("");
-          this.picked = null;
-          this.drafts.delete(m.id);
-          this.msg = null; // closed without stashing: the answer was sent
-          this.deliveryId = null;
-          this.history = [];
-          this.typing = false;
-          this.sendTok = null;
-          this.seq++;
-        } else this.error = `reply failed: ${r.err}`;
-      }
-      if (r.ok) {
-        this.p.error = null;
-        // answered from For you: that item is handled, so it leaves the list (only after the reply went out)
-        if (deliveryId) this.p.dismiss({ deliveryId }, cx);
-        this.p.poll(cx);
-        this.p.board.poll(cx);
-      }
-      try { cx.notify(); } catch { /* the view was reloaded meanwhile */ }
+        if (this.text && typed && replyText(this.text.value()) === typed) this.text.set_value("");
+        this.picked = null;
+        this.drafts.delete(m.id);
+        this.msg = null; // closed without stashing: the answer was sent
+        this.deliveryId = null;
+        this.history = [];
+        this.typing = false;
+        this.sendTok = null;
+        this.seq++;
+      },
+      onFail: (err) => {
+        if (tok !== this.sendTok) return false; // moved on: the panel's error bar shows it
+        this.sending = false;
+        this.error = `reply failed: ${err}`;
+        return true;
+      },
     });
     cx.notify();
   }

@@ -308,7 +308,7 @@ export class IssueDrawer {
       .when(v.form?.card?.task === card.task && v.form.type === "approve", (el) => el.child(v.approveForm(card)))
       .when(this.p.replyTo?.key === key, (el) => el.child(h_flex().gap(6).items_center()
         .child(div().flex_1().child(Input.new(this.p.replyInput()).h(28).px(8).rounded(6).border_1().border_color(t.accent).bg(t.background).text_size(12).text_color(t.foreground)))
-        .child(this.p.button(`d-send-${key}`, "Send", (cx) => this.p.sendReply(cx), { primary: true }))));
+        .child(this.p.button(`d-send-${key}`, this.p.replySending ? "Sending…" : "Send", (cx) => this.p.sendReply(cx), this.p.replySending ? { primary: true, disabled: true } : { primary: true }))));
     if (!issue) {
       if (!this.error) scroll = scroll.child(div().text_color(t.dim).child(this.loading ? "Loading the issue from GitHub…" : ""));
       return root.child(scroll);
