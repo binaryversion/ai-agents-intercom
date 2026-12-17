@@ -55,7 +55,7 @@ Status, a `needs-you` label and a few milestone comments.
   | Esc | close the drawer, open menu or form |
   | `/` | focus the text filter |
   | `g` | open the card on GitHub |
-  | `a`, `s`, `r` | Approve, Start or Reply on the selected card, when it offers it |
+  | `a`, `s`, `r` | Approve, Start or Reply on the selected card, when it offers it (Reply answers the card's open question) |
   | `T` (Shift+T) | switch the kanban tab between Board and Table |
   | `?` | show the key help |
 
@@ -155,11 +155,14 @@ intercom done "Added cache; PR #57"
 
 **Options.** `intercom ask`, `intercom request` and `intercom send --kind question|request` take `--option <text>`,
 repeated (at most 10, each non-empty and at most 200 characters; the server refuses more). They are stored with the
-message and returned in its JSON as `options` (an empty list when none). In the Herdr panel, each item under Needs you
-has a **Respond** button: it opens a drawer with the whole message, its task, who sent it and from where, the thread
+message and returned in its JSON as `options` (an empty list when none). In the Herdr panel, **Respond** is the one
+way to answer a message from the Messages list: each item under Needs you has a Respond button, and so does each item
+under For you. It opens a drawer with the whole message, its task, who sent it and from where, the thread
 so far, the proposed options as buttons, and a free-text box. Clicking an option picks it (it does not send); Send
 posts the picked option, the text, or the option with the text as a note under it. That is the same as
-`intercom reply <msg> <text>` (and it closes the question); Esc or ✕ closes the drawer.
+`intercom reply <msg> <text>` (and it closes the question); Esc or ✕ closes the drawer. Answering a For you item sends
+a reply to its sender and, once sent, marks the item read. Board cards keep their own **Reply…** box (and the `r` key)
+for the card's open question.
 `intercom ls` shows the options after a needs-you item.
 
 Text that starts with `--` is read as a flag. Put `--` before such text: `intercom ask -- "--force no longer works, why?"`.

@@ -8,7 +8,7 @@ import { decideToasts, forYouItems, loadSeen, saveSeen, oneLine } from "./seen.j
 import { BoardView } from "./board-view.js";
 import { SettingsView } from "./settings-view.js";
 import { RespondDrawer } from "./respond-view.js";
-import { canRespond } from "./respond.js";
+import { canRespond, canAnswer } from "./respond.js";
 import { agentTarget, herdrKnows, tabName, headerCounts, needsYouCount } from "./board.js";
 import { showAgent } from "./show.js";
 import { renderGroup } from "./card-view.js";
@@ -81,7 +81,7 @@ export default class Intercom extends View {
     this.me = null;
     this.login = null;
     this.poller = createPoller({ now: Date.now() }); // the Messages poll (poller.js)
-    this.replyTo = null;      // { key: row key, short: message short id } of the reply box that is open
+    this.replyTo = null;      // { key: "b-<task>", short: question short id } of the board card's reply box that is open
     this.composing = false;
     this.view = "messages";   // "messages" | "board" | "settings"
     if (this.kanban) this.view = "board";
@@ -385,10 +385,9 @@ export default class Intercom extends View {
     });
   }
 
-  row(m, section, { note = null, actions = false, onDismiss = null, dismissGlyph = "✓", dismissTip = "Mark read" } = {}) {
+  row(m, section, { note = null, actions = false, onDismiss = null, dismissGlyph = "✓", dismissTip = "Mark read", deliveryId = null } = {}) {
     const t = theme();
     const p = `${section}-${m.short}`;
-    const open = this.replyTo?.key === p;
     const target = actions ? agentTarget({ id: m.from?.machineId, name: m.from?.machine }, m.from?.terminal, this.me) : null;
     const canShow = target !== null && herdrKnows(target, machines());
     const urgent = section === "n";
@@ -401,16 +400,13 @@ export default class Intercom extends View {
         .child(copyGlyph(`copy-${p}`, (cx) => this.copyText(m.body, cx))))
       .child(div().text_size(12).text_color(t.muted).child(oneLine(firstLine(m.body))))
       .when(actions, (el) => el.child(h_flex().gap(6).pt(2)
-        .when(urgent && canRespond(m), (h) => h.child(button(`respond-${p}`, "Respond", (cx) => { this.replyTo = null; this.respond.open(m, cx); },
-          { primary: true, tip: "The whole message, its thread and the proposed answers" })))
-        .child(button(`reply-${p}`, "Reply…", (cx) => { this.replyTo = open ? null : { key: p, short: m.short }; this.replyInput().set_value(""); cx.notify(); }))
+        // Respond is the one way to answer a message from this list (a needs-you item, or a For you item)
+        .when(urgent ? canRespond(m) : canAnswer(m), (h) => h.child(button(`respond-${p}`, "Respond", (cx) => { this.replyTo = null; this.respond.open(m, cx, { deliveryId }); },
+          { primary: urgent, tip: urgent ? "The whole message, its thread and the proposed answers" : "The whole message and its thread; answer it (it is then marked read)" })))
         .when(canShow, (h) => h.child(button(`show-${p}`, "Show", (cx) => this.show(m, target, cx), { tip: "Show the agent in Herdr" })))
         .when(Boolean(onDismiss), (h) => h.child(button(`read-${p}`, dismissGlyph, (cx) => onDismiss(cx), { tip: dismissTip })))))
       .when(!actions && Boolean(onDismiss), (el) => el.child(h_flex().gap(6).pt(2)
-        .child(button(`read-${p}`, dismissGlyph, (cx) => onDismiss(cx), { tip: dismissTip }))))
-      .when(open, (el) => el.child(h_flex().gap(6).pt(4).items_center()
-        .child(div().flex_1().child(Input.new(this.replyInput()).h(28).px(8).rounded(6).border_1().border_color(t.accent).bg(t.background).text_size(12).text_color(t.foreground)))
-        .child(button(`send-${p}`, "Send", (cx) => this.sendReply(cx), { primary: true }))));
+        .child(button(`read-${p}`, dismissGlyph, (cx) => onDismiss(cx), { tip: dismissTip }))));
   }
 
   // A Messages group: a bordered box that folds (remembered per group).
@@ -495,7 +491,7 @@ export default class Intercom extends View {
               onDismiss: (cx) => this.dismissWaiting(m, cx), dismissGlyph: "✕", dismissTip: "Dismiss: answered elsewhere or no longer needed",
             }))))
           .child(this.section("f", "FOR YOU", forYou.length, "accent", forYou.map((i) =>
-            this.row(i.msg, "f", { actions: true, onDismiss: (cx) => this.dismiss(i, cx) }))))
+            this.row(i.msg, "f", { actions: true, onDismiss: (cx) => this.dismiss(i, cx), deliveryId: i.deliveryId }))))
           .child(this.section("w", "WAITING TOO LONG", waiting.length, "ansi3", waiting.map((w) =>
             this.row(w.msg, "w", {
               note: `${w.msg.to ? `to ${w.msg.to} ` : ""}${w.reason}`,

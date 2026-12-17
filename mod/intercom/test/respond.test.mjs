@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { inboxIds, arrivedSince, canRespond, optionsOf, replyText, composeReply, replyArgs, historyArgs, threadOf, kindTitle, senderText, THREAD_SHOWN } from "../respond.js";
+import { inboxIds, arrivedSince, canRespond, canAnswer, sendHint, optionsOf, replyText, composeReply, replyArgs, historyArgs, threadOf, kindTitle, senderText, THREAD_SHOWN } from "../respond.js";
 
 const msg = (o = {}) => ({ id: "q1", short: "q1", kind: "question", subkind: null, body: "which db?", task: "#5", replyTo: null, closedAt: null, createdAt: "2026-01-01T00:00:05Z", options: [], from: { label: "ana's agent on #5 (claude, box/t1)", machine: "box" }, ...o });
 
@@ -9,6 +9,20 @@ assert.ok(canRespond(msg({ kind: "request", subkind: "review" })));
 assert.ok(!canRespond(msg({ closedAt: "2026-01-01T00:00:09Z" })));
 assert.ok(!canRespond(msg({ kind: "status" })));
 assert.ok(!canRespond(null));
+
+// any message with a short id can be answered from For you (Respond), closed questions too
+assert.ok(canAnswer(msg({ kind: "status" })));
+assert.ok(canAnswer(msg({ kind: "reply" })));
+assert.ok(canAnswer(msg({ closedAt: "2026-01-01T00:00:09Z" })));
+assert.ok(!canAnswer(msg({ short: undefined })));
+assert.ok(!canAnswer(null));
+
+// what Send says it does
+assert.equal(sendHint(msg(), null), "Sent as a reply; it closes the question");
+assert.equal(sendHint(msg({ kind: "request" }), "Yes"), "Sends the picked answer (and your note) as a reply; it closes the question");
+assert.equal(sendHint(msg({ kind: "status" }), null), "Sent as a reply to the sender");
+assert.equal(sendHint(msg({ kind: "reply" }), null), "Sent as a reply to the sender");
+assert.equal(sendHint(null, null), "Sent as a reply to the sender");
 
 // options: cleaned, in order; missing or odd shapes are none
 assert.deepEqual(optionsOf(msg({ options: [" A ", "B", "", "A", 3, null] })), ["A", "B"]);
