@@ -84,7 +84,7 @@ export class BoardView {
     const key = `b-${card.task}`;
     this.form = null;
     closeMenu(this);
-    p.replyTo = p.replyTo?.key === key ? null : { key, short: q.short };
+    p.replyTo = p.replyTo?.key === key ? null : { key, short: q.short, id: q.id };
     p.replyInput().set_value("");
     if (p.replyTo) cx.timer.after(60, () => { try { p.replyInput().focus(); } catch { /* not drawn */ } });
     cx.notify();

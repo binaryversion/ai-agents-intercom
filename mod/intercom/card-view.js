@@ -111,7 +111,7 @@ export function renderCard(view, card) {
     .when(formsHere && view.form?.card?.task === card.task && view.form.type === "approve", (el) => el.child(view.approveForm(card)))
     .when(formsHere && replyOpen, (el) => el.child(h_flex().gap(6).pt(4).items_center()
       .child(div().flex_1().child(Input.new(p.replyInput()).h(28).px(8).rounded(6).border_1().border_color(t.accent).bg(t.background).text_size(12).text_color(t.foreground)))
-      .child(p.button(`send-${key}`, "Send", (cx) => p.sendReply(cx), { primary: true }))));
+      .child(p.button(`send-${key}`, p.replySending ? "Sending…" : "Send", (cx) => p.sendReply(cx), p.replySending ? { primary: true, disabled: true } : { primary: true }))));
   return h_flex().id(`row-${key}`).items_stretch().rounded(8).overflow_hidden().bg(t.surface).border_1()
     .border_color(view.drawer?.task === card.task ? t.accent : needsYou ? t.blocked : t.border)
     .child(div().w(3).flex_shrink_0().bg(stripe))

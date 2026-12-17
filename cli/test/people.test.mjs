@@ -69,10 +69,13 @@ test('reply by short id and inbox/read round trip', async () => {
   const r = await cli(['reply', q.short, 'yes', '--as', 'bob', '--json']);
   assert.equal(r.code, 0, r.stderr);
   assert.equal(r.json().replyTo, q.id);
-  assert.equal((await cli(['read', q.short, '--as', 'bob'])).code, 0);
+  // replying read it: it left bob's inbox
+  assert.equal((await cli(['inbox', '--as', 'bob', '--json'])).json().items.length, 0);
+  const s = (await cli(['send', '@bob', 'fyi', '--as', 'ana', '--json'])).json();
+  assert.equal((await cli(['read', s.short, '--as', 'bob'])).code, 0);
   assert.equal((await cli(['inbox', '--as', 'bob', '--json'])).json().items.length, 0);
   const hist = await cli(['history', '--as', 'ana']);
-  assert.equal(hist.stdout.trim().split('\n').length, 2);
+  assert.equal(hist.stdout.trim().split('\n').length, 3);
 });
 
 test('dismiss closes an open question by short id', async () => {
@@ -84,6 +87,21 @@ test('dismiss closes an open question by short id', async () => {
   assert.equal((await cli(['dismiss', q.id, '--as', 'ana'])).code, 0);
   assert.equal((await cli(['dismiss', 'ffffffff', '--as', 'ana'])).code, 1);
   assert.equal((await cli(['dismiss', '--as', 'ana'])).code, 1);
+});
+
+test('reply and send with the same --client-id twice create one message each', async () => {
+  await setupAndLogin('ana', 'bob');
+  const q = (await cli(['send', '@ana', 'ready?', '--kind', 'question', '--as', 'bob', '--client-id', 'panel-1', '--json'])).json();
+  const again = await cli(['send', '@ana', 'ready?', '--kind', 'question', '--as', 'bob', '--client-id', 'panel-1', '--json']);
+  assert.equal(again.code, 0, again.stderr);
+  assert.equal(again.json().id, q.id);
+  const r1 = await cli(['reply', '--as', 'ana', '--client-id', 'panel-2', '--json', '--', q.id, 'yes']);
+  assert.equal(r1.code, 0, r1.stderr);
+  const r2 = await cli(['reply', '--as', 'ana', '--client-id', 'panel-2', '--json', '--', q.id, 'yes']);
+  assert.equal(r2.code, 0, r2.stderr);
+  assert.equal(r2.json().id, r1.json().id);
+  assert.equal(await count(), 2);
+  assert.equal((await cli(['send', '@ana', 'x', '--as', 'bob', '--client-id', ''])).code, 1);
 });
 
 test('send retried after first attempt times out creates one message', async () => {

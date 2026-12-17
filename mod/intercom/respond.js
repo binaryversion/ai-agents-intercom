@@ -46,9 +46,35 @@ export function composeReply(option, text) {
   return o ?? t;
 }
 
-// The `intercom` arguments that answer `m` with `text` (the same as `intercom reply <msg> <text>`).
-export function replyArgs(asArgs, m, text) {
-  return ["reply", ...asArgs, "--", m.short, text];
+// The `intercom` arguments that answer `m` with `text` (the same as `intercom reply <msg> <text>`). The full id, not
+// the short one (a short id can become ambiguous); `clientId` makes a retry of the same answer send it once.
+export function replyArgs(asArgs, m, text, clientId = null) {
+  return ["reply", ...asArgs, ...(clientId ? ["--client-id", clientId] : []), "--", m.id ?? m.short, text];
+}
+
+// A fresh client id for one composed message (the mod has no crypto.randomUUID for sure).
+export function newClientId(now = Date.now(), rand = Math.random) {
+  return `panel-${now.toString(36)}-${Math.floor(rand() * 2 ** 48).toString(36)}`;
+}
+
+// The client id of what is being sent under `key` (one per message answered, or the new message): the same while
+// the text stays the same, so Retry or a second press never sends it twice; a new one once the text changed.
+export function clientIdFor(store, key, text, make = newClientId) {
+  const had = store.get(key);
+  if (had && had.text === text) return had.id;
+  const id = make();
+  store.set(key, { text, id });
+  return id;
+}
+
+export const ANSWERED_TTL_MS = 60000; // an answered item that the server still lists after this comes back
+
+// Answered here: hidden from NEEDS YOU at once. An id is forgotten once the server no longer lists it as needing
+// the person (it was closed), or after ANSWERED_TTL_MS (it did not close: show it again). `answered`: id -> time sent.
+export function pruneAnswered(answered, needsYou, now, ttl = ANSWERED_TTL_MS) {
+  const listed = new Set((needsYou ?? []).map((m) => m?.id));
+  for (const [id, at] of answered) if (!listed.has(id) || now - at > ttl) answered.delete(id);
+  return answered;
 }
 
 // The `intercom` arguments that mark `m` handled outside intercom ("Mark replied", ✕ on a waiting row): closes a
@@ -59,6 +85,7 @@ export function dismissArgs(asArgs, m) {
 
 // The needs-you items still shown: the server's list minus the ones handled here and not yet gone from it.
 // `hidden`: sets or maps keyed by message id.
+// (The answered map is also pruned by time on every good poll, see pruneAnswered.)
 export function visibleNeedsYou(needsYou, ...hidden) {
   return (needsYou ?? []).filter((m) => !hidden.some((h) => h?.has(m.id)));
 }
