@@ -8,7 +8,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, TextView } from "gpui-base";
 import { oneLine } from "./seen.js";
 import { timeAgo, agentTarget, herdrKnows } from "./board.js";
-import { inboxIds, arrivedSince, optionsOf, replyText, composeReply, clientIdFor, historyArgs, threadOf, kindTitle, senderText, sendHint, canRespond } from "./respond.js";
+import { inboxIds, arrivedSince, optionsOf, replyText, composeReply, clientIdFor, historyArgs, threadOf, kindTitle, senderText, sendHint, canRespond, addressOf } from "./respond.js";
 import { renderMarkdown } from "./markdown-view.js";
 import { theme, checking, machines } from "herdr";
 
@@ -256,6 +256,7 @@ export class RespondDrawer {
     scroll = scroll.child(v_flex().gap(3)
       .child(div().text_size(11).font_semibold().text_color(t.muted).child("From"))
       .child(div().whitespace_normal().text_size(12).child(senderText(m)))
+      .when(Boolean(addressOf(m)), (el) => el.child(div().text_size(11).text_color(t.dim).child(`address ${addressOf(m)}`)))
       .child(div().text_size(11).text_color(t.dim).child(`${m.to ? `to ${m.to} · ` : ""}${timeAgo(m.createdAt)}`)));
     if (m.task) {
       const url = /^https?:\/\//.test(card?.url ?? "") ? card.url : null;

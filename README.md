@@ -108,6 +108,13 @@ to people.
 - **The prompt** is cached in `~/.config/intercom/maestro.md` (mode 600). The cache is used when the server cannot be
   reached or answers 5xx (a proxy's 502/503), after at most two tries of 5 s. A server older than the settings answers
   404: that is an error, not a reason to use the cache.
+- **Other agents.** The Maestro can message agents anywhere by address (`intercom agents`, `intercom send @tN`,
+  `intercom ask --to @machine/tN`; see Addresses below). Outside its own Space it only sends intercom messages, and only
+  when a person asked it to coordinate there; everything else stays inside its Space. It prefers `intercom send` over
+  `hc send` for registered agents.
+- **A customised `maestro_prompt` does not get new defaults.** A team that changed it keeps its own text when the
+  default changes (as it did for agent addresses): compare it with `intercom config get maestro_prompt` and
+  [`server/src/maestro-default.md`](server/src/maestro-default.md), and merge the new parts by hand.
 
 The installer adds **Claude Maestro** and **Codex Maestro** to Herdr's new-agent menu: when the Herdr home
 (`$HERDR_APP_HOME` or `~/.config/herdr-app`) exists, it merges two entries into its `programs.json` (made when
