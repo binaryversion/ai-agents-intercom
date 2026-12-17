@@ -41,7 +41,7 @@ export async function overview(db: Db, auth: Auth, config: Config): Promise<Over
       ? `no answer for ${r.age_min}m`
       : r.bound_pending
         ? 'not delivered: agent busy or blocked'
-        : `no agent on ${displayTask(r.unbound_task, repo)}`;
+        : r.unbound_task ? `no agent on ${displayTask(r.unbound_task, repo)}` : 'not delivered yet';
     return { msg: toMsg(r, repo), reason };
   });
 

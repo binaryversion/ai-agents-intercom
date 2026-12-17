@@ -364,3 +364,31 @@ test('done clears a stale agent-stopped warning, and only that one', async () =>
   await send(ag2.token, { kind: 'status', subkind: 'done', body: 'shipped' });
   assert.equal((await card(2)).warning, 'GitHub refused: nope'); // only the stale stop warning goes
 });
+
+// #169: messages to one agent are between agents; the card and GitHub never see them
+test('agent-to-agent question and status leave the card, its comments and the outbox alone', async () => {
+  await seed(1); await seed(2);
+  const a1 = await regAgent(ana, ID(1), 't1');
+  const a2 = await regAgent(bob, ID(2), 't2');
+  await t.db.query('DELETE FROM outbox');
+  const q = await send(a1.token, { to: '@laptop-2/t2', kind: 'question', body: 'frozen?' });
+  assert.equal(q.to, '@bob/laptop-2/t2');
+  await send(a1.token, { to: '@laptop-2/t2', kind: 'status', body: 'I changed the schema' });
+  await send(a2.token, { kind: 'reply', replyTo: q.id, body: 'yes' });
+  assert.equal((await card(1)).col, 'running'); assert.equal((await card(2)).col, 'running');
+  assert.deepEqual(await outbox(1), []); assert.deepEqual(await outbox(2), []);
+  assert.equal(await comment(`q:${q.id}`), undefined);
+  const cards = ((await (await api('/board', {}, ana)).json()) as any).cards;
+  assert.equal(cards.find((c: any) => c.task === ID(2)).lastStatus, null, 'a status sent to one agent is not the card\'s last status');
+});
+
+test('an open agent-to-agent question does not keep the card waiting after the person answers', async () => {
+  await seed(1); await seed(2);
+  const a1 = await regAgent(ana, ID(1), 't1');
+  await regAgent(bob, ID(2), 't2');
+  await send(a1.token, { to: '@laptop-2/t2', kind: 'question', body: 'to a colleague' });
+  const mine = await send(a1.token, { kind: 'question', body: 'to my person' });
+  assert.equal((await card(1)).col, 'needs_you');
+  await send(ana, { kind: 'reply', replyTo: mine.id, body: 'ok' });
+  assert.equal((await card(1)).col, 'running');
+});

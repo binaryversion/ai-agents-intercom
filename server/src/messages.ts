@@ -4,16 +4,29 @@ import { HttpError, type Auth } from './http.ts';
 import { displayTask, ensureTask, normalizeTask, type Queryable } from './tasks.ts';
 import { onMessage, onQuestionClosed } from './cards.ts';
 import { watchers } from './agents.ts';
+import { ADDRESS_GRAMMAR, agentAddress, parseAgentAddress, resolveAgent, shortId, type ParsedAddress } from './addresses.ts';
 
 export type Msg = {
   id: string; short: string; clientId: string | null;
-  from: { kind: 'person' | 'agent'; login: string; agentId: string | null; harness: string | null; machine: string | null; machineId: string | null; terminal: string | null; label: string };
-  to: string; kind: string; subkind: string | null; body: string; task: string | null; replyTo: string | null;
+  from: { kind: 'person' | 'agent'; login: string; agentId: string | null; harness: string | null; machine: string | null; machineId: string | null; terminal: string | null; label: string; address: string };
+  /** `to` is the canonical address (@owner/machine/terminal) when the message named one agent; toAgent describes it. */
+  to: string;
+  toAgent: ToAgent | null; kind: string; subkind: string | null; body: string; task: string | null; replyTo: string | null;
   options: string[];
   createdAt: string; closedAt: string | null; closedBy: string | null;
 };
 
-export type SendInput = { clientId?: unknown; to?: unknown; kind?: unknown; subkind?: unknown; body?: unknown; task?: unknown; replyTo?: unknown; options?: unknown };
+export type ToAgent = {
+  agentId: string; login: string | null; machine: string | null; machineId: string | null; terminal: string | null;
+  harness: string | null; task: string | null; address: string; label: string;
+};
+
+/** here: the sender's machine id (a person's CLI sends its machine.json id); scopes a one-segment @terminal. */
+export type SendInput = { clientId?: unknown; to?: unknown; kind?: unknown; subkind?: unknown; body?: unknown; task?: unknown; replyTo?: unknown; options?: unknown; here?: unknown };
+
+/** Limits on what agents send to agents (people are never limited). */
+export type AgentLimits = { msgsPerHour: number; chainMax: number };
+export const DEFAULT_AGENT_LIMITS: AgentLimits = { msgsPerHour: 60, chainMax: 8 };
 
 export const MAX_BODY = 20000;
 export const MAX_OPTIONS = 10;
@@ -23,13 +36,33 @@ const SUBKINDS: Record<string, string[]> = { request: ['review', 'verify'], stat
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const MSG_SELECT = `
-  SELECT m.*, a.harness AS a_harness, a.terminal AS a_terminal, a.task AS a_task, a.owner AS a_owner, a.machine_id AS a_machine_id, mc.name AS a_machine
+  SELECT m.*, a.harness AS a_harness, a.terminal AS a_terminal, a.task AS a_task, a.owner AS a_owner, a.machine_id AS a_machine_id, mc.name AS a_machine,
+    ta.harness AS ta_harness, ta.terminal AS ta_terminal, ta.task AS ta_task, ta.owner AS ta_owner, ta.machine_id AS ta_machine_id, tmc.name AS ta_machine
   FROM messages m
   LEFT JOIN agents a ON a.id = m.sender_agent_id
-  LEFT JOIN machines mc ON mc.id = a.machine_id`;
+  LEFT JOIN machines mc ON mc.id = a.machine_id
+  LEFT JOIN agents ta ON ta.id = m.to_agent_id
+  LEFT JOIN machines tmc ON tmc.id = ta.machine_id`;
+// (MSG_SELECT is also embedded as a subquery with x.*: every joined column needs a name of its own.)
 
 function displayAddr(addr: string, defaultRepo: string | null): string {
   return addr.startsWith('task:') ? `task:${displayTask(addr.slice(5), defaultRepo)}` : addr;
+}
+
+function toAgentOf(r: any, defaultRepo: string | null): ToAgent | null {
+  if (!r.to_agent_id) return null;
+  const task = r.ta_task ? displayTask(r.ta_task, defaultRepo) : null;
+  return {
+    agentId: r.to_agent_id,
+    login: r.ta_owner ?? null,
+    machine: r.ta_machine ?? null,
+    machineId: r.ta_machine_id ?? null,
+    terminal: r.ta_terminal ?? null,
+    harness: r.ta_harness ?? null,
+    task,
+    address: agentAddress(r.ta_owner ?? null, r.ta_machine ?? null, r.ta_terminal ?? null, r.to_agent_id),
+    label: r.ta_owner ? `${r.ta_owner}'s agent on ${task} (${r.ta_harness}, ${r.ta_machine}/${r.ta_terminal})` : `agent ${shortId(r.to_agent_id)}`,
+  };
 }
 
 export function toMsg(r: any, defaultRepo: string | null): Msg {
@@ -37,6 +70,7 @@ export function toMsg(r: any, defaultRepo: string | null): Msg {
   const label = isAgent
     ? `${r.a_owner ?? r.sender_login}'s agent on ${displayTask(r.a_task, defaultRepo)} (${r.a_harness}, ${r.a_machine}/${r.a_terminal})`
     : r.sender_login;
+  const toAgent = toAgentOf(r, defaultRepo);
   return {
     id: r.id,
     short: String(r.id).replace(/-/g, '').slice(0, 8),
@@ -50,8 +84,10 @@ export function toMsg(r: any, defaultRepo: string | null): Msg {
       machineId: isAgent ? r.a_machine_id : null,
       terminal: isAgent ? r.a_terminal : null,
       label,
+      address: isAgent ? agentAddress(r.a_owner ?? r.sender_login, r.a_machine, r.a_terminal, r.sender_agent_id) : `@${r.sender_login}`,
     },
-    to: displayAddr(r.to_addr, defaultRepo),
+    to: toAgent ? toAgent.address : displayAddr(r.to_addr, defaultRepo),
+    toAgent,
     kind: r.kind,
     subkind: r.subkind ?? null,
     body: r.body,
@@ -97,6 +133,7 @@ export async function sendMessage(
   input: SendInput,
   defaultRepo: string | null = null,
   onDeliveries?: (items: { login: string | null; agentId: string | null; deliveryId: string; msg: Msg }[]) => void,
+  limits: AgentLimits = DEFAULT_AGENT_LIMITS,
 ): Promise<{ msg: Msg; created: boolean }> {
   if (auth.kind === 'machine') throw new HttpError(403, 'forbidden', 'machine tokens cannot send messages');
   const bad = (m: string) => new HttpError(400, 'bad_request', m);
@@ -127,28 +164,58 @@ export async function sendMessage(
   if (typeof input.task === 'string' && input.task.trim()) explicitTask = normalizeTask(input.task, defaultRepo);
   // A blank `to` is never a recipient. Leaving `to` out is only for replies (routed back to the asker) and for an
   // agent's status/done/ask/request commands, which go to the agent's owner; a person always names one.
-  const TO_REQUIRED = 'to is required: task:<id>, person:<login> or all';
+  const TO_REQUIRED = 'to is required: task:<id>, person:<login>, an agent address or all';
   if (typeof input.to === 'string' && !input.to.trim()) throw bad(TO_REQUIRED);
   let toAddr: string | null = null;
+  let agentTo: { raw: string; parsed: ParsedAddress } | null = null; // resolved inside the transaction
   if (typeof input.to === 'string' && input.to.trim()) {
     const to = input.to.trim();
-    if (to === 'all' || /^person:.+$/.test(to)) toAddr = to;
+    const parsed = parseAgentAddress(to);
+    if (parsed) agentTo = { raw: to, parsed };
+    else if (to === 'all' || /^person:.+$/.test(to)) toAddr = to;
     else if (to.startsWith('task:')) toAddr = `task:${normalizeTask(to.slice(5), defaultRepo)}`;
-    else throw bad('to must be task:<id>, person:<login> or all');
+    else throw bad(`to must be task:<id>, person:<login>, all or an agent address (${ADDRESS_GRAMMAR})`);
   }
+  const hereHint = typeof input.here === 'string' && UUID.test(input.here) ? input.here.toLowerCase() : null;
 
   const out = await db.tx(async (c) => {
     // sender context
     let agent: any = null;
     if (auth.kind === 'agent') {
       const r = await c.query(
-        'SELECT a.id, a.owner, a.task, a.harness, mc.name AS machine FROM agents a LEFT JOIN machines mc ON mc.id = a.machine_id WHERE a.id = $1',
+        'SELECT a.id, a.owner, a.task, a.harness, a.machine_id, mc.name AS machine FROM agents a LEFT JOIN machines mc ON mc.id = a.machine_id WHERE a.id = $1',
         [auth.agentId],
       );
       if (r.rowCount === 0) throw new HttpError(403, 'forbidden', 'unknown agent');
       agent = r.rows[0];
     }
     const senderAgentId: string | null = agent ? agent.id : null;
+
+    // a retry of a message already sent returns it as it was: routing is never worked out twice (the agent an
+    // address named may be gone by now)
+    const already = await c.query(
+      'SELECT id FROM messages WHERE sender_login = $1 AND sender_agent_id IS NOT DISTINCT FROM $2 AND client_id = $3',
+      [auth.login, senderAgentId, clientId],
+    );
+    if (already.rowCount) return { id: already.rows[0].id as string, created: false, deliveries: [] };
+
+    // an agent address: one segment that is a person's login stays that person; otherwise exactly one agent
+    let target: Awaited<ReturnType<typeof resolveAgent>> | null = null;
+    if (agentTo) {
+      const p = agentTo.parsed;
+      const person = p.kind === 'path' && p.oneSegment
+        ? await c.query('SELECT login FROM persons WHERE lower(login) = lower($1) ORDER BY login LIMIT 1', [p.sel])
+        : null;
+      if (person?.rowCount) toAddr = `person:${person.rows[0].login}`;
+      else {
+        target = await resolveAgent(c, agentTo.raw, p, {
+          senderAgentId,
+          hereMachineId: agent ? agent.machine_id : hereHint, // an agent's own machine; a person's hint otherwise
+          defaultRepo,
+        });
+        toAddr = `agent:${target.id}`;
+      }
+    }
 
     // replied-to message
     let orig: any = null;
@@ -159,7 +226,7 @@ export async function sendMessage(
     }
 
     // destination + (for replies without `to`) a direct target
-    let direct: Delivery[] | null = null; // set when routing is not derived from toAddr
+    let direct: Delivery[] | null = target ? [{ agentId: target.id, task: target.task }] : null; // set when routing is not derived from toAddr
     let to = toAddr;
     if (!to) {
       if (kind === 'reply') {
@@ -196,6 +263,7 @@ export async function sendMessage(
     // `task` is the message's context (what the card and the thread show); `to` is only routing. They may differ on
     // purpose (a note to task:#5 about #6), so an explicit task is kept as given.
     let task = explicitTask;
+    if (!task && target) task = target.task; // a message to one agent is about that agent's work
     if (!task && to.startsWith('task:')) task = to.slice(5);
     if (!task && agent) task = agent.task;
     if (!task && orig?.task) task = orig.task;
@@ -210,10 +278,10 @@ export async function sendMessage(
 
     const id = randomUUID();
     const ins = await c.query(
-      `INSERT INTO messages(id, client_id, sender_login, sender_agent_id, to_addr, kind, subkind, body, task, reply_to, options)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+      `INSERT INTO messages(id, client_id, sender_login, sender_agent_id, to_addr, kind, subkind, body, task, reply_to, options, to_agent_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
        ON CONFLICT ON CONSTRAINT messages_sender_client_uniq DO NOTHING RETURNING id`,
-      [id, clientId, auth.login, senderAgentId, to, kind, subkind, body, task, replyTo, options],
+      [id, clientId, auth.login, senderAgentId, to, kind, subkind, body, task, replyTo, options, target?.id ?? null],
     );
     if (ins.rowCount === 0) {
       const ex = await c.query(
@@ -249,6 +317,9 @@ export async function sendMessage(
         for (const a of await activeAgents()) if (a.id !== senderAgentId) dels.push({ agentId: a.id, task: a.task });
       }
     }
+    // agents talking to agents: a budget per agent and a cap on reply chains with no person in them (people are never limited)
+    if (agent && dels.some((d) => !d.login)) await checkAgentLimits(c, agent.id, id, replyTo, limits);
+
     const created: { login: string | null; agentId: string | null; deliveryId: string }[] = [];
     for (const d of dels) {
       const deliveryId = randomUUID();
@@ -264,7 +335,9 @@ export async function sendMessage(
       const closed = await c.query('UPDATE messages SET closed_at = now(), closed_by = $2 WHERE id = $1 AND closed_at IS NULL', [orig.id, auth.login]);
       if (closed.rowCount) closedQuestionId = orig.id;
     }
-    await onMessage(c, {
+    // a message to one agent is between agents (or a person and an agent): it never touches the card or GitHub.
+    // A reply goes on as before: it only answers a question the card already shows (none for these).
+    if (!target || kind === 'reply') await onMessage(c, {
       id, kind, subkind, task: agent && kind !== 'reply' ? agent.task : task, body, replyTo, closedQuestionId, fromAgent: !!agent,
       senderLabel: agent ? `${agent.owner}'s agent (${agent.harness}, ${agent.machine})` : `${auth.login} (via intercom)`,
     });
@@ -276,6 +349,36 @@ export async function sendMessage(
     try { onDeliveries(out.deliveries.map((d) => ({ ...d, msg }))); } catch { /* push is best-effort */ }
   }
   return { msg, created: out.created };
+}
+
+async function checkAgentLimits(c: Queryable, agentId: string, messageId: string, replyTo: string | null, limits: AgentLimits): Promise<void> {
+  const sent = await c.query(
+    `SELECT count(*)::int AS n FROM messages m
+     WHERE m.sender_agent_id = $1 AND m.created_at > now() - interval '1 hour' AND m.id <> $2
+       AND EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.recipient_login IS NULL)`,
+    [agentId, messageId],
+  );
+  if (sent.rows[0].n >= limits.msgsPerHour) {
+    throw new HttpError(429, 'rate_limited',
+      `you sent ${limits.msgsPerHour} messages to agents in the last hour, the most allowed; ask your person with \`intercom ask\``);
+  }
+  if (!replyTo) return;
+  // the replied-to message and its ancestors, while they were sent by agents: a chain with no person in it
+  const chain = await c.query(
+    `WITH RECURSIVE up(id, reply_to, by_agent, depth) AS (
+       SELECT id, reply_to, sender_agent_id IS NOT NULL, 1 FROM messages WHERE id = $1
+       UNION ALL
+       SELECT m.id, m.reply_to, m.sender_agent_id IS NOT NULL, up.depth + 1
+       FROM messages m JOIN up ON m.id = up.reply_to
+       WHERE up.by_agent AND up.depth <= $2
+     )
+     SELECT count(*)::int AS n FROM up WHERE by_agent`,
+    [replyTo, limits.chainMax],
+  );
+  if (chain.rows[0].n >= limits.chainMax) {
+    throw new HttpError(429, 'loop_suspected',
+      `this thread already has ${limits.chainMax} agent messages in a row with no person in it; stop and ask your person with \`intercom ask\``);
+  }
 }
 
 export async function getMessage(db: Queryable, idOrShort: string, defaultRepo: string | null = null): Promise<Msg> {

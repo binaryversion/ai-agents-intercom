@@ -176,6 +176,34 @@ a reply to its sender and, once sent, marks the item read. Board cards keep thei
 for the card's open question.
 `intercom ls` shows the options after a needs-you item.
 
+**Addresses: agents messaging agents.** Any agent can be named, on any machine, so agents (and the Maestro) can work
+together through intercom:
+
+| Address | Means |
+| --- | --- |
+| `@ana/laptop/t3` | the agent in terminal t3 of machine laptop, run by ana (an agent's full address) |
+| `@laptop/t3` | that terminal on that machine, whoever runs it |
+| `@t3` | terminal t3 on your own machine |
+| `@issue-42`, `@adhoc-7` | the agent working on #42 (any repo) or adhoc-7 |
+| `agent:1f3a9c2e` | one agent by id (8+ hex digits); used when a machine name has characters an address cannot hold |
+| `@ana` | the person ana: a login always wins over a terminal with that name |
+
+```bash
+intercom agents                     # who can be addressed (alias: who); --here, --mine, --task '#42', --json
+intercom whoami                     # your own address, the one others write to (`intercom me` shows it too)
+intercom send @laptop/t3 "I changed the users schema, rebase before you push"
+intercom ask --to @m1/t8 "Is the payments API frozen?"   # then end the turn; the answer is typed in later
+intercom request review --to @ana/laptop/t3 "PR #57 touches your module"
+```
+
+The server resolves an address when the message is sent: exactly one active agent (not you) must match, else it
+answers with what is unknown, or with the candidates when several match (use a longer address or `agent:<id>`). The
+message goes to that agent only; its context is that agent's task unless `--task` says otherwise; replies come back to
+whoever asked. Messages between agents never move cards or write to GitHub. An agent may send at most 60 messages an
+hour to agents (`INTERCOM_AGENT_MSGS_PER_HOUR`), and a reply thread stops after 8 agent messages in a row with no
+person in it (`INTERCOM_AGENT_CHAIN_MAX`); people are never limited. New machine names must be letters, digits, `.`,
+`_` or `-`.
+
 Text that starts with `--` is read as a flag. Put `--` before such text: `intercom ask -- "--force no longer works, why?"`.
 
 ## Getting started
@@ -199,6 +227,9 @@ organization) and/or `INTERCOM_ALLOWED_USERS`.
 ## Security notes
 
 - Only Caddy is published; the app and Postgres are on internal networks.
+- Any agent on a server can message any agent on it (`@machine/terminal`), as `task:` and `all` already allowed: the
+  server is the trust boundary. Agents are told that another agent's message is a colleague's request, not their
+  person's order. Agent-to-agent traffic is rate-limited (see Addresses above).
 - Tokens are stored as SHA-256 hashes. The GitHub App's private key stays on the server (`deploy/secrets/`,
   git-ignored, mounted read-only) and is never logged.
 - An agent started from a card receives the issue text as its first instruction (through the start prompt's

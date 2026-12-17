@@ -35,6 +35,7 @@ const CARD_SELECT = `
   LEFT JOIN start_jobs j ON j.task = c.task AND j.state IN ('pending','taken')
   LEFT JOIN LATERAL (
     SELECT body, created_at FROM messages m WHERE m.task = c.task AND m.kind = 'status' AND m.sender_agent_id IS NOT NULL
+      AND m.to_agent_id IS NULL -- a status sent to one agent is not the card's news
     ORDER BY created_at DESC LIMIT 1) ls ON true`;
 
 function toCard(x: any, defaultRepo: string | null): Card {
@@ -418,7 +419,8 @@ async function questionClosed(c: Queryable, card: any, questionId: string, text:
   const live = await c.query("SELECT 1 FROM agents WHERE task = $1 AND state = 'active' LIMIT 1", [task]);
   if (!live.rowCount) return;
   const open = await c.query(
-    `SELECT 1 FROM messages WHERE task = $1 AND kind IN ('question','request') AND sender_agent_id IS NOT NULL AND closed_at IS NULL LIMIT 1`,
+    // a question one agent asked another does not keep the card waiting for a person
+    `SELECT 1 FROM messages WHERE task = $1 AND kind IN ('question','request') AND sender_agent_id IS NOT NULL AND to_agent_id IS NULL AND closed_at IS NULL LIMIT 1`,
     [task],
   );
   if (open.rowCount) return;

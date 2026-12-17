@@ -361,3 +361,32 @@ test('revive of a legacy agent file (no harness) on an unknown program keeps the
   assert.match(w.stderr, /t7.*skipped/);
   assert.ok(fs.existsSync(f));
 });
+
+test('formatDelivery: a message from another agent also says how to write to it; a person\'s keeps the plain footer', () => {
+  const msg = (o) => ({ short: 'abcd1234', kind: 'question', subkind: null, body: 'b', task: '#7', to: '@ana/laptop/t8', from: { kind: 'agent', label: "bob's agent on #9 (codex, m1/t3)", address: '@bob/m1/t3' }, ...o });
+  assert.equal(formatDelivery([{ msg: msg({}), inReplyTo: null }]),
+    "[intercom] Question from bob's agent on #9 (codex, m1/t3) on #7 [msg abcd1234]:\nb\n(answer with: intercom reply abcd1234 \"…\"; to write to the sender: intercom send @bob/m1/t3 \"…\"; more: intercom inbox)");
+  assert.equal(formatDelivery([{ msg: msg({ from: { kind: 'person', label: 'bob', address: '@bob' } }), inReplyTo: null }]),
+    '[intercom] Question from bob on #7 [msg abcd1234]:\nb\n(answer with: intercom reply abcd1234 "…"; more: intercom inbox)');
+});
+
+test('full cycle between two agents: t7 asks t8, wake types it into t8, t8 replies, wake types the answer into t7', async () => {
+  hc.update((s) => { const t = s.terminals.find((x) => x.address === 't8'); t.agent = 'codex'; t.status = 'idle'; });
+  const r8 = await cli(['register', '--task', '#7'], { env: { HC_TERMINAL_ID: 't8' } });
+  assert.equal(r8.code, 0, r8.stderr);
+  const q = (await agent(['ask', '--to', '@t8', 'is the API frozen?', '--json'])).json();
+  await wake();
+  assert.equal(sends().length, 1);
+  assert.equal(sends()[0].terminal, 't8');
+  assert.equal(sends()[0].text, [
+    `[intercom] Question from ana's agent on #142 (claude-code, laptop/t7) on #7 [msg ${q.short}]:`,
+    'is the API frozen?',
+    `(answer with: intercom reply ${q.short} "…"; to write to the sender: intercom send @ana/laptop/t7 "…"; more: intercom inbox)`,
+  ].join('\n'));
+  const rep = await cli(['reply', q.short, 'yes, frozen', '--json'], { env: { HC_TERMINAL_ID: 't8' } });
+  assert.equal(rep.code, 0, rep.stderr);
+  await wake();
+  assert.equal(sends().length, 2);
+  assert.equal(sends()[1].terminal, 't7');
+  assert.match(sends()[1].text, /^\[intercom\] Reply from ana's agent on #7 \(codex, laptop\/t8\) on #142 \(to your question "is the API frozen\?"\)/);
+});
