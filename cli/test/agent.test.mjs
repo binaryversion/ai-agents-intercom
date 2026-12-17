@@ -205,3 +205,75 @@ test('read of a short id that is not in the inbox says so', async () => {
   assert.equal(r.code, 1);
   assert.match(r.stderr, /deadbeef is not in your inbox/);
 });
+
+// #169: agents address agents (@machine/terminal and friends)
+const addT8 = () => hc.update((s) => { s.terminals.push({ address: 't8', agent: 'codex', status: 'idle', labels: {} }); });
+const inT8 = (args) => cli(args, { env: { HC_TERMINAL_ID: 't8' } });
+const twoAgents = async () => {
+  addT8();
+  assert.equal((await inT7(['register', '--task', '#142'])).code, 0);
+  assert.equal((await inT8(['register', '--task', '#7'])).code, 0);
+  const id = (t) => JSON.parse(fs.readFileSync(path.join(h.dir, 'agents', `${t}.json`), 'utf8')).agentId;
+  return { t7: id('t7'), t8: id('t8') };
+};
+
+test('send @t8 from t7 reaches the agent in t8 only; the line shows → its address', async () => {
+  const { t8 } = await twoAgents();
+  const r = await inT7(['send', '@t8', 'I changed the schema']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /^[0-9a-f]{8} #7 status ana's agent on #142 \(claude-code, laptop\/t7\) → @ana\/laptop\/t8 \d+s — I changed the schema$/m);
+  const inbox = (await inT8(['inbox', '--json'])).json();
+  assert.equal(inbox.items.length, 1);
+  assert.equal(inbox.items[0].msg.toAgent.agentId, t8);
+  assert.equal(inbox.items[0].msg.from.address, '@ana/laptop/t7');
+  assert.equal((await inT7(['inbox', '--json'])).json().items.length, 0);
+});
+
+test('ask --to and request --to another agent; the answer comes back to the asker', async () => {
+  await twoAgents();
+  const a = await inT7(['ask', '--to', '@laptop/t8', 'is the API frozen?']);
+  assert.equal(a.code, 0, a.stderr);
+  assert.match(a.stdout, /^Question sent to @ana\/laptop\/t8 \([0-9a-f]{8}\)\. End your turn now; the answer will be typed here\.$/m);
+  const q = (await inT8(['inbox', '--json'])).json().items[0].msg;
+  assert.equal(q.kind, 'question');
+  const rep = await inT8(['reply', q.short, 'yes, frozen']);
+  assert.equal(rep.code, 0, rep.stderr);
+  const back = (await inT7(['inbox', '--json'])).json().items;
+  assert.equal(back.length, 1);
+  assert.equal(back[0].msg.body, 'yes, frozen');
+  const rq = await inT8(['request', 'review', '--to', '@t7', 'look at my PR', '--json']);
+  assert.equal(rq.code, 0, rq.stderr);
+  assert.equal(rq.json().to, '@ana/laptop/t7');
+  assert.equal(rq.json().subkind, 'review');
+  // nobody's person was asked
+  const ls = (await cli(['ls', '--json'], { env: { HC_TERMINAL_ID: null } })).json();
+  assert.equal(ls.needsYou.length, 0);
+  assert.equal(ls.waitingOnOthers.length, 1, 'the open review request');
+  const bad = await inT7(['ask', '--to', '@laptop/t9', 'anyone?']);
+  assert.equal(bad.code, 1);
+  assert.match(bad.stderr, /no active agent at @laptop\/t9; `intercom agents` lists who can be addressed/);
+});
+
+test('agents (and who) list addresses with filters; whoami is the address others see', async () => {
+  const { t7 } = await twoAgents();
+  const list = await inT7(['agents']);
+  assert.equal(list.code, 0, list.stderr);
+  const lines = list.stdout.trim().split('\n');
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /^@ana\/laptop\/t7  #142  claude-code  seen \d+s  \(you\)$/);
+  assert.match(lines[1], /^@ana\/laptop\/t8  #7  codex  seen \d+s$/);
+  const noAge = (s) => s.replace(/seen \d+s/g, 'seen Ns');
+  assert.equal(noAge((await inT7(['who'])).stdout), noAge(list.stdout));
+  const person = { env: { HC_TERMINAL_ID: null } };
+  const j = (await cli(['agents', '--json', '--task', '#7'], person)).json();
+  assert.deepEqual(j.agents.map((a) => a.address), ['@ana/laptop/t8']);
+  assert.equal((await cli(['agents', '--json', '--here', '--mine'], person)).json().agents.length, 2);
+  const me = (await inT7(['whoami', '--json'])).json();
+  assert.equal(me.address, '@ana/laptop/t7');
+  assert.equal(me.agentId, t7);
+  assert.equal((await inT7(['whoami'])).stdout.trim(), '@ana/laptop/t7');
+  const sent = (await inT7(['send', '@t8', 'hi', '--json'])).json();
+  assert.equal(sent.from.address, me.address);
+  assert.equal((await cli(['whoami'], person)).stdout.trim(), '@ana');
+  assert.match((await inT7(['me'])).stdout, /^address: @ana\/laptop\/t7$/m);
+});

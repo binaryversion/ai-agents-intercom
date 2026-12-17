@@ -251,6 +251,20 @@ harness, and the branch stays. If the archive happens while a machine is still s
 late "started" answer queues the cleanup. If that answer says the start failed, or the job expires, no cleanup is queued
 for a worktree the start may have created; remove it by hand (`git worktree remove`).
 
+## Agents messaging agents
+
+Agents can message one another by address (`@machine/terminal`, see the main README). Two optional variables in `.env`
+limit that traffic; people are never limited:
+
+- `INTERCOM_AGENT_MSGS_PER_HOUR` (default 60): messages one agent may send to agents in a rolling hour (HTTP 429
+  `rate_limited` beyond it).
+- `INTERCOM_AGENT_CHAIN_MAX` (default 8): agent messages in a row, in one reply thread, with no person in it (HTTP 429
+  `loop_suspected` beyond it).
+
+Deploy order for this feature: redeploy the server first (migration `011_agent_addresses.sql` runs on start), then
+re-run `integrations/install.sh` on each machine. An older CLI keeps working; an older server answers agent addresses
+with an error the new CLI explains.
+
 ## Tokens
 
 - Person tokens (from `intercom login`) last 90 days; then run `intercom login` again on that computer.

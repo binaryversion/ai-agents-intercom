@@ -18,7 +18,7 @@ const printJson = (v) => out(JSON.stringify(v, null, 2));
 
 // ---------- argument parsing ----------
 
-const BOOLEAN_FLAGS = new Set(['json', 'force', 'quiet', 'keep', 'fast', 'silent']);
+const BOOLEAN_FLAGS = new Set(['json', 'force', 'quiet', 'keep', 'fast', 'silent', 'here', 'mine']);
 // flags that may be given more than once: their value is the list of every value, in order
 const REPEATABLE_FLAGS = new Set(['option']);
 export function parseArgs(argv) {
@@ -190,20 +190,32 @@ export function age(iso, now = Date.now()) {
   return `${Math.floor(s / 86400)}d`;
 }
 
-/** `<short> <task|to> <kind> <from.label> <age> — <first line of body>` */
+/** `<short> <task|to> <kind> <from.label>[ → <agent address>] <age> — <first line of body>` */
 export function renderMsg(m) {
   const first = String(m.body).split('\n')[0];
-  return `${m.short} ${m.task || m.to} ${m.kind} ${m.from.label} ${age(m.createdAt)} — ${first}`;
+  const toAgent = m.toAgent ? ` → ${m.to}` : '';
+  return `${m.short} ${m.task || m.to} ${m.kind} ${m.from.label}${toAgent} ${age(m.createdAt)} — ${first}`;
 }
 
 // ---------- addresses ----------
 
+// @x goes to the server as written: it is the person x when x is someone's login, else an agent address
+// (@owner/machine/terminal, @machine/terminal, @terminal, @issue-N, @adhoc-N). agent:<id> names one agent exactly.
 export function toAddress(to) {
   if (to === 'all') return 'all';
-  if (to.startsWith('@')) return `person:${to.slice(1)}`;
+  if (to.startsWith('@') || to.startsWith('agent:')) return to;
   if (/^(person|task):/.test(to)) return to;
   return `task:${to}`; // #142, adhoc-3, owner/repo#1
 }
+
+/** An agent address: written as `@owner/machine/terminal`, or `agent:<id8>` when a part has characters an address cannot hold. */
+export function agentAddressOf(owner, machine, terminal, id) {
+  const ok = (s) => typeof s === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s) && s.length <= 64;
+  return ok(owner) && ok(machine) && ok(terminal) ? `@${owner}/${machine}/${terminal}` : `agent:${String(id).replace(/-/g, '').slice(0, 8)}`;
+}
+
+// What a server from before agent addresses says to any @… it does not know.
+const OLD_SERVER_TO = /to must be task:<id>, person:<login> or all$/;
 
 // ---------- commands ----------
 
@@ -238,9 +250,28 @@ cmd('machine', async ({ pos, flags }) => {
   flags.json ? printJson({ id: r.id, name: r.name }) : out(`registered machine ${r.name} (${r.id})`);
 });
 
+/** POST /messages with one clientId per command invocation (reused by api()'s retries and the fallback below). */
+async function sendMessage(who, body) {
+  const clientId = randomUUID();
+  const to = body.to;
+  const payload = { clientId, ...body };
+  // a person's @terminal means a terminal on this machine: tell the server which one this is
+  if (typeof to === 'string' && to.startsWith('@')) {
+    const m = readJson(machineFile());
+    if (m?.id) payload.here = m.id;
+  }
+  try {
+    return await api('POST', '/messages', payload, who.token);
+  } catch (e) {
+    if (!(e.status === 400 && OLD_SERVER_TO.test(e.message) && typeof to === 'string' && (to.startsWith('@') || to.startsWith('agent:')))) throw e;
+    // a server from before agent addresses: @login still reaches the person; anything else needs the newer server
+    if (/^@[^/]+$/.test(to)) return api('POST', '/messages', { ...payload, to: `person:${to.slice(1)}` }, who.token);
+    throw new CliError(`the server does not know agent addresses like ${to}: update the server`);
+  }
+}
+
 async function postMessage(flags, who, body) {
-  // One clientId per command invocation, reused by api()'s retries.
-  const msg = await api('POST', '/messages', { clientId: randomUUID(), ...body }, who.token);
+  const msg = await sendMessage(who, body);
   flags.json ? printJson(msg) : out(renderMsg(msg));
 }
 
@@ -253,8 +284,8 @@ function withOptions(body, flags) {
 }
 
 cmd('send', async ({ pos, flags }) => {
-  if (pos.length < 2) throw new CliError('usage: intercom send <to> <text> [--kind k] [--sub s] [--task t] [--option text]...');
-  if (!pos[0].trim()) throw new CliError('send needs a recipient: all, @login, #task or person:login');
+  if (pos.length < 2) throw new CliError('usage: intercom send <to> <text> [--kind k] [--sub s] [--task t] [--option text]...\n(to: all, @login, #task, person:login, or an agent: @owner/machine/terminal, @machine/terminal, @terminal, @issue-N, agent:<id>)');
+  if (!pos[0].trim()) throw new CliError('send needs a recipient: all, @login, #task, person:login or an agent (@machine/t3, @owner/machine/t3, agent:<id>)');
   const who = callerIdentity(flags); // from an agent terminal (a Maestro, say): the agent sends it
   const body = { to: toAddress(pos[0].trim()), kind: flags.kind || 'status', body: pos.slice(1).join(' ') };
   if (flags.sub) body.subkind = flags.sub;
@@ -306,7 +337,7 @@ cmd('ls', async ({ flags }) => {
   if (flags.json) return printJson(r);
   const section = (title, lines) => { out(`${title} (${lines.length})`); lines.forEach((l) => out('  ' + l)); };
   section('needs you', r.needsYou.map((m) => renderMsg(m) + (m.options?.length ? ` [options: ${m.options.join(' | ')}]` : '')));
-  section('waiting on others', (r.waitingOnOthers ?? []).map((m) => `${renderMsg(m)}${m.to ? ` [to ${m.to}]` : ''}`));
+  section('waiting on others', (r.waitingOnOthers ?? []).map((m) => `${renderMsg(m)}${m.to && !m.toAgent ? ` [to ${m.to}]` : ''}`));
   section('waiting', r.waiting.map((w) => `${renderMsg(w.msg)} [${w.reason}]`));
   section('recent', r.recent.map(renderMsg));
 });
@@ -326,12 +357,66 @@ cmd('me', async ({ flags }) => {
   const machine = m ? { id: m.id, name: m.name } : null;
   const terminal = process.env.HC_TERMINAL_ID;
   const agentReg = terminal ? readJson(agentFile(terminal)) : null;
-  const agent = agentReg ? { id: agentReg.agentId, task: agentReg.task, terminal } : null;
+  const agent = agentReg ? { id: agentReg.agentId, task: agentReg.task, terminal, address: agentAddressOf(agentReg.owner, m?.name, terminal, agentReg.agentId) } : null;
   if (flags.json) return printJson({ server, people, machine, agent });
   out(`server:  ${server ?? '(not set)'}`);
   out(`people:  ${people.join(', ') || '(none)'}`);
   out(`machine: ${machine ? `${machine.name} (${machine.id})` : '(not registered)'}`);
   out(`agent:   ${agent ? `${agent.id} on ${agent.task ?? '?'} (${terminal})` : '(none)'}`);
+  if (agent) out(`address: ${agent.address}`);
+});
+
+// ---------- addresses: who can be addressed, and who am I ----------
+
+async function fetchAgents(who) {
+  try {
+    return (await api('GET', '/agents', undefined, who.token)).agents;
+  } catch (e) {
+    if (e.status === 404) throw new CliError('the server does not list agents yet: update the server');
+    throw e;
+  }
+}
+
+cmd('agents', async ({ pos, flags }) => {
+  if (pos.length !== 0) throw new CliError('usage: intercom agents [--here] [--mine] [--task t] [--json]');
+  const who = callerIdentity(flags);
+  let list = await fetchAgents(who);
+  if (flags.here) {
+    const m = readJson(machineFile());
+    if (!m) throw new CliError('--here: this computer is not registered as a machine');
+    list = list.filter((a) => a.machineId === m.id);
+  }
+  if (flags.mine) list = list.filter((a) => a.login.toLowerCase() === (who.owner ?? who.login).toLowerCase());
+  if (flags.task) {
+    // #7 matches a task shown as #7 or other/repo#7; acme/api#7 matches one shown as #7 (the default repo)
+    const t = String(flags.task).trim();
+    list = list.filter((a) => a.task === t || (t.startsWith('#') && a.task.endsWith(t)) || (a.task.startsWith('#') && t.endsWith(a.task)));
+  }
+  if (flags.json) return printJson({ agents: list });
+  if (list.length === 0) return out('no agents');
+  for (const a of list) {
+    const state = a.status ? `${a.status} ${age(a.statusAt ?? a.lastSeenAt)}` : `seen ${age(a.lastSeenAt)}`;
+    out(`${a.address}  ${a.task}  ${a.harness}  ${state}${a.you ? '  (you)' : ''}`);
+  }
+});
+commands.set('who', commands.get('agents'));
+
+cmd('whoami', async ({ pos, flags }) => {
+  if (pos.length !== 0) throw new CliError('usage: intercom whoami [--json]');
+  const who = callerIdentity(flags);
+  let r;
+  if (who.agentId) {
+    // the server's word when it has one (same address as from.address on what this agent sends)
+    let entry = null;
+    try { entry = (await fetchAgents(who)).find((a) => a.agentId === who.agentId) ?? null; } catch { /* older server or offline */ }
+    const m = readJson(machineFile());
+    const address = entry?.address ?? agentAddressOf(who.owner, m?.name, who.terminal, who.agentId);
+    r = { kind: 'agent', address, id: `agent:${String(who.agentId).replace(/-/g, '').slice(0, 8)}`, agentId: who.agentId, login: who.owner ?? null, task: entry?.task ?? who.task ?? null, terminal: who.terminal };
+  } else {
+    r = { kind: 'person', address: `@${who.login}`, login: who.login };
+  }
+  if (flags.json) return printJson(r);
+  out(r.address);
 });
 
 // ---------- agents ----------
@@ -446,18 +531,27 @@ const textArg = (pos, usage) => {
   return pos.join(' ');
 };
 
+// --to <address>: ask or request another agent (or a person) instead of your own person
+function withTo(body, flags) {
+  if (flags.to === undefined) return body;
+  const to = String(flags.to).trim();
+  if (!to) throw new CliError('--to needs an address: @machine/terminal, @owner/machine/terminal, agent:<id> or @login');
+  return { ...body, to: toAddress(to) };
+}
+
 cmd('ask', async ({ pos, flags }) => {
-  const body = textArg(pos, 'intercom ask <question> [--option text]...');
+  const body = textArg(pos, 'intercom ask <question> [--to address] [--option text]...');
   const me = agentIdentity();
-  const msg = await api('POST', '/messages', { clientId: randomUUID(), ...withOptions({ kind: 'question', body }, flags) }, me.token);
-  flags.json ? printJson(msg) : out(`Question sent (${msg.short}). End your turn now; the answer will be typed here.`);
+  const msg = await sendMessage(me, withTo(withOptions({ kind: 'question', body }, flags), flags));
+  const to = flags.to !== undefined ? ` to ${msg.to}` : '';
+  flags.json ? printJson(msg) : out(`Question sent${to} (${msg.short}). End your turn now; the answer will be typed here.`);
 });
 
 cmd('request', async ({ pos, flags }) => {
-  const usage = 'intercom request review|verify <text> [--option text]...';
+  const usage = 'intercom request review|verify <text> [--to address] [--option text]...';
   if (!['review', 'verify'].includes(pos[0])) throw new CliError(`usage: ${usage}`);
   const body = textArg(pos.slice(1), usage);
-  await postMessage(flags, agentIdentity(), withOptions({ kind: 'request', subkind: pos[0], body }, flags));
+  await postMessage(flags, agentIdentity(), withTo(withOptions({ kind: 'request', subkind: pos[0], body }, flags), flags));
 });
 
 cmd('status', async ({ pos, flags }) => {
@@ -800,8 +894,11 @@ export function formatDelivery(items) {
     const title = (KIND_TITLE[msg.kind] ?? msg.kind) + (msg.kind === 'request' && msg.subkind ? ` (${msg.subkind})` : '');
     return `[intercom] ${title} from ${msg.from.label} on ${where}${about} [msg ${msg.short}]:\n${msg.body}`;
   });
-  const last = items[items.length - 1].msg.short;
-  return `${blocks.join('\n\n')}\n(answer with: intercom reply ${last} "…"; more: intercom inbox)`;
+  const lastMsg = items[items.length - 1].msg;
+  const last = lastMsg.short;
+  // from another agent: say how to write to it as well (a person's message keeps the plain footer)
+  const sender = lastMsg.from?.kind === 'agent' && lastMsg.from.address ? `; to write to the sender: intercom send ${lastMsg.from.address} "…"` : '';
+  return `${blocks.join('\n\n')}\n(answer with: intercom reply ${last} "…"${sender}; more: intercom inbox)`;
 }
 
 // Deliveries typed whose ack did not reach the server: acked before anything else on the next pass, so the

@@ -14,6 +14,7 @@ import { createGithub, type Github } from './github.ts';
 import { createIssueReader } from './issue.ts';
 import { attachWs } from './ws.ts';
 import { readSettings, settingHistory, writeSetting } from './settings.ts';
+import { SEGMENT, listAgents } from './addresses.ts';
 import { githubLogin, headerAuthenticator, issueToken, registerMachine } from './auth.ts';
 
 /** pollNow asks the running sync loop to poll at once; now is the clock (ms) for the issue cache and the forced-poll rate limit. */
@@ -56,6 +57,10 @@ export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
     const a = requireAuth(req, 'person');
     const name = req.body?.name;
     if (typeof name !== 'string' || !name.trim()) throw new HttpError(400, 'bad_request', 'name is required');
+    // a machine name is part of agent addresses (@ana/laptop/t3); rows from before this rule are left as they are
+    if (!SEGMENT.test(name.trim()) || name.trim().length > 64) {
+      throw new HttpError(400, 'bad_request', 'a machine name is letters, digits, dot, dash or underscore (starting with a letter or digit), at most 64');
+    }
     return { status: 200, body: await registerMachine(db, a.login, name.trim()) };
   }, ['person']);
 
@@ -72,6 +77,12 @@ export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
     return { status: 200, body: { ...r, task: displayTask(r.task, config.defaultRepo) } };
   }, ['person']);
 
+  // who can be addressed (#169): every active agent, for people and agents alike
+  router.route('GET', '/api/v1/agents', async (req) => {
+    const a = requireAuth(req, 'person', 'agent');
+    return { status: 200, body: { agents: await listAgents(db, a, config.defaultRepo) } };
+  }, ['person', 'agent']);
+
   router.route('DELETE', '/api/v1/agents/:id', async (req) => {
     const a = requireAuth(req, 'agent');
     if (a.agentId !== req.params.id) throw new HttpError(403, 'forbidden', 'an agent can only unregister itself');
@@ -81,7 +92,8 @@ export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
 
   router.route('POST', '/api/v1/messages', async (req) => {
     const a = requireAuth(req, 'person', 'agent');
-    const r = await sendMessage(db, a, req.body ?? {}, config.defaultRepo, (items) => items.forEach((i) => ws.notify(i)));
+    const r = await sendMessage(db, a, req.body ?? {}, config.defaultRepo, (items) => items.forEach((i) => ws.notify(i)),
+      { msgsPerHour: config.agentMsgsPerHour, chainMax: config.agentChainMax });
     return { status: r.created ? 201 : 200, body: r.msg };
   }, ['person', 'agent']);
 

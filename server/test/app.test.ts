@@ -28,6 +28,12 @@ test('loadConfig requires org or allowed users', () => {
   assert.equal(c.githubApiUrl, 'https://api.github.com');
   assert.equal(c.staleMinutes, 15);
   assert.equal(c.agentGoneMinutes, 10);
+  assert.equal(c.agentMsgsPerHour, 60);
+  assert.equal(c.agentChainMax, 8);
+  const set = loadConfig({ DATABASE_URL: 'x', INTERCOM_ALLOWED_USERS: 'ana', INTERCOM_AGENT_MSGS_PER_HOUR: '5', INTERCOM_AGENT_CHAIN_MAX: '3' });
+  assert.equal(set.agentMsgsPerHour, 5);
+  assert.equal(set.agentChainMax, 3);
+  assert.throws(() => loadConfig({ DATABASE_URL: 'x', INTERCOM_ALLOWED_USERS: 'ana', INTERCOM_AGENT_CHAIN_MAX: '0' }), /INTERCOM_AGENT_CHAIN_MAX/);
 });
 
 test('migrations create schema', async () => {

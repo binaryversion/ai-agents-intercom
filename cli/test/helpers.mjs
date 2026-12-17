@@ -79,23 +79,31 @@ export async function startDroppingProxy(target) {
   };
 }
 
-/** Proxy to `target`; `fault(req)` returning a status answers with that error instead of forwarding. */
+/**
+ * Proxy to `target`; `fault(req, body)` returning a status answers with that error instead of forwarding, and
+ * returning { status, message } answers with that message (body: the request body, for POSTs).
+ */
 export async function startFaultProxy(target, fault) {
   const t = new URL(target);
-  const server = http.createServer((req, res) => {
-    const status = fault(req);
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const raw = Buffer.concat(chunks);
+    let body = null;
+    try { body = raw.length ? JSON.parse(raw.toString('utf8')) : null; } catch { /* not JSON */ }
+    const f = fault(req, body);
+    const status = typeof f === 'object' && f ? f.status : f;
     if (status === 'drop') { req.socket.destroy(); return; } // the server looks unreachable
     if (status) {
-      req.resume();
       res.writeHead(status, { 'content-type': 'application/json' })
-        .end(JSON.stringify({ error: { code: 'internal', message: `injected ${status}` } }));
+        .end(JSON.stringify({ error: { code: status === 400 ? 'bad_request' : 'internal', message: f?.message ?? `injected ${status}` } }));
       return;
     }
     const up = http.request({ host: t.hostname, port: t.port, method: req.method, path: req.url, headers: req.headers }, (ur) => {
       res.writeHead(ur.statusCode, ur.headers);
       ur.pipe(res);
     });
-    req.pipe(up);
+    up.end(raw);
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   return {

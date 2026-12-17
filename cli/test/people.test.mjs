@@ -170,3 +170,34 @@ test('bare intercom prints usage on stderr and exits 1; --help exits 0', async (
   assert.match(help.stdout, /usage: intercom/);
   assert.match(help.stdout, /--/);
 });
+
+test('send @login still reaches that person (the server decides @x is a person before trying agents)', async () => {
+  await setupAndLogin('ana', 'bob');
+  const r = await cli(['send', '@bob', 'hi', '--as', 'ana', '--json']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.json().to, 'person:bob');
+  assert.equal(r.json().toAgent, null);
+});
+
+test('a server from before agent addresses: @login falls back to person:login once, same clientId; agent forms ask for an update', async () => {
+  await setupAndLogin('ana', 'bob');
+  const OLD = 'to must be task:<id>, person:<login> or all';
+  const posts = [];
+  const proxy = await startFaultProxy(app.url, (req, body) => {
+    if (req.method !== 'POST' || !req.url.endsWith('/messages')) return null;
+    posts.push(body);
+    return /^(@|agent:)/.test(body.to) ? { status: 400, message: OLD } : null;
+  });
+  try {
+    assert.equal((await cli(['setup', proxy.url])).code, 0);
+    const r = await cli(['send', '@bob', 'hi', '--as', 'ana', '--json']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.json().to, 'person:bob');
+    assert.deepEqual(posts.map((p) => p.to), ['@bob', 'person:bob']);
+    assert.equal(posts[0].clientId, posts[1].clientId);
+    const bad = await cli(['send', '@laptop/t3', 'hi', '--as', 'ana']);
+    assert.equal(bad.code, 1);
+    assert.match(bad.stderr, /does not know agent addresses like @laptop\/t3: update the server/);
+    assert.equal(posts.length, 3);
+  } finally { await proxy.close(); }
+});

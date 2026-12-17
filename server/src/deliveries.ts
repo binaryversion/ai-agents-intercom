@@ -72,9 +72,14 @@ export async function machineReport(
     // lock the agent rows so a concurrent register/markGone cannot interleave with this report
     if (all.length > 0) await c.query('SELECT 1 FROM agents WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE', [all]);
     const goneSet = new Set(gone);
-    const seenIds = seen.map((s) => s.agentId).filter((id) => !goneSet.has(id));
-    if (seenIds.length > 0) {
-      await c.query("UPDATE agents SET last_seen_at = now() WHERE id = ANY($1::uuid[]) AND state = 'active'", [seenIds]);
+    const fresh = seen.filter((s) => !goneSet.has(s.agentId));
+    if (fresh.length > 0) {
+      // the waker's word on each agent (idle, working, blocked...) is what `intercom agents` shows
+      await c.query(
+        `UPDATE agents a SET last_seen_at = now(), status = NULLIF(s.status, ''), status_at = now()
+         FROM unnest($1::uuid[], $2::text[]) AS s(id, status)
+         WHERE a.id = s.id AND a.state = 'active'`,
+        [fresh.map((s) => s.agentId), fresh.map((s) => s.status.slice(0, 40))]);
     }
     await markGone(c, gone);
   });

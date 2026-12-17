@@ -111,6 +111,8 @@ The user picked **A**.
   traffic about their tasks). With no active agent, the agent part stays pending and is delivered to the next
   agent that registers on #142.
 - `person:ana` → Ana (in her Herdr panel). Agents can be addressed only through tasks.
+  *(Superseded by #169: one agent can now be named with `@owner/machine/terminal` and its short forms; see
+  `2026-12-17-intercom-agent-addresses-design.md`.)*
 - `all` → every person; agents receive `all` messages only of kind `question`/`request` (so status broadcasts
   don't wake every agent). *(Builder may tune; see "left to the builder".)*
 - Two agents on one task: both receive it; the first reply closes the question for everyone.

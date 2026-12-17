@@ -14,6 +14,9 @@ export type Config = {
   defaultRepo: string | null;
   staleMinutes: number;
   agentGoneMinutes: number;
+  /** Agent-to-agent limits (#169): messages one agent may send to agents per rolling hour, and reply chains with no person. */
+  agentMsgsPerHour: number;
+  agentChainMax: number;
   sync: null | { auth: SyncAuth; projectOwner: string; projectNumber: number; pollSeconds: number };
 };
 
@@ -48,6 +51,8 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     defaultRepo: env.INTERCOM_DEFAULT_REPO || null,
     staleMinutes: num(env.INTERCOM_STALE_MINUTES, 15, 'INTERCOM_STALE_MINUTES'),
     agentGoneMinutes: num(env.INTERCOM_AGENT_GONE_MINUTES, 10, 'INTERCOM_AGENT_GONE_MINUTES'),
+    agentMsgsPerHour: num(env.INTERCOM_AGENT_MSGS_PER_HOUR, 60, 'INTERCOM_AGENT_MSGS_PER_HOUR'),
+    agentChainMax: num(env.INTERCOM_AGENT_CHAIN_MAX, 8, 'INTERCOM_AGENT_CHAIN_MAX'),
     sync,
   };
 }
