@@ -1,6 +1,7 @@
 // Intercom panel: what needs you, what was sent to you, what has waited too long, what happened lately.
 // Data comes only from the intercom CLI (`ls --json` and `inbox --json` every 5 s); replies, new messages and
-// marking read go through it too.
+// marking read go through it too. A poll that never ends is abandoned after 90 s (poller.js), and the panel says
+// when it has not been updated for a while.
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
 import { decideToasts, forYouItems, loadSeen, saveSeen, oneLine } from "./seen.js";
@@ -12,6 +13,7 @@ import { agentTarget, herdrKnows, tabName, headerCounts, needsYouCount } from ".
 import { showAgent } from "./show.js";
 import { renderGroup } from "./card-view.js";
 import { setMonoFont } from "./markdown-view.js";
+import { createPoller, staleText } from "./poller.js";
 import { exec, theme, notify, checking, machines, props, spaces, focused, run } from "herdr";
 
 const POLL_MS = 5000;
@@ -78,7 +80,7 @@ export default class Intercom extends View {
     this.bin = null;
     this.me = null;
     this.login = null;
-    this.busy = false;
+    this.poller = createPoller({ now: Date.now() }); // the Messages poll (poller.js)
     this.replyTo = null;      // { key: row key, short: message short id } of the reply box that is open
     this.composing = false;
     this.view = "messages";   // "messages" | "board" | "settings"
@@ -101,9 +103,10 @@ export default class Intercom extends View {
     this.board.makeInputs(cx);
     if (!this.kanban) this.settings.makeInputs();
     if (!this.kanban) this.respond.makeInputs(cx);
-    cx.timer.every(POLL_MS, (cx) => this.poll(cx));
-    cx.timer.every(BOARD_POLL_MS, (cx) => this.board.poll(cx));
-    cx.timer.every(ISSUE_POLL_MS, (cx) => this.board.drawer.tick(cx)); // the open issue drawer re-reads GitHub
+    // each handler is guarded: a throw must not stop its timer
+    cx.timer.every(POLL_MS, (cx) => this.tick(cx));
+    cx.timer.every(BOARD_POLL_MS, (cx) => this.board.tick(cx));
+    cx.timer.every(ISSUE_POLL_MS, (cx) => { try { this.board.drawer.tick(cx); } catch { /* next tick */ } }); // the open issue drawer re-reads GitHub
     this.poll(cx);
     this.board.poll(cx);
     if (this.view === "settings") this.settings.load(cx);
@@ -163,22 +166,61 @@ export default class Intercom extends View {
     }
   }
 
-  poll(cx) {
-    if (this.busy) return;
-    this.busy = true;
-    cx.spawn(async (cx) => {
-      const hadMe = Boolean(this.me);
-      try { await this.refresh(); } finally { this.busy = false; }
-      if ((!hadMe && this.me) || this.loginChanged) { this.loginChanged = false; this.board.quietOnce = true; this.board.poll(cx); } // the board needs to know who I am
-      cx.notify();
-    });
+  // The Messages timer: a poll, or after a sleep (ticks far apart) a fresh start of both polls.
+  tick(cx) {
+    try {
+      if (this.poller.resumed(Date.now(), POLL_MS)) { this.forcePoll(cx); return; }
+      this.poll(cx);
+      if (this.staleText()) cx.notify(); // the "not updated for …" line counts up even while a poll hangs
+    } catch (e) {
+      this.error = `poll failed: ${oneLine(e?.message ?? e, 200)}`;
+    }
   }
 
-  async refresh() {
+  // ↻: drop the polls in flight, if any, and read again now.
+  forcePoll(cx) {
+    this.poller.abandon();
+    this.board.poller.abandon();
+    this.poll(cx);
+    this.board.poll(cx);
+    cx.notify();
+  }
+
+  // "not updated for 40s, retrying…" when Messages (side panel only) or the board has had no good poll for a while
+  staleText() {
+    const now = Date.now();
+    const ms = Math.max(this.kanban ? 0 : this.poller.staleFor(now), this.board.poller.staleFor(now));
+    return staleText(ms);
+  }
+
+  poll(cx) {
+    const run = this.poller.begin(Date.now());
+    if (!run) { this.poller.requestAgain(); return; } // one runs: one more after it
+    const gen = run.gen;
+    try {
+      cx.spawn(async (cx) => {
+        const hadMe = Boolean(this.me);
+        let ok = false;
+        try { ok = await this.refresh(gen); } catch (e) { if (this.poller.current(gen)) this.error = oneLine(e?.message ?? e, 300); }
+        if (!this.poller.finish(gen, ok, Date.now())) return; // abandoned meanwhile: a newer poll owns the panel
+        if ((!hadMe && this.me) || this.loginChanged) { this.loginChanged = false; this.board.quietOnce = true; this.board.poll(cx); } // the board needs to know who I am
+        if (this.poller.takeAgain()) this.poll(cx);
+        try { cx.notify(); } catch { /* the view was reloaded meanwhile */ }
+      });
+    } catch (e) {
+      this.poller.finish(gen, false, Date.now());
+      this.error = `poll failed: ${oneLine(e?.message ?? e, 200)}`;
+    }
+  }
+
+  // One Messages read. True when it succeeded. Results of an abandoned generation are dropped after every await.
+  async refresh(gen) {
+    const live = () => this.poller.current(gen);
     if (!this.me) {
       const r = await this.cli(["me", "--json"]);
-      if (!r.ok) { this.error = r.err; return; }
-      try { this.me = JSON.parse(r.out); } catch { this.error = "intercom me: unreadable output"; return; }
+      if (!live()) return false;
+      if (!r.ok) { this.error = r.err; return false; }
+      try { this.me = JSON.parse(r.out); } catch { this.error = "intercom me: unreadable output"; return false; }
       let saved = null;
       try { saved = localStorage.getItem("login"); } catch { /* ignore */ }
       this.login = this.me.people.includes(saved) ? saved : this.me.people[0] ?? null;
@@ -193,15 +235,18 @@ export default class Intercom extends View {
         this.loginChanged = true;
       }
     }
-    const r = await this.cli(["ls", "--json", ...this.asArgs()]);
-    if (!r.ok) { this.error = r.err; return; }   // keep the last good list
+    const login = this.login;
+    const r = await this.cli(["ls", "--json", "--fast", ...this.asArgs()]);
+    if (!live() || this.login !== login) return false; // abandoned, or switched person meanwhile
+    if (!r.ok) { this.error = r.err; return false; }   // keep the last good list
     let data;
-    try { data = JSON.parse(r.out); } catch { this.error = "intercom ls: unreadable output"; return; }
+    try { data = JSON.parse(r.out); } catch { this.error = "intercom ls: unreadable output"; return false; }
     this.error = null;
     this.data = { needsYou: data.needsYou ?? [], waitingOnOthers: data.waitingOnOthers ?? [], waiting: data.waiting ?? [], recent: data.recent ?? [] };
-    if (this.kanban) return; // the inbox only feeds the side panel's For you and toasts
+    if (this.kanban) return true; // the inbox only feeds the side panel's For you and toasts
     // replies and other messages addressed to this person live only in their inbox
-    const ib = await this.cli(["inbox", "--json", ...this.asArgs()]);
+    const ib = await this.cli(["inbox", "--json", "--fast", ...this.asArgs()]);
+    if (!live() || this.login !== login) return false;
     let items = null;
     if (ib.ok) { try { items = JSON.parse(ib.out).items ?? []; } catch { /* below */ } }
     if (items) {
@@ -213,6 +258,7 @@ export default class Intercom extends View {
     else this.error = `inbox: ${ib.ok ? "unreadable output" : ib.err}`; // keep the last good list
     this.forgetDismissedMsgs();
     this.toastNew();
+    return Boolean(items);
   }
 
   // an id the server no longer lists as waiting is gone for good: forget it
@@ -377,7 +423,11 @@ export default class Intercom extends View {
   // The error lines above the content, in both layouts.
   bars() {
     const t = theme();
+    const stale = this.staleText();
     return v_flex().flex_shrink_0()
+      .when(Boolean(stale), (el) => el.child(h_flex().gap(6).px(10).py(5).items_center().bg(t.raised)
+        .child(div().flex_1().text_size(11.5).text_color(t.ansi3).child(`intercom: ${stale}`))
+        .child(button("stale-refresh", "↻", (cx) => this.forcePoll(cx), { tip: "Read the server again now" }))))
       .when(Boolean(this.error), (el) => el.child(div().px(10).py(5).text_size(11.5).text_color(t.blocked).bg(t.raised).child(`intercom: ${this.error}`)))
       .when(Boolean(this.board.actionError), (el) => el.child(h_flex().gap(6).px(10).py(5).items_center().bg(t.raised)
         .child(div().flex_1().text_size(11.5).text_color(t.blocked).child(`intercom: ${this.board.actionError}`))
@@ -413,6 +463,7 @@ export default class Intercom extends View {
           .child(div().flex_shrink_0().text_size(11).text_color(t.dim).child(`${counts.running} running`))
           .when(needs > 0, (el) => el.child(div().flex_shrink_0().px(8).py(1).rounded(10).bg(t.blocked).text_size(11).text_color(t.background).child(`${needs} needs you`)))
           .child(div().flex_1())
+          .child(button("refresh", "↻", (cx) => this.forcePoll(cx), { tip: "Read messages and the board again now" }))
           .child(button("open-board", "Open board", (cx) => this.openBoard(cx), { tip: "Open the kanban board in a tab" })))
         .child(h_flex().h(30).px(10).gap(8).items_center()
           .child(button("view-messages", "Messages", (cx) => this.setView("messages", cx), { primary: this.view === "messages" }))
@@ -426,7 +477,7 @@ export default class Intercom extends View {
             this.board.cards = []; this.board.machines = []; this.board.drawer.prune([]); this.board.closeForms(); this.replyTo = null;
             if (this.respond.msg) this.respond.close(cx);
             this.board.quietOnce = true;
-            this.poll(cx); this.board.poll(cx); cx.notify();
+            this.forcePoll(cx);
           }, { tip: "Act as the next logged-in person" })))))
       .child(this.bars())
       .when(Boolean(boardSync) && !drawer, (el) => el.child(this.board.syncRow(boardSync)))

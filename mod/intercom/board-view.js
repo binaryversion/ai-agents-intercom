@@ -11,6 +11,7 @@ import { applyFilters, emptyFilters, kanbanKey, parseTableSort } from "./board.j
 import { loadPrefs, filterButtons, menuPanel, closeMenu } from "./filters-view.js";
 import { makeNavInputs, keyRoot, selectable, helpPanel } from "./keys-view.js";
 import { loadTableState, tableCards, renderTable, viewSwitch } from "./table-view.js";
+import { createPoller } from "./poller.js";
 import { theme, notify, checking, machines, spaces } from "herdr";
 
 const SEEN_BOARD_KEY = "seenBoard"; // per login: seenBoard:<login>
@@ -39,8 +40,7 @@ export class BoardView {
     this.sync = null;       // the board reply's sync block; null on an older server
     this.fetching = false;  // Fetch now is running
     this.filterInput = null; // made by makeInputs() from the panel's init
-    this.busy = false;
-    this.again = false;     // a poll was asked for while one ran
+    this.poller = createPoller({ now: Date.now() }); // the board poll (poller.js)
     this.form = null;       // the one open form: { type: "start"|"approve", key, card, ... }
     this.model = null;      // approve inputs, made by makeInputs()
     this.effort = null;
@@ -111,15 +111,17 @@ export class BoardView {
     return this.filterInput;
   }
 
-  async refresh(cx) {
+  // One board read. True when it succeeded. Results of an abandoned generation are dropped.
+  async refresh(cx, gen) {
     const p = this.panel;
-    if (!p.me) return; // the panel loads who I am first (it polls the board once it has)
+    if (!p.me) return false; // the panel loads who I am first (it polls the board once it has)
     const login = p.login;
-    const r = await p.cli(["board", "--json", ...p.asArgs()]);
-    if (p.login !== login) return; // switched person meanwhile: the queued poll fetches the new one's board
-    if (!r.ok) { this.boardError = `board: ${r.err}`; return; } // keep the last good data
+    const r = await p.cli(["board", "--json", "--fast", ...p.asArgs()]);
+    if (!this.poller.current(gen)) return false; // abandoned (↻, a wake from sleep): a newer poll owns the board
+    if (p.login !== login) return false; // switched person meanwhile: the queued poll fetches the new one's board
+    if (!r.ok) { this.boardError = `board: ${r.err}`; return false; } // keep the last good data
     let data;
-    try { data = JSON.parse(r.out); } catch { this.boardError = "board: unreadable output"; return; }
+    try { data = JSON.parse(r.out); } catch { this.boardError = "board: unreadable output"; return false; }
     this.boardError = null;
     this.cards = data.cards ?? [];
     this.machines = data.machines ?? [];
@@ -129,6 +131,7 @@ export class BoardView {
     this.pruneForm();
     this.toast();
     this.autoOpen(cx);
+    return true;
   }
 
   // Open the tab of each freshly started agent in the space chosen at Start, once, without moving the screen.
@@ -196,15 +199,31 @@ export class BoardView {
     if (r.extra) notify({ title: `${r.extra} more cards`, level: "info" });
   }
 
+  // The board timer. Never throws. (A wake from sleep is noticed by the Messages timer, which restarts both polls.)
+  tick(cx) {
+    try {
+      this.poll(cx);
+    } catch (e) {
+      this.boardError = `board poll failed: ${oneLine(e?.message ?? e, 200)}`;
+    }
+  }
+
   poll(cx) {
-    if (this.busy) { this.again = true; return; }
-    this.busy = true;
-    cx.spawn(async (cx) => {
-      try {
-        do { this.again = false; await this.refresh(cx); } while (this.again);
-      } finally { this.busy = false; }
-      cx.notify();
-    });
+    const run = this.poller.begin(Date.now());
+    if (!run) { this.poller.requestAgain(); return; } // one runs: one more after it
+    const gen = run.gen;
+    try {
+      cx.spawn(async (cx) => {
+        let ok = false;
+        try { ok = await this.refresh(cx, gen); } catch (e) { if (this.poller.current(gen)) this.boardError = `board: ${oneLine(e?.message ?? e, 200)}`; }
+        if (!this.poller.finish(gen, ok, Date.now())) return; // abandoned meanwhile
+        if (this.poller.takeAgain()) this.poll(cx);
+        try { cx.notify(); } catch { /* the view was reloaded meanwhile */ }
+      });
+    } catch (e) {
+      this.poller.finish(gen, false, Date.now());
+      this.boardError = `board poll failed: ${oneLine(e?.message ?? e, 200)}`;
+    }
   }
 
   // "synced 2 min ago" / "sync failed 1 min ago: <error>"; null when sync is not configured on the server.
@@ -569,7 +588,7 @@ export class BoardView {
         .child(h_flex().gap(6).items_center().flex_shrink_0().child(filterButtons(this, onBoard)))
         .child(div().flex_1())
         .child(p.button("kanban-help", "?", (cx) => { this.help = !this.help; cx.notify(); }, { tip: "Keys" }))
-        .child(p.button("kanban-refresh", "↻", (cx) => { this.poll(cx); p.poll(cx); }, { tip: "Refresh" }))
+        .child(p.button("kanban-refresh", "↻", (cx) => p.forcePoll(cx), { tip: "Refresh" }))
         .when(Boolean(fetchButton), (el) => el.child(fetchButton)));
     const column = (c) => {
       const color = themed(t, c.color);
