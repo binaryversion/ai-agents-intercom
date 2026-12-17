@@ -1,13 +1,14 @@
-// The Respond drawer: one needs-you question or request with its full context (the whole message, the task or
-// issue, who sent it and from where, the thread so far), the options the agent proposed and a free-text box.
-// Clicking an option picks it; Send posts the pick and/or the text with `intercom reply <msg> <text>` (which closes the
-// question) and closes the drawer. It replaces the Messages list in the side panel, like the issue drawer does on the Board.
+// The Respond drawer: one message (a needs-you question or request, or a For you item) with its full context (the
+// whole message, the task or issue, who sent it and from where, the thread so far), the options the agent proposed
+// and a free-text box. Clicking an option picks it; Send posts the pick and/or the text with
+// `intercom reply <msg> <text>` (which closes a question or request; a For you item is marked read) and closes the
+// drawer. It replaces the Messages list in the side panel, like the issue drawer does on the Board.
 // Nothing here runs a command while rendering.
 import { div } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, TextView } from "gpui-base";
 import { oneLine } from "./seen.js";
 import { timeAgo, agentTarget, herdrKnows } from "./board.js";
-import { inboxIds, arrivedSince, optionsOf, replyText, composeReply, replyArgs, historyArgs, threadOf, kindTitle, senderText } from "./respond.js";
+import { inboxIds, arrivedSince, optionsOf, replyText, composeReply, replyArgs, historyArgs, threadOf, kindTitle, senderText, sendHint } from "./respond.js";
 import { renderMarkdown } from "./markdown-view.js";
 import { theme, checking, machines } from "herdr";
 
@@ -17,7 +18,8 @@ const PRESSED = {};
 export class RespondDrawer {
   constructor(panel) {
     this.p = panel;          // the Intercom view
-    this.msg = null;         // the message being answered (a copy of the needs-you item)
+    this.msg = null;         // the message being answered (a copy of the needs-you or For you item)
+    this.deliveryId = null;  // opened from a For you row: its delivery, marked read once the reply is sent
     this.history = [];       // the last good `intercom history --json <task>` messages
     this.loading = false;
     this.error = null;       // reading the thread, or sending the reply, failed
@@ -49,13 +51,15 @@ export class RespondDrawer {
     if (v.trim()) this.drafts.set(this.msg.id, v); else this.drafts.delete(this.msg.id);
   }
 
-  open(m, cx) {
+  // opts.deliveryId: opened from a For you row (that row is marked read when the reply is sent)
+  open(m, cx, { deliveryId = null } = {}) {
     // opened from the list: remember what the inbox held; moving to another item from the drawer keeps that
     if (!this.msg) this.baseline = inboxIds(this.p.data.needsYou, this.p.visibleForYou());
     if (this.msg?.id !== m.id) {
       this.stash();
       this.sendTok = null;
       this.msg = m;
+      this.deliveryId = deliveryId;
       this.history = [];
       this.error = null;
       this.sending = false;
@@ -63,7 +67,7 @@ export class RespondDrawer {
       this.picked = null;
       this.typing = false;
       this.text?.set_value(this.drafts.get(m.id) ?? "");
-    }
+    } else if (deliveryId) this.deliveryId = deliveryId;
     this.fetch(cx);
     try { this.focus?.focus(); } catch { /* not drawn yet: taken again below */ }
     // the handle only takes the keyboard once the drawer is drawn: ask again after the first frame
@@ -77,6 +81,7 @@ export class RespondDrawer {
   close(cx) {
     this.stash();
     this.msg = null;
+    this.deliveryId = null;
     this.picked = null;
     this.baseline = null;
     this.history = [];
@@ -111,6 +116,7 @@ export class RespondDrawer {
     const typed = this.text ? replyText(this.text.value()) : null;
     const text = composeReply(this.picked, typed);
     if (!m || !text || this.sending) return;
+    const deliveryId = this.deliveryId;
     this.sending = true;
     this.error = null;
     const tok = this.sendTok = {};
@@ -126,13 +132,20 @@ export class RespondDrawer {
           this.picked = null;
           this.drafts.delete(m.id);
           this.msg = null; // closed without stashing: the answer was sent
+          this.deliveryId = null;
           this.history = [];
           this.typing = false;
           this.sendTok = null;
           this.seq++;
         } else this.error = `reply failed: ${r.err}`;
       }
-      if (r.ok) { this.p.error = null; this.p.poll(cx); this.p.board.poll(cx); }
+      if (r.ok) {
+        this.p.error = null;
+        // answered from For you: that item is handled, so it leaves the list (only after the reply went out)
+        if (deliveryId) this.p.dismiss({ deliveryId }, cx);
+        this.p.poll(cx);
+        this.p.board.poll(cx);
+      }
       try { cx.notify(); } catch { /* the view was reloaded meanwhile */ }
     });
     cx.notify();
@@ -242,7 +255,7 @@ export class RespondDrawer {
           .child(div().flex_1().min_w(0).whitespace_normal().text_size(12).child(card?.title ? `${m.task} ${card.title}` : m.task))
           .when(Boolean(url), (el) => el.child(this.p.button("respond-issue", "↗", (cx) => cx.open_url(url), { tip: "Open the issue on GitHub" })))));
     }
-    if (!still) {
+    if (!still && (m.kind === "question" || m.kind === "request")) {
       scroll = scroll.child(div().px(10).py(6).rounded(6).bg(t.raised).text_size(11.5).text_color(t.ansi3 ?? t.dim)
         .child("No longer waiting on you: answered or dismissed meanwhile. A reply is still sent."));
     }
@@ -280,9 +293,7 @@ export class RespondDrawer {
       .child(div().text_size(11).font_semibold().text_color(t.muted).child(label))
       .child(Textarea.new(this.text).h(96).px(8).py(6).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground))
       .child(h_flex().items_center().gap(8)
-        .child(div().flex_1().text_size(10.5).text_color(t.dim).child(this.picked
-          ? "Sends the picked answer (and your note) as a reply; it closes the question"
-          : "Sent as a reply; it closes the question"))
+        .child(div().flex_1().text_size(10.5).text_color(t.dim).child(sendHint(this.msg, this.picked)))
         .child(this.p.button("respond-send", this.sending ? "Sending…" : "Send", (cx) => this.send(cx),
           composeReply(this.picked, this.text.value()) && !this.sending
             ? { primary: true }

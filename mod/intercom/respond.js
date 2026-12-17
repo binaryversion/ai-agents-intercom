@@ -7,6 +7,19 @@ export function canRespond(m) {
   return Boolean(m) && (m.kind === "question" || m.kind === "request") && !m.closedAt;
 }
 
+// Any message the drawer can answer with a reply (For you items: replies, statuses, closed questions too).
+export function canAnswer(m) {
+  return Boolean(m?.short);
+}
+
+// The line under the answer box: what Send does with this message.
+export function sendHint(m, picked) {
+  if (m?.kind === "question" || m?.kind === "request") {
+    return picked ? "Sends the picked answer (and your note) as a reply; it closes the question" : "Sent as a reply; it closes the question";
+  }
+  return "Sent as a reply to the sender";
+}
+
 // The options the agent proposed: the server's list, defensively cleaned (strings, trimmed, non-empty, distinct).
 export function optionsOf(m) {
   const out = [];
