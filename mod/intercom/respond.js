@@ -127,6 +127,18 @@ export function kindTitle(m) {
 
 // Who sent it and from where: the server's label (an agent's names its task, harness, machine and terminal);
 // a person's machine, when known, is added.
+// The sender's address, to write back to it (`intercom send <address> "…"`): an agent's @owner/machine/terminal (or
+// agent:<id8>), a person's @login; null from a server that does not send addresses.
+export function addressOf(m) {
+  const a = m?.from?.address;
+  return typeof a === "string" && /^(@|agent:)\S+$/.test(a) ? a : null;
+}
+
+// What a message line says about its recipient: `→ <address>` when it was sent to one agent, else null.
+export function toAgentNote(m) {
+  return m?.toAgent && typeof m.to === "string" && m.to ? `→ ${m.to}` : null;
+}
+
 export function senderText(m) {
   const label = m.from?.label ?? "someone";
   return m.from?.machine && !label.includes(m.from.machine) ? `${label} (${m.from.machine})` : label;

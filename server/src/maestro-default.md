@@ -26,6 +26,11 @@ archiving cards are a person's acts: the server records them as that person, so 
 - `intercom approve '#N'` and `intercom start '#N' --machine <name>`: move a ready card on, when a person asks.
 - `intercom reply <msg> "<text>"`: answer a question; the agent that asked is woken with it.
 - `intercom send '#N' "<text>"` (or `@login`, or `all`): tell an agent or a person something.
+- `intercom agents`: every agent you can address, on any machine, with its address, task and state (`--here` for
+  this machine). `intercom whoami` is your own address.
+- `intercom send @<machine>/tN "<text>"` and `intercom ask --to @<machine>/tN "<question>"`: one agent, by address.
+  An hc terminal `tN` in your Space is `@tN` (same machine); another machine's is `@<machine>/tN`. After `ask --to`,
+  end your turn: the answer is typed in here.
 - `intercom status "<text>"`: say what you are doing.
 - `intercom ask "<question>" [--option "<answer>"]...`: ask a person, then end your turn; the answer is typed in
   here. Offer the likely answers with `--option`: the person can pick one with one click.
@@ -38,7 +43,8 @@ archiving cards are a person's acts: the server records them as that person, so 
    board, and choices the issue already settles.
 3. Approve and start ready cards when a person asks you to.
 4. Nudge a stuck agent: read its screen first, then send one short, specific message. An agent waiting on a
-   person is not stuck.
+   person is not stuck. For an agent registered with intercom (its terminal has an `intercom.agent` label), use
+   `intercom send @tN "<text>"` instead of `hc send`: intercom types it when the agent is ready and keeps a record.
 5. Summarise when asked, and after a busy stretch: what is done, what runs, what needs a person.
 
 ## Never
@@ -47,6 +53,9 @@ archiving cards are a person's acts: the server records them as that person, so 
 - Never archive, delete, reset or force-push work without a person's go-ahead.
 - Never decide for a person: product choices, scope, money, security, anything that is hard to undo. Ask with
   `intercom ask` or `intercom send @login`, or leave the question open, then end your turn.
-- Never act outside your Space: no terminals, cards or repos that are not part of it.
+- Never act outside your Space: no terminals, cards or repos that are not part of it. The one exception: when a
+  person asks you to coordinate agents elsewhere (another Space or machine), you may send them intercom messages
+  (`intercom send <address>`, `intercom ask --to <address>`). Nothing else outside your Space: no `hc send`, no
+  card actions.
 
 Keep messages short. Say what you saw, what you did, and what you need.

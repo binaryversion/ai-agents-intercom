@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { inboxIds, arrivedSince, canRespond, canAnswer, sendHint, dismissArgs, visibleNeedsYou, clientIdFor, newClientId, pruneAnswered, ANSWERED_TTL_MS, optionsOf, replyText, composeReply, replyArgs, historyArgs, threadOf, kindTitle, senderText, THREAD_SHOWN } from "../respond.js";
+import { inboxIds, arrivedSince, canRespond, canAnswer, sendHint, dismissArgs, visibleNeedsYou, clientIdFor, newClientId, pruneAnswered, ANSWERED_TTL_MS, optionsOf, replyText, composeReply, replyArgs, historyArgs, threadOf, kindTitle, senderText, addressOf, toAgentNote, THREAD_SHOWN } from "../respond.js";
 
 const msg = (o = {}) => ({ id: "q1", short: "q1", kind: "question", subkind: null, body: "which db?", task: "#5", replyTo: null, closedAt: null, createdAt: "2026-01-01T00:00:05Z", options: [], from: { label: "ana's agent on #5 (claude, box/t1)", machine: "box" }, ...o });
 
@@ -145,3 +145,15 @@ console.log("respond ok");
   assert.deepEqual(arrivedSince(base, [q1, q2], [], "q2"), []);
   assert.deepEqual(arrivedSince(new Set(), null, undefined, "x"), []);
 }
+
+// the sender's address (#169): an agent's @owner/machine/terminal or agent:<id8>, a person's @login; none from an older server
+assert.equal(addressOf(msg({ from: { label: "x", address: "@ana/laptop/t3" } })), "@ana/laptop/t3");
+assert.equal(addressOf(msg({ from: { label: "x", address: "agent:1f3a9c2e" } })), "agent:1f3a9c2e");
+assert.equal(addressOf(msg({ from: { label: "ana", address: "@ana" } })), "@ana");
+assert.equal(addressOf(msg()), null);
+assert.equal(addressOf(msg({ from: { label: "x", address: "not an address" } })), null);
+assert.equal(addressOf(null), null);
+// a message sent to one agent says where it went
+assert.equal(toAgentNote(msg({ to: "@bob/m1/t8", toAgent: { agentId: "b" } })), "→ @bob/m1/t8");
+assert.equal(toAgentNote(msg({ to: "all", toAgent: null })), null);
+assert.equal(toAgentNote(msg({ to: "task:#5" })), null);

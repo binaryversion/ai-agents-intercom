@@ -28,7 +28,12 @@ The flow:
    `[intercom] Question from bob on all` into the terminal.
 5. ana sends a question to the agent's task and the agent answers with `intercom reply`: the reply is in ana's
    `inbox --json` (the panel's "For you" list reads the same inbox).
-6. The agent runs `done`. The message is in `recent` for both ana and bob.
+6. Agent addresses (#169): bob's agent runs in a second hc terminal on machine-b. Its `whoami` is
+   `@bob/machine-b/<terminal>` and `intercom agents` lists it. ana's agent runs `ask --to @machine-b/<terminal>`; the
+   question is not in bob's `needsYou`; `intercom wake` on machine-b types it into bob's agent (with the
+   `intercom send @ana/machine-a/...` hint); bob's agent replies and the wake on machine-a types the answer into ana's
+   agent. The second terminal is removed on exit.
+7. The agent runs `done`. The message is in `recent` for both ana and bob.
 
 ## GitHub Project flow
 

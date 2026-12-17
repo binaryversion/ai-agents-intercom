@@ -12,6 +12,7 @@ A="$WORK/machine-a"   # ana's computer, runs the agent
 B="$WORK/machine-b"   # bob's computer
 TERM_ADDR=""          # the hc terminal this script creates for the phase-1 agent
 ISSUE_TERM=""         # the hc terminal the waker starts for issue #7 (stand-in agent); the only other one it touches
+TERM_B=""             # the hc terminal this script creates for bob's agent on machine-b (agent addresses)
 
 # Never act on the terminal this script was started from.
 unset HC_TERMINAL_ID INTERCOM_USER INTERCOM_TASK
@@ -41,6 +42,7 @@ cleanup() {
     fi
   fi
   if [ -n "$TERM_ADDR" ]; then hc kill "$TERM_ADDR" >/dev/null 2>&1; hc rm "$TERM_ADDR" >/dev/null 2>&1; fi
+  if [ -n "$TERM_B" ]; then hc kill "$TERM_B" >/dev/null 2>&1; hc rm "$TERM_B" >/dev/null 2>&1; fi
   if [ -f "$WORK/env" ]; then compose down -v --remove-orphans >/dev/null 2>&1; fi
   rm -rf "$WORK"
   exit "$code"
@@ -55,6 +57,8 @@ on_a() { INTERCOM_HOME="$A" node "$CLI" "$@"; }
 on_b() { INTERCOM_HOME="$B" node "$CLI" "$@"; }
 # intercom as the agent inside the hc terminal (as if run there)
 agent() { INTERCOM_HOME="$A" HC_TERMINAL_ID="$TERM_ADDR" node "$CLI" "$@"; }
+# bob's agent on machine-b, in its own hc terminal
+agentb() { INTERCOM_HOME="$B" HC_TERMINAL_ID="$TERM_B" node "$CLI" "$@"; }
 # the same for the agent the waker started on issue #7
 agent7() { INTERCOM_HOME="$A" HC_TERMINAL_ID="$ISSUE_TERM" node "$CLI" "$@"; }
 
@@ -82,6 +86,8 @@ until_ok() {
 }
 
 term_state() { hc get "$TERM_ADDR" --json | jq -r '.status.state // "none"'; }
+b_ready() { case "$(hc get "$TERM_B" --json | jq -r '.status.state // "none"')" in idle|done) return 0 ;; *) return 1 ;; esac; }
+screen_b_has() { hc read "$TERM_B" | grep -qF -- "$1"; }
 term_ready() { case "$(term_state)" in idle|done) return 0 ;; *) return 1 ;; esac; }
 screen_has() { hc read "$TERM_ADDR" | grep -qF -- "$1"; }
 
@@ -186,6 +192,37 @@ ARID=$(jq -r .id <<<"$ar")
 [ "$(jq -r .from.kind <<<"$ar")" = agent ] || fail "the reply to $AQSHORT was not sent as the agent: $ar"
 on_a inbox --json | jq -e --arg id "$ARID" 'any(.items[]; .msg.id == $id and .msg.kind == "reply")' >/dev/null \
   || fail "the agent's reply to $AQSHORT is not in ana's inbox"
+
+step "agent addresses: bob's agent runs on machine-b in its own terminal"
+TERM_B=$(hc run --bg --json --no-parent --no-notify --name "intercom-e2e-b-$$" --cwd "$WORK/cwd" bash | jq -r .address)
+[ -n "$TERM_B" ] && [ "$TERM_B" != null ] || fail "hc run did not return a terminal address for machine-b"
+echo "   terminal $TERM_B"
+hc send "$TERM_B" "node $REPO/e2e/fake-agent.mjs" >/dev/null
+until_ok 20 "agent in $TERM_B to report idle" b_ready
+agentb register --harness claude-code >/dev/null
+ADDR_B="@bob/machine-b/$TERM_B"
+agentb whoami | grep -qxF -- "$ADDR_B" || fail "bob's agent's whoami is not $ADDR_B"
+on_a agents --json | jq -e --arg a "$ADDR_B" 'any(.agents[]; .address == $a)' >/dev/null \
+  || fail "$ADDR_B is not in intercom agents"
+
+step "ana's agent asks bob's agent on the other machine; machine-b's waker types it there"
+until_ok 20 "agent in $TERM_ADDR to finish its turn" term_ready
+x=$(agent ask --json --to "@machine-b/$TERM_B" "Is the deploy script frozen?")
+XSHORT=$(jq -r .short <<<"$x")
+[ "$(jq -r .to <<<"$x")" = "$ADDR_B" ] || fail "the question did not go to $ADDR_B: $x"
+on_b ls --json | jq -e --arg id "$(jq -r .id <<<"$x")" 'any(.needsYou[]; .id == $id) | not' >/dev/null \
+  || fail "a question to bob's agent is in bob's needsYou"
+on_b wake
+screen_b_has "[msg $XSHORT]" || fail "hc read $TERM_B does not show the question $XSHORT"
+screen_b_has "intercom send @ana/machine-a/$TERM_ADDR" || fail "hc read $TERM_B does not say how to write back to ana's agent"
+
+step "bob's agent replies; machine-a's waker types the answer into ana's agent"
+until_ok 20 "agent in $TERM_B to finish its turn" b_ready
+agentb reply "$XSHORT" "Frozen until Friday." >/dev/null
+until_ok 20 "agent in $TERM_ADDR to be ready" term_ready
+on_a wake
+screen_has "Frozen until Friday." || fail "hc read $TERM_ADDR does not show bob's agent's answer"
+agentb unregister >/dev/null
 
 step "the agent reports done; it shows in recent"
 d=$(agent done --json "Cache listens on 6380.")

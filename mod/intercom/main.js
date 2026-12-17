@@ -8,7 +8,7 @@ import { decideToasts, forYouItems, loadSeen, saveSeen, oneLine } from "./seen.j
 import { BoardView } from "./board-view.js";
 import { SettingsView } from "./settings-view.js";
 import { RespondDrawer } from "./respond-view.js";
-import { canRespond, canAnswer, dismissArgs, visibleNeedsYou, replyArgs, clientIdFor, pruneAnswered } from "./respond.js";
+import { canRespond, canAnswer, dismissArgs, visibleNeedsYou, replyArgs, clientIdFor, pruneAnswered, toAgentNote } from "./respond.js";
 import { agentTarget, herdrKnows, tabName, headerCounts, needsYouCount } from "./board.js";
 import { showAgent } from "./show.js";
 import { renderGroup } from "./card-view.js";
@@ -281,7 +281,7 @@ export default class Intercom extends View {
 
   newInputs() {
     if (!this.to) {
-      this.to = InputState.new({ value: "", placeholder: "all, @login, #task or person:login" });
+      this.to = InputState.new({ value: "", placeholder: "all, @login, #task, @machine/t3 or person:login" });
       this.to.on("change", (_e, cx) => cx.notify()); // Send is enabled only once To has a recipient
       // several lines: Enter adds a line, Send sends
       this.text = TextareaState.new({ value: "", placeholder: "What do you want to say?", rows: 4 });
@@ -415,7 +415,7 @@ export default class Intercom extends View {
   sendNew(cx) {
     const to = this.to?.value().trim();
     const text = this.text?.value().trim();
-    if (!to) { this.error = "send failed: fill in To (all, @login, #task or person:login)"; cx.notify(); return; }
+    if (!to) { this.error = "send failed: fill in To (all, @login, #task, @machine/t3 or person:login)"; cx.notify(); return; }
     if (!text || this.newSending) return;
     const kind = this.kind;
     const clientId = clientIdFor(this.clientIds, "new", `${to}\n${kind}\n${text}`);
@@ -573,7 +573,7 @@ export default class Intercom extends View {
               note: `${w.msg.to ? `to ${w.msg.to} ` : ""}${w.reason}`,
               onDismiss: (cx) => this.markHandled(w.msg, cx), dismissGlyph: "✕", dismissTip: "Dismiss: handled elsewhere",
             }))))
-          .child(this.section("r", "RECENT", null, "dim", d.recent.map((m) => this.row(m, "r")))))))
+          .child(this.section("r", "RECENT", null, "dim", d.recent.map((m) => this.row(m, "r", { note: toAgentNote(m) ? `${who(m)} ${toAgentNote(m)}` : null })))))))
       .when(this.view === "messages" && !responding, (el) => el.child(this.composer(cx)));
     return this.view === "board" ? this.board.keyRoot(root) : root;
   }
@@ -590,7 +590,7 @@ export default class Intercom extends View {
     return v_flex().gap(4).p(10).flex_shrink_0().border_t_1().border_color(t.border)
       .child(label("To"))
       .child(frame(Input.new(this.newInputs().to).h(28)))
-      .child(div().text_size(10.5).text_color(t.dim).child("all, @login, #task or person:login"))
+      .child(div().text_size(10.5).text_color(t.dim).child("all, @login, #task, @machine/t3 or person:login"))
       .child(div().h(4))
       .child(label("Message"))
       .child(frame(Textarea.new(this.newInputs().text).h(96).py(6)))
@@ -602,7 +602,7 @@ export default class Intercom extends View {
         .child(div().flex_1())
         .child(button("new-cancel", "Cancel", (cx) => { this.composing = false; cx.notify(); }))
         .child(button("new-send", this.newSending ? "Sending…" : "Send", (cx) => this.sendNew(cx), noTo
-          ? { primary: true, disabled: true, tip: "Fill in To first: all, @login, #task or person:login" }
+          ? { primary: true, disabled: true, tip: "Fill in To first: all, @login, #task, @machine/t3 or person:login" }
           : this.newSending ? { primary: true, disabled: true } : { primary: true })));
   }
 }
