@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Db } from './db.ts';
 import { HttpError, type Auth } from './http.ts';
 import { displayTask, ensureTask, normalizeTask, type Queryable } from './tasks.ts';
-import { onMessage } from './cards.ts';
+import { onMessage, onQuestionClosed } from './cards.ts';
 import { watchers } from './agents.ts';
 
 export type Msg = {
@@ -295,18 +295,66 @@ export async function getMessage(db: Queryable, idOrShort: string, defaultRepo: 
   return toMsg(rows[0], defaultRepo);
 }
 
-// A person says an item was handled outside intercom: close an open question or request, and drop its pending
-// agent/task deliveries (read) so the waker never types them in. Deliveries to people are left alone.
-export async function dismissMessage(db: Db, auth: Auth, idOrShort: string): Promise<{ ok: true; closed: boolean; dropped: number }> {
-  return db.tx(async (c) => {
+// An item was handled outside intercom: close an open question or request, and drop its pending agent/task
+// deliveries (read) so the waker never types them in. Deliveries to people are left alone.
+// When this closes an agent's question, the card follows as for an answer (onQuestionClosed), and unless
+// opts.notify is false a person's dismiss tells the asking agent, when still active, with one `reply` message, so it
+// does not wait for an answer that will never come. An agent may dismiss only its own questions (it was answered in
+// its terminal); that tells nobody.
+export type DismissResult = { ok: true; closed: boolean; dropped: number; notified: boolean };
+export const DISMISS_NOTICE = 'Marked as answered outside intercom: no reply will come through intercom. ' +
+  'Continue with the answer you were given; if you still need one, ask again.';
+
+export async function dismissMessage(
+  db: Db, auth: Auth, idOrShort: string, opts: { notify?: boolean } = {}, defaultRepo: string | null = null,
+  onDeliveries?: (items: { login: string | null; agentId: string | null; deliveryId: string; msg: Msg }[]) => void,
+): Promise<DismissResult> {
+  const out = await db.tx(async (c) => {
     const m = await getMessage(c, idOrShort);
+    const raw = (await c.query('SELECT sender_agent_id, task FROM messages WHERE id = $1', [m.id])).rows[0];
+    if (auth.kind === 'agent' && raw.sender_agent_id !== auth.agentId) {
+      throw new HttpError(403, 'forbidden', 'an agent can only dismiss its own questions and requests');
+    }
     const closed = await c.query(
       "UPDATE messages SET closed_at = now(), closed_by = $2 WHERE id = $1 AND kind IN ('question','request') AND closed_at IS NULL",
       [m.id, auth.login]);
     const dropped = await c.query(
       "UPDATE deliveries SET state = 'read' WHERE message_id = $1 AND recipient_login IS NULL AND state = 'pending'", [m.id]);
-    return { ok: true as const, closed: (closed.rowCount ?? 0) > 0, dropped: dropped.rowCount ?? 0 };
+    const closedNow = (closed.rowCount ?? 0) > 0;
+    let notice: { id: string; deliveryId: string; agentId: string } | null = null;
+    if (closedNow && raw.sender_agent_id) {
+      const who = auth.kind === 'agent' ? `${auth.login}'s agent` : `${auth.login} (via intercom)`;
+      await onQuestionClosed(c, { task: raw.task, questionId: m.id, text: `\n\n**${who}** marked this as answered outside intercom.` });
+      if (opts.notify !== false && auth.kind === 'person') {
+        const a = (await c.query("SELECT id, task FROM agents WHERE id = $1 AND state = 'active'", [raw.sender_agent_id])).rows[0];
+        if (a) {
+          const id = randomUUID();
+          const ins = await c.query(
+            `INSERT INTO messages(id, client_id, sender_login, sender_agent_id, to_addr, kind, subkind, body, task, reply_to, options)
+             VALUES ($1,$2,$3,NULL,$4,'reply',NULL,$5,$6,$7,NULL)
+             ON CONFLICT ON CONSTRAINT messages_sender_client_uniq DO NOTHING RETURNING id`,
+            [id, `dismiss:${m.id}`, auth.login, `task:${a.task}`, DISMISS_NOTICE, a.task, m.id],
+          );
+          if (ins.rowCount) {
+            const deliveryId = randomUUID();
+            await c.query(
+              'INSERT INTO deliveries(id, message_id, recipient_login, recipient_agent_id, recipient_task) VALUES ($1,$2,NULL,$3,$4)',
+              [deliveryId, id, a.id, a.task],
+            );
+            notice = { id, deliveryId, agentId: a.id };
+          }
+        }
+      }
+    }
+    return { closed: closedNow, dropped: dropped.rowCount ?? 0, notice };
   });
+  if (out.notice && onDeliveries) {
+    try {
+      const msg = await loadMsg(db, out.notice.id, defaultRepo);
+      onDeliveries([{ login: null, agentId: out.notice.agentId, deliveryId: out.notice.deliveryId, msg }]);
+    } catch { /* push is best-effort */ }
+  }
+  return { ok: true as const, closed: out.closed, dropped: out.dropped, notified: Boolean(out.notice) };
 }
 
 export async function listMessages(

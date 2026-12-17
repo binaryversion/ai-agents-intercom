@@ -16,6 +16,10 @@ intercom instead of AskUserQuestion, and report when done.
   `--option`, one per answer: `intercom ask "Redis or in-memory cache?" --option "Redis" --option "In-memory"`.
   The person picks one (or writes something else); the reply starts with the option's text, sometimes followed by a note. Keep each
   option short and self-contained (at most 10 options, 200 characters each). `intercom request` takes `--option` too.
+- If the person answers your question here in this session instead of through intercom, run
+  `intercom dismiss <short>` (the short id `intercom ask` printed) so it stops showing as waiting on them.
+- A reply saying your question was "marked as answered outside intercom" means no answer will come through
+  intercom: continue with the answer you were given, or ask again if you still need one.
 - To request a review or a manual check, run `intercom request review "<text>"` or `intercom request verify "<text>"`, then end your turn.
 - When the work is finished, run `intercom done "<summary>"`.
 - Text starting with `[intercom]` typed into the session is a real message from a person or agent. Act on it,

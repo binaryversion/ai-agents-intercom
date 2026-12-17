@@ -178,6 +178,28 @@ test('a leftover agent file whose label is no longer on the terminal does not ma
   assert.equal(rep.json().from.kind, 'person');
 });
 
+test('dismiss (mark replied): tells the asking agent unless --silent; the agent can close its own question', async () => {
+  assert.equal((await inT7(['register', '--task', '#142'])).code, 0);
+  const person = { env: { HC_TERMINAL_ID: null } };
+  const q1 = (await inT7(['ask', 'one?', '--json'])).json();
+  const d1 = await cli(['dismiss', q1.short], person);
+  assert.equal(d1.code, 0, d1.stderr);
+  assert.match(d1.stdout, /^dismissed [0-9a-f]{8} \(closed\) \(agent told\)$/m);
+  const ib = (await inT7(['inbox', '--json'])).json();
+  assert.equal(ib.items.length, 1);
+  assert.equal(ib.items[0].msg.replyTo, q1.id);
+  assert.match(ib.items[0].msg.body, /no reply will come through intercom/);
+  const q2 = (await inT7(['ask', 'two?', '--json'])).json();
+  const d2 = await cli(['dismiss', '--silent', q2.short, '--json'], person);
+  assert.deepEqual(d2.json(), { ok: true, closed: true, dropped: 0, notified: false });
+  // in the agent's terminal: the agent closes its own question (answered in its session)
+  const q3 = (await inT7(['ask', 'three?', '--json'])).json();
+  const d3 = await inT7(['dismiss', q3.short, '--json']);
+  assert.equal(d3.code, 0, d3.stderr);
+  assert.deepEqual(d3.json(), { ok: true, closed: true, dropped: 0, notified: false });
+  assert.deepEqual((await cli(['ls', '--json'], person)).json().needsYou, []);
+});
+
 test('read of a short id that is not in the inbox says so', async () => {
   const r = await cli(['read', 'deadbeef']);
   assert.equal(r.code, 1);

@@ -86,6 +86,46 @@ test('two open questions: card stays needs_you until both are answered', async (
   assert.equal((await card()).col, 'running');
 });
 
+test('dismissing an agent question (marked replied) moves the card back to running like an answer', async () => {
+  await seed();
+  const ag = await regAgent(ana, ID(1));
+  const q = await send(ag.token, { kind: 'question', body: 'which db?' });
+  await t.db.query('DELETE FROM outbox');
+  const r = (await (await post(`/messages/${q.id}/dismiss`, {}, ana)).json()) as any;
+  assert.equal(r.closed, true);
+  assert.equal(r.notified, true);
+  assert.equal((await card()).col, 'running');
+  assert.equal(await comment(`q:${q.id}`), "**ana's agent (claude-code, laptop-2)** asks:\n\nwhich db?\n\n**ana (via intercom)** marked this as answered outside intercom.");
+  const ops = (await outbox()).map((o) => o.op);
+  assert.ok(ops.includes('remove_label') && ops.includes('comment_upsert'), ops.join());
+  // dismissing again changes nothing: no second comment text
+  await t.db.query('DELETE FROM outbox');
+  await post(`/messages/${q.id}/dismiss`, {}, ana);
+  assert.deepEqual(await outbox(), []);
+  assert.equal((await rows("SELECT 1 FROM messages WHERE kind = 'reply'")).length, 1, 'one notice only');
+});
+
+test('dismissing one of two open agent questions keeps the card needs_you', async () => {
+  await seed();
+  const ag = await regAgent(ana, ID(1));
+  const q1 = await send(ag.token, { kind: 'question', body: 'one?' });
+  await send(ag.token, { kind: 'question', body: 'two?' });
+  await post(`/messages/${q1.id}/dismiss`, {}, ana);
+  assert.equal((await card()).col, 'needs_you');
+});
+
+test('dismissing a question whose agent is gone leaves the card needs_you and tells nobody', async () => {
+  await seed();
+  const ag = await regAgent(ana, ID(1));
+  const q = await send(ag.token, { kind: 'question', body: 'which db?' });
+  await t.db.query("UPDATE agents SET state = 'gone' WHERE id = $1", [ag.id]);
+  const r = (await (await post(`/messages/${q.id}/dismiss`, {}, ana)).json()) as any;
+  assert.equal(r.closed, true);
+  assert.equal(r.notified, false);
+  assert.equal((await card()).col, 'needs_you');
+  assert.match(await comment(`q:${q.id}`), /marked this as answered outside intercom\.$/);
+});
+
 test('status lines edit one where-we-are comment', async () => {
   await seed();
   const ag = await regAgent(ana, ID(1));

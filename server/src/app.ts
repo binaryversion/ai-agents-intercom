@@ -102,9 +102,13 @@ export async function buildApp(config: Config, deps: Deps = {}): Promise<App> {
   }, ['person', 'agent']);
 
   router.route('POST', '/api/v1/messages/:idOrShort/dismiss', async (req) => {
-    const a = requireAuth(req, 'person');
-    return { status: 200, body: await dismissMessage(db, a, req.params.idOrShort) };
-  }, ['person']);
+    const a = requireAuth(req, 'person', 'agent'); // an agent: only its own questions (checked in dismissMessage)
+    const notify = req.body?.notify !== false;
+    return {
+      status: 200,
+      body: await dismissMessage(db, a, req.params.idOrShort, { notify }, config.defaultRepo, (items) => items.forEach((i) => ws.notify(i))),
+    };
+  }, ['person', 'agent']);
 
   const machineOnly = (req: Parameters<typeof requireAuth>[0]) => requireAuth(req, 'machine');
   const ownMachine = (req: Parameters<typeof requireAuth>[0] & { params: Record<string, string> }) => {

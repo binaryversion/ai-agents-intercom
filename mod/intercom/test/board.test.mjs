@@ -92,7 +92,7 @@ assert.equal(cardLine(card({ column: "todo" })), "claude · pr");
 const q = { body: "?" };
 assert.deepEqual(cardActions(card({ column: "todo" }), null), ["approve", "open"]);
 assert.deepEqual(cardActions(card({ column: "ready" }), null), ["approve", "start", "open"]);
-assert.deepEqual(cardActions(card({ column: "needs_you" }), q), ["reply", "open"]);
+assert.deepEqual(cardActions(card({ column: "needs_you" }), q), ["reply", "replied", "open"]);
 assert.deepEqual(cardActions(card({ column: "needs_you" }), null), ["start", "open"]);
 assert.deepEqual(cardActions(card({ column: "running" }), null), ["show", "open"]);
 assert.deepEqual(cardActions(card({ column: "done" }), null), ["archive", "open"]);
@@ -137,7 +137,7 @@ assert.deepEqual(items, [
 // needs_you with both a question and a warning
 const qw = { body: "Which db?" };
 assert.equal(cardLine(card({ column: "needs_you", warning: "agent died" }), qw), "Which db? · ⚠ agent died");
-assert.deepEqual(cardActions(card({ column: "needs_you", warning: "agent died" }), qw), ["reply", "start", "open"]);
+assert.deepEqual(cardActions(card({ column: "needs_you", warning: "agent died" }), qw), ["reply", "replied", "start", "open"]);
 assert.deepEqual(cardActions(card({ column: "needs_you", warning: "agent died" }), null), ["start", "open"]);
 
 // nextBoardSeen: a snapshot of the current ids, not a growing set
@@ -213,9 +213,9 @@ assert.equal(spaceFor(spaces, "desk"), null);
 assert.equal(spaceFor([{ id: "s1", name: "work" }], null), null);
 
 // cardActions with show, cardLine hint
-assert.deepEqual(cardActions(card({ column: "needs_you", terminal: "t1" }), q), ["reply", "show", "open"]);
+assert.deepEqual(cardActions(card({ column: "needs_you", terminal: "t1" }), q), ["reply", "replied", "show", "open"]);
 assert.deepEqual(cardActions(card({ column: "needs_you", terminal: "t1" }), null), ["start", "show", "open"]);
-assert.deepEqual(cardActions(card({ column: "needs_you" }), q), ["reply", "open"]);
+assert.deepEqual(cardActions(card({ column: "needs_you" }), q), ["reply", "replied", "open"]);
 const hintCard = card({ column: "running", machine: mach, terminal: "t1", job: { id: "j", state: "running" } });
 assert.equal(cardLine(hintCard, null, true), "on mac/t1");
 assert.equal(cardLine(hintCard, null), "on mac/t1");

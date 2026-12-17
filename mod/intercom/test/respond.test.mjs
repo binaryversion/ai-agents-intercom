@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { inboxIds, arrivedSince, canRespond, canAnswer, sendHint, optionsOf, replyText, composeReply, replyArgs, historyArgs, threadOf, kindTitle, senderText, THREAD_SHOWN } from "../respond.js";
+import { inboxIds, arrivedSince, canRespond, canAnswer, sendHint, dismissArgs, visibleNeedsYou, optionsOf, replyText, composeReply, replyArgs, historyArgs, threadOf, kindTitle, senderText, THREAD_SHOWN } from "../respond.js";
 
 const msg = (o = {}) => ({ id: "q1", short: "q1", kind: "question", subkind: null, body: "which db?", task: "#5", replyTo: null, closedAt: null, createdAt: "2026-01-01T00:00:05Z", options: [], from: { label: "ana's agent on #5 (claude, box/t1)", machine: "box" }, ...o });
 
@@ -23,6 +23,19 @@ assert.equal(sendHint(msg({ kind: "request" }), "Yes"), "Sends the picked answer
 assert.equal(sendHint(msg({ kind: "status" }), null), "Sent as a reply to the sender");
 assert.equal(sendHint(msg({ kind: "reply" }), null), "Sent as a reply to the sender");
 assert.equal(sendHint(null, null), "Sent as a reply to the sender");
+
+// Mark replied: `intercom dismiss` by message id, as the panel's person when there is one
+assert.deepEqual(dismissArgs(["--as", "ana"], msg()), ["dismiss", "--as", "ana", "--json", "--", "q1"]);
+assert.deepEqual(dismissArgs([], msg({ id: "q9" })), ["dismiss", "--json", "--", "q9"]);
+
+// needs-you items handled here are hidden until the server drops them; any number of id sets or maps
+{
+  const list = [msg({ id: "a" }), msg({ id: "b" }), msg({ id: "c" })];
+  assert.deepEqual(visibleNeedsYou(list, new Set(["b"])).map((m) => m.id), ["a", "c"]);
+  assert.deepEqual(visibleNeedsYou(list, new Set(["a"]), new Map([["c", 1]])).map((m) => m.id), ["b"]);
+  assert.deepEqual(visibleNeedsYou(list).map((m) => m.id), ["a", "b", "c"]);
+  assert.deepEqual(visibleNeedsYou(null, new Set()), []);
+}
 
 // options: cleaned, in order; missing or odd shapes are none
 assert.deepEqual(optionsOf(msg({ options: [" A ", "B", "", "A", 3, null] })), ["A", "B"]);
